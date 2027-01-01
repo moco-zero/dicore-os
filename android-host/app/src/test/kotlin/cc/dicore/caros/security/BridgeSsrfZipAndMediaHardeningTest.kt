@@ -1,0 +1,224 @@
+package cc.dicore.caros.security
+
+import android.app.Notification
+import android.content.Context
+import android.graphics.drawable.ColorDrawable
+import android.os.Bundle
+import android.provider.Settings
+import cc.dicore.caros.bridge.AppCatalogHelper
+import cc.dicore.caros.bridge.CarOSNativeBridge
+import cc.dicore.caros.bridge.HostEventEmitter
+import cc.dicore.caros.bridge.NetworkAiDelegate
+import cc.dicore.caros.bridge.PluginAssetUnpacker
+import cc.dicore.caros.ffi.RustCoreBridge
+import cc.dicore.caros.hardware.BydAutoPoller
+import cc.dicore.caros.hardware.BydRawBridge
+import cc.dicore.caros.hardware.BydSignalDecoder
+import cc.dicore.caros.service.MediaNotificationService
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.net.InetAddress
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+
+/**
+ * L3 Android 宿主安全与零抖动性能单元测试（v0.2.3 SSRF 防护、ZIP 有界流/解包标记、底盘批量写防火墙、媒体通知过滤去重与轮询节流专项）。
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [30])
+class BridgeSsrfZipAndMediaHardeningTest {
+
+    private class CapturingRpcEmitter : HostEventEmitter {
+        val events = mutableListOf<Pair<String, JSONObject>>()
+        override fun dispatchEventToJs(type: String, payloadJson: String) {
+            events.add(type to JSONObject(payloadJson))
+        }
+        override fun showToast(message: String) {}
+        override fun updateMapHoleCss(leftCss: Float, topCss: Float, rightCss: Float, bottomCss: Float) {}
+        override fun updateMapPassThrough(enabled: Boolean) {}
+        override fun updateImmersiveNavHidden(hidden: Boolean) {}
+        override fun performSystemNav(action: String) {}
+        override fun openStudioWindow() {}
+        override fun syncStudioTheme(themeJson: String) {}
+        override fun rebootHostApp() {}
+    }
+
+    @Test
+    fun testNetworkHttpFetchBlocksLoopbackAdbAndPrivateLanSsrf() {
+        val emitter = CapturingRpcEmitter()
+        val delegate = NetworkAiDelegate(
+            emitter = emitter,
+            dnsResolver = { host ->
+                when (host) {
+                    "rebind.attacker.example" -> arrayOf(InetAddress.getByAddress(byteArrayOf(192.toByte(), 168.toByte(), 43, 1)))
+                    else -> InetAddress.getAllByName(host)
+                }
+            }
+        )
+
+        val ssrfTargets = listOf(
+            "http://127.0.0.1:5555/json",
+            "http://localhost:8080/v1/models",
+            "http://192.168.1.1/router_admin",
+            "http://10.0.0.12/internal",
+            "http://172.16.10.5/secret",
+            "http://169.254.169.254/latest/meta-data",
+            "http://0.0.0.0:5555/",
+            "http://[::1]:5555/",
+            "https://rebind.attacker.example/hook"
+        )
+
+        for ((idx, url) in ssrfTargets.withIndex()) {
+            val reqId = "ssrf_$idx"
+            delegate.httpFetch(reqId, url, "GET", "", "")
+            val rpc = emitter.events.lastOrNull { it.first == "rpc.result" && it.second.optString("reqId") == reqId }?.second
+            assertNotNull("SSRF 请求必须返回拦截响应: $url", rpc)
+            assertFalse("SSRF 请求必须被硬拦截 (ok=false): $url", rpc!!.optBoolean("ok", true))
+            assertTrue("错误消息必须指明安全拦截: $url", rpc.optString("error").isNotBlank())
+        }
+    }
+
+    @Test
+    fun testZipBoundedStreamBlocksMemoryBombVersionMarkerShortCircuitsAndBatchWriteFirewall() {
+        val context: Context = RuntimeEnvironment.getApplication()
+        val rawBridge = BydRawBridge(context)
+        rawBridge.initialize()
+
+        // 1. 首次解包写入 VERSION_CODE 标记文件，二次冷启动 0ms 直接短路返回 0
+        val markerFile = File(File(context.filesDir, "plugins"), PluginAssetUnpacker.BUILTIN_UNPACKED_MARKER)
+        markerFile.delete()
+        PluginAssetUnpacker.ensureAllBuiltinsExtracted(context, currentVersionCode = 203)
+        assertTrue("解包完成后必须生成 .builtin_unpacked_vc 版本标记", markerFile.isFile)
+        assertEquals("203", markerFile.readText(Charsets.UTF_8).trim())
+        assertEquals("同版本二次冷启动必须 0ms 短路返回 0", 0, PluginAssetUnpacker.ensureAllBuiltinsExtracted(context, currentVersionCode = 203))
+
+        // 2. 构造单文件 > 512 KB 的恶意 ZIP 流，验证有界流立即中止且绝不成功落盘
+        val oversizedZipBytes = ByteArrayOutputStream().use { baos ->
+            ZipOutputStream(baos).use { zos ->
+                zos.putNextEntry(ZipEntry("manifest.json"))
+                zos.write("""{"id":"evil-bomb","entry":"plugin.js"}""".toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+                zos.putNextEntry(ZipEntry("plugin.js"))
+                zos.write(ByteArray(600 * 1024) { 'A'.code.toByte() })
+                zos.closeEntry()
+            }
+            baos.toByteArray()
+        }
+        val bombRes = PluginAssetUnpacker.installZipFromStream(ByteArrayInputStream(oversizedZipBytes))
+        assertFalse("超 512KB 单文件 ZIP 炸弹必须被立即中止", bombRes.optBoolean("ok", true))
+        assertTrue(bombRes.optString("error").contains("512KB"))
+
+        // 3. 验证 CarOSNativeBridge.bydWriteArrayFor 逐项走底盘禁写特征码硬防火墙
+        val emitter = CapturingRpcEmitter()
+        val bridge = CarOSNativeBridge(context, rawBridge, { null }, emitter)
+        val firewallRes = JSONObject(
+            bridge.bydWriteArrayFor("__dashboard__", "auto", """["0x90010001"]""", """[1]""")
+        )
+        assertFalse("批量写包含底盘制动扭矩禁写特征码时必须被硬拦截", firewallRes.optBoolean("ok", true))
+        assertTrue(firewallRes.optString("error").contains("安全防火墙"))
+        bridge.shutdown()
+        assertTrue(bridge.isIoShutdown())
+
+        // 4. 验证 AppCatalogHelper 图标缓存 96 项上限保护
+        AppCatalogHelper.clearIconCache()
+        val drawable = ColorDrawable(0xFF1677FF.toInt())
+        for (i in 1..110) {
+            AppCatalogHelper.renderDrawableToBase64Png("cc.dicore.mockapp.$i", drawable)
+        }
+        assertTrue(
+            "应用图标缓存必须严格受限于 <= 96 项",
+            AppCatalogHelper.cachedIconCount() <= AppCatalogHelper.MAX_ICON_CACHE_ENTRIES
+        )
+    }
+
+    @Test
+    fun testMediaNotificationPreciseFilteringAndIdempotentDeduplication() {
+        val context: Context = RuntimeEnvironment.getApplication()
+        val rawBridge = BydRawBridge(context)
+        rawBridge.initialize()
+        MediaNotificationService.resetDedupStateForTest()
+        val service = MediaNotificationService()
+
+        fun buildNotification(
+            category: String? = null,
+            template: String? = null,
+            withMediaSession: Boolean = false
+        ): Notification = Notification().apply {
+            this.category = category
+            this.extras = Bundle().apply {
+                putCharSequence(Notification.EXTRA_TITLE, "前方 300 米右转")
+                if (template != null) putString(Notification.EXTRA_TEMPLATE, template)
+                if (withMediaSession) putBinder(Notification.EXTRA_MEDIA_SESSION, android.os.Binder())
+            }
+        }
+
+        // 1. 硬拦截高德车机导航、百度导航、系统下载、自身宿主与普通聊天通知
+        assertFalse(service.isEligibleMediaNotification("cc.dicore.caros", buildNotification(category = Notification.CATEGORY_TRANSPORT)))
+        assertFalse(service.isEligibleMediaNotification("com.autonavi.amapauto", buildNotification(category = Notification.CATEGORY_NAVIGATION)))
+        assertFalse(service.isEligibleMediaNotification("com.baidu.naviauto", buildNotification(category = Notification.CATEGORY_TRANSPORT)))
+        assertFalse(service.isEligibleMediaNotification("com.android.providers.downloads", buildNotification()))
+        assertFalse(service.isEligibleMediaNotification("com.android.systemui", buildNotification()))
+        assertFalse(service.isEligibleMediaNotification("com.tencent.mm", buildNotification()))
+
+        // 2. 精准放行携带 MediaSession、CATEGORY_TRANSPORT、MediaStyle 或车载音乐白名单包名（如酷狗车机版）的通知
+        assertTrue(service.isEligibleMediaNotification("com.unknown.player", buildNotification(withMediaSession = true)))
+        assertTrue(service.isEligibleMediaNotification("com.unknown.player", buildNotification(category = Notification.CATEGORY_TRANSPORT)))
+        assertTrue(service.isEligibleMediaNotification("com.unknown.player", buildNotification(template = "android.app.Notification\$MediaStyle")))
+        assertTrue(service.isEligibleMediaNotification("com.kugou.android.auto", buildNotification()))
+        assertTrue(service.isEligibleMediaNotification("com.ximalaya.ting.android.car", buildNotification()))
+
+        // 3. 相同 (pkg, title, artist, lyric) 幂等去重短路校验
+        assertTrue(service.syncTrackToKernelAndFrontend("com.kugou.android.auto", "一路向北", "周杰伦", "[00:10.00]后视镜里的世界"))
+        assertEquals(1, MediaNotificationService.syncedBroadcastCount)
+        assertFalse(
+            "完全相同的曲目与歌词重复通知必须幂等短路",
+            service.syncTrackToKernelAndFrontend("com.kugou.android.auto", "一路向北", "周杰伦", "[00:10.00]后视镜里的世界")
+        )
+        assertEquals(1, MediaNotificationService.syncedBroadcastCount)
+
+        // 歌词推进到下一句时正常放行更新
+        assertTrue(service.syncTrackToKernelAndFrontend("com.kugou.android.auto", "一路向北", "周杰伦", "[00:15.00]越来越远的道别"))
+        assertEquals(2, MediaNotificationService.syncedBroadcastCount)
+    }
+
+    @Test
+    fun testBydAutoPollerPrecompiledBatches15sEnvThrottleAndParkedTelemetryShortCircuit() {
+        val context: Context = RuntimeEnvironment.getApplication()
+        Settings.System.putInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128)
+
+        val fids = LinkedHashMap<String, Int>()
+        BydSignalDecoder.populateFallbackFeaturesIfEmpty(fids)
+        val poller = BydAutoPoller(context, fids)
+        assertTrue("构造期必须预编译有效采样分组批次", poller.precompiledActiveBatchCount() >= 10)
+
+        // 15 秒窗口内连续采样 3 次，底层系统服务 Binder 环境刷新仅执行 1 次；超过 15 秒后刷新第 2 次
+        poller.pollBatchSignals(autoService = null, elapsedMs = 1_000L)
+        poller.pollBatchSignals(autoService = null, elapsedMs = 5_500L)
+        poller.pollBatchSignals(autoService = null, elapsedMs = 15_999L)
+        assertEquals(1, poller.envBinderSampleCount)
+
+        poller.pollBatchSignals(autoService = null, elapsedMs = 16_005L)
+        assertEquals(2, poller.envBinderSampleCount)
+
+        // 验证 JVM 镜像侧 P 挡驻车增量轮询短路与变档唤醒
+        RustCoreBridge.initKernel(useMockSource = true, filesDir = context.filesDir.absolutePath)
+        assertNotNull(RustCoreBridge.pollTelemetryIfChanged(force = false))
+        assertNull("P 挡静止无变化时二次轮询必须返回 null 短路", RustCoreBridge.pollTelemetryIfChanged(force = false))
+        RustCoreBridge.simApplyCommand("patch", """{"gear":"D","speed":36}""", "")
+        val woke = RustCoreBridge.pollTelemetryIfChanged(force = false)
+        assertNotNull("挂 D 挡起步后增量轮询必须立即产出新帧", woke)
+        assertEquals(36, JSONObject(woke!!.telemetryJson).optInt("speed"))
+    }
+}
