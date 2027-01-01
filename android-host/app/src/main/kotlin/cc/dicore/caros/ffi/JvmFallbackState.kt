@@ -31,6 +31,8 @@ internal object JvmFallbackState {
     private val permOverrides = ConcurrentHashMap<String, String>()
     private val reflectedFids = ConcurrentHashMap<String, Int>()
     private var sessionBaseTotalKm: Double? = null
+    private var lastPushedSemanticSig: String? = null
+    private var lastPushedPeripheralSig: String = ""
 
     init {
         resetDefaults()
@@ -105,6 +107,8 @@ internal object JvmFallbackState {
         simTelemetry.put("bydSdk", !useMockSource)
         reflectedFids.clear()
         sessionBaseTotalKm = null
+        lastPushedSemanticSig = null
+        lastPushedPeripheralSig = ""
     }
 
     private fun buildDefaultTelemetry(): JSONObject = JSONObject().apply {
@@ -189,6 +193,61 @@ internal object JvmFallbackState {
     }
 
     @Synchronized
+    fun pollTelemetryDelta(force: Boolean): TelemetryPollDelta? {
+        val currentSig = buildSemanticTelemetrySignature(simTelemetry)
+        if (!force && currentSig == lastPushedSemanticSig) {
+            return null
+        }
+        val periphSig = buildPeripheralSignature(simTelemetry)
+        val peripheralChanged = (force && lastPushedPeripheralSig.isEmpty()) || periphSig != lastPushedPeripheralSig
+        if (peripheralChanged) {
+            lastPushedPeripheralSig = periphSig
+        }
+        lastPushedSemanticSig = currentSig
+        return TelemetryPollDelta(
+            telemetryJson = getTelemetryJson(),
+            peripheralChanged = peripheralChanged
+        )
+    }
+
+    @Synchronized
+    fun applyRealSignalsPatchDelta(signalsJson: String, force: Boolean): TelemetryPollDelta? {
+        mergeRealSignalsIntoState(signalsJson)
+        return pollTelemetryDelta(force)
+    }
+
+    private fun buildSemanticTelemetrySignature(t: JSONObject): String {
+        val isParkedIdle = t.optString("gear") == "P" &&
+            t.optInt("speed", 0) == 0 &&
+            t.optDouble("tripKm", 0.0) == 0.0
+        val keys = t.keys().asSequence().filter { it != "ts" }.sorted().toList()
+        val sb = StringBuilder(256)
+        for (k in keys) {
+            sb.append(k).append('=')
+            if (k == "tripSeconds" && isParkedIdle) {
+                sb.append('0')
+            } else {
+                sb.append(t.opt(k)?.toString().orEmpty())
+            }
+            sb.append(';')
+        }
+        return sb.toString()
+    }
+
+    private fun buildPeripheralSignature(t: JSONObject): String = listOf(
+        t.optString("tyreFL"),
+        t.optString("tyreFR"),
+        t.optString("tyreRL"),
+        t.optString("tyreRR"),
+        t.optString("acWindMode"),
+        t.optInt("acTemp").toString(),
+        t.optInt("acPassTemp").toString(),
+        t.optInt("acWind").toString(),
+        t.optBoolean("mirrorHeat").toString(),
+        t.optString("wifiSsid")
+    ).joinToString(",")
+
+    @Synchronized
     fun applySimOp(op: String, arg1: String, arg2: String): String {
         when (op.trim()) {
             "reset" -> simTelemetry = buildDefaultTelemetry()
@@ -239,6 +298,11 @@ internal object JvmFallbackState {
 
     @Synchronized
     fun applyRealSignalsPatch(signalsJson: String): String {
+        mergeRealSignalsIntoState(signalsJson)
+        return getTelemetryJson()
+    }
+
+    private fun mergeRealSignalsIntoState(signalsJson: String) {
         runCatching {
             val patch = JSONObject(signalsJson)
             val it = patch.keys()
@@ -275,7 +339,6 @@ internal object JvmFallbackState {
                 simTelemetry.put("tripSource", "原车里程")
             }
         }
-        return getTelemetryJson()
     }
 
     private fun applyCoercedField(key: String, raw: Any?) {
@@ -325,6 +388,17 @@ internal object JvmFallbackState {
 
     fun setKv(key: String, value: String): String {
         if (key.isNotBlank()) kvMap[key.trim()] = value
+        return """{"ok":true}"""
+    }
+
+    @Synchronized
+    fun flushStorage(): String {
+        boundFilesDir?.let { dir ->
+            runCatching {
+                val obj = JSONObject(kvMap as Map<*, *>)
+                File(dir, "kv_store.json").writeText(obj.toString(2), Charsets.UTF_8)
+            }
+        }
         return """{"ok":true}"""
     }
 

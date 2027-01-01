@@ -10,6 +10,7 @@ pub mod event;
 pub mod feature_id;
 pub mod rpc;
 pub mod telemetry;
+pub mod telemetry_fingerprint;
 pub mod vehicle;
 
 pub use command::{

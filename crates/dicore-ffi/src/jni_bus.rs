@@ -1,7 +1,7 @@
 //! 车况遥测、`SimCar` 仿真、`BYDAutoFeatureIds` 检索、快捷车控与 LRC/方控领域的 JNI 安全出口。
 
 use dicore_auto::{lyric_window_at, parse_lrc, resolve_bound_action, resolve_byd_steering_key};
-use dicore_bus::{coerce_and_apply, execute_quick_action};
+use dicore_bus::execute_quick_action;
 use dicore_plugin::{is_bundled_core_plugin, CapabilityDomain};
 use dicore_protocol::{
     DiCoreError, FORBIDDEN_FEATURE_BRAKE_TORQUE, FORBIDDEN_FEATURE_POWERTRAIN_REQUEST,
@@ -12,8 +12,9 @@ use jni::sys::{jboolean, jint, jlong, jstring, JNI_TRUE};
 use jni::JNIEnv;
 use serde_json::{json, Value};
 
-use crate::guard::{into_jstring, read_jstring, run_guarded_direct_json};
+use crate::guard::{into_jstring, read_jstring, run_guarded_direct_json, run_guarded_raw_string};
 use crate::runtime::{with_global_runtime, DiCoreRuntime};
+use crate::telemetry_delta::encode_delta_wire;
 
 /// 获取当前最新 45+ 字段标准 `car.telemetry` JSON 字符串（对应 `CarOSNative.bydTelemetry()`）。
 #[no_mangle]
@@ -286,7 +287,25 @@ pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeSimApplyCom
     into_jstring(&env, &out)
 }
 
-/// 真车批量采样合并与会话行程计算（将宿主反射读到的字段合并入状态树并计算 `tripKm/tripElecKwh/tripFuelL`）。
+/// 后台轮询专用增量遥测出口：若无语义变化则返回空串 `""` 直接短路；有变化（或 `force == true`）返回 `"1\n<json>"` / `"0\n<json>"`。
+#[no_mangle]
+pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativePollTelemetryIfChanged(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    force: jboolean,
+) -> jstring {
+    let force_flag = force == JNI_TRUE;
+    let out = run_guarded_raw_string("", || {
+        with_global_runtime(|rt| {
+            rt.poll_telemetry_delta(force_flag)
+                .map(encode_delta_wire)
+                .unwrap_or_default()
+        })
+    });
+    into_jstring(&env, &out)
+}
+
+/// 真车批量采样合并与会话行程计算（将宿主反射读到的字段合并入状态树并计算 `tripKm/tripElecKwh/tripFuelL`，100% 向后兼容）。
 #[no_mangle]
 pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeApplyRealSignalsPatch(
     mut env: JNIEnv<'_>,
@@ -299,28 +318,35 @@ pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeApplyRealSi
             reason: format!("真车信号补丁 JSON 解析失败: {e}"),
         })?;
         with_global_runtime(|rt| {
-            let now = rt.now_system_ms();
-            let ev_cap = rt
-                .kv_store
-                .get_kv("car.ev_capacity", "18.3")
-                .parse::<f64>()
-                .unwrap_or(18.3);
-            let fuel_cap = rt
-                .kv_store
-                .get_kv("car.fuel_capacity", "48")
-                .parse::<f64>()
-                .unwrap_or(48.0);
-            if let Some(obj) = patch.as_object() {
-                for (k, v) in obj {
-                    let _ = coerce_and_apply(rt.sim_car.snapshot_mut(), k, v);
-                }
-            }
-            rt.sim_car.snapshot_mut().byd_sdk = true;
-            rt.trip_meter
-                .apply_to_real_snapshot(rt.sim_car.snapshot_mut(), now, ev_cap, fuel_cap);
+            rt.merge_real_signals_patch(&patch);
             serde_json::to_value(rt.sim_car.snapshot()).map_err(|e| DiCoreError::InvalidPayload {
                 reason: format!("序列化真车快照失败: {e}"),
             })
+        })
+    });
+    into_jstring(&env, &out)
+}
+
+/// 真车后台轮询专用增量采样出口：合并真车信号补丁后执行语义指纹比对，无变化返回空串 `""` 短路。
+#[no_mangle]
+pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeApplyRealSignalsPatchIfChanged(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    signals_json: JString<'_>,
+    force: jboolean,
+) -> jstring {
+    let force_flag = force == JNI_TRUE;
+    let out = run_guarded_raw_string("", || {
+        let Ok(raw) = read_jstring(&mut env, &signals_json) else {
+            return String::new();
+        };
+        let Ok(patch) = serde_json::from_str::<Value>(&raw) else {
+            return String::new();
+        };
+        with_global_runtime(|rt| {
+            rt.apply_real_signals_patch_delta(&patch, force_flag)
+                .map(encode_delta_wire)
+                .unwrap_or_default()
         })
     });
     into_jstring(&env, &out)
@@ -456,19 +482,5 @@ pub(crate) fn apply_sim_debug_op(
 }
 
 pub(crate) fn declared_perms_of(rt: &DiCoreRuntime, plugin_id: &str) -> Vec<String> {
-    let Ok(raw) = rt.plugin_manager.read_file(plugin_id, "manifest.json") else {
-        return Vec::new();
-    };
-    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-        return Vec::new();
-    };
-    val.get("permissions")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(ToString::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
+    rt.plugin_manager.declared_permissions(plugin_id)
 }

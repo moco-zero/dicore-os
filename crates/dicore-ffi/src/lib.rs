@@ -11,6 +11,7 @@ pub mod jni_bus;
 pub mod jni_config;
 pub mod jni_plugin;
 pub mod runtime;
+pub mod telemetry_delta;
 
 pub use dicore_protocol::DICORE_PROTOCOL_VERSION;
 pub use guard::{
@@ -18,3 +19,4 @@ pub use guard::{
     trigger_controlled_panic_json, FfiEnvelope,
 };
 pub use runtime::{with_global_runtime, DiCoreRuntime, KernelInitOptions, PluginCommandEnvelope};
+pub use telemetry_delta::{encode_delta_wire, TelemetryDeltaFrame};

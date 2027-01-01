@@ -91,6 +91,8 @@ pub struct DiCoreRuntime {
     pub(crate) core_config: HostConfigStore,
     pub(crate) kv_store: KvStore,
     pub(crate) studio_model: StudioModelStore,
+    pub(crate) last_pushed_telemetry: Option<dicore_protocol::TelemetrySnapshot>,
+    pub(crate) last_pushed_peripheral_sig: String,
     pending_actions: Vec<AutoAction>,
     sys_clock: SystemClock,
 }
@@ -126,6 +128,8 @@ impl DiCoreRuntime {
             core_config: HostConfigStore::new(),
             kv_store: KvStore::new(),
             studio_model: StudioModelStore::new(),
+            last_pushed_telemetry: None,
+            last_pushed_peripheral_sig: String::new(),
             pending_actions: Vec::new(),
             sys_clock,
         }
@@ -140,6 +144,8 @@ impl DiCoreRuntime {
         self.auto_engine = AutomationEngine::with_config(opts.automation);
         self.gateway = CapabilityGateway::with_builtin_cards();
         self.trip_meter = SessionTripMeter::new(boot_ms);
+        self.last_pushed_telemetry = None;
+        self.last_pushed_peripheral_sig.clear();
         self.pending_actions.clear();
 
         if let Some(ref raw_dir) = opts.files_dir {

@@ -3,6 +3,7 @@ package cc.dicore.caros.hardware
 import android.content.Context
 import android.os.SystemClock
 import cc.dicore.caros.ffi.RustCoreBridge
+import cc.dicore.caros.ffi.TelemetryPollDelta
 import org.json.JSONObject
 import java.lang.reflect.Modifier
 
@@ -127,7 +128,7 @@ class BydRawBridge(
     }
 
     /**
-     * 在独立后台单线程工作器上执行一次真车 14 组批量反射采样，合并进 Rust 会话行程状态树并返回最新 `car.telemetry` JSON。
+     * 在独立后台单线程工作器上执行一次真车 14 组批量反射采样，合并进 Rust 会话行程状态树并返回最新 `car.telemetry` JSON（100% 向后兼容）。
      */
     fun sampleRealTelemetryOnWorker(elapsedMs: Long = SystemClock.elapsedRealtime()): String {
         if (operatingMode != BridgeOperatingMode.BYD_HARDWARE_REFLECTION) {
@@ -136,6 +137,21 @@ class BydRawBridge(
         val autoSvc = runCatching { autoServiceProvider() }.getOrNull()
         val patchObj = poller.pollBatchSignals(autoSvc, elapsedMs)
         return RustCoreBridge.applyRealSignalsPatch(patchObj.toString())
+    }
+
+    /**
+     * 后台定时轮询专用增量采样通道：若车况较上次推送无语义变化（如 P 挡驻车静止），直接返回 `null` 短路。
+     */
+    fun sampleRealTelemetryDeltaOnWorker(
+        elapsedMs: Long = SystemClock.elapsedRealtime(),
+        force: Boolean = false
+    ): TelemetryPollDelta? {
+        if (operatingMode != BridgeOperatingMode.BYD_HARDWARE_REFLECTION) {
+            return RustCoreBridge.pollTelemetryIfChanged(force)
+        }
+        val autoSvc = runCatching { autoServiceProvider() }.getOrNull()
+        val patchObj = poller.pollBatchSignals(autoSvc, elapsedMs)
+        return RustCoreBridge.applyRealSignalsPatchIfChanged(patchObj.toString(), force)
     }
 
     /**

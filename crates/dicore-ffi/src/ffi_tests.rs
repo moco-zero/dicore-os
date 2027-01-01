@@ -129,6 +129,7 @@ fn test_l2_v2_runtime_bus_plugin_config_full_domain_contract() {
     // 2. 插件管理与 KV / 配置持久化契约
     assert!(rt.kv_store.set_kv("theme.slot", "3").is_ok());
     assert_eq!(rt.kv_store.get_kv("theme.slot", "5"), "3");
+    assert!(rt.kv_store.flush_now().is_ok());
     assert!(rt
         .core_config
         .set_config("api_key", "sk-ffiTestKey99")
@@ -138,6 +139,80 @@ fn test_l2_v2_runtime_bus_plugin_config_full_domain_contract() {
         .dump_public_json()
         .to_string()
         .contains("sk-ffiTestKey99"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_l2_parked_idle_telemetry_short_circuit_and_runtime_perm_cache_refresh() {
+    let dir = env::temp_dir().join("dicore_test_ffi_v023_delta");
+    let _ = fs::remove_dir_all(&dir);
+
+    let mut rt = DiCoreRuntime::new();
+    let _ = rt.init_with_options(KernelInitOptions {
+        throttle_window_ms: 60,
+        use_mock_source: true,
+        files_dir: Some(dir.to_string_lossy().to_string()),
+        ..KernelInitOptions::default()
+    });
+
+    // 1. 首帧轮询必须产出初始快照 + 外设变更标志；随后在 P 挡静止态连续轮询必须返回 None 短路
+    let first = rt.poll_telemetry_delta(false).unwrap_or(None);
+    assert!(first.is_some());
+    if let Some(f) = first {
+        assert!(f.peripheral_changed);
+    }
+    let second_idle = rt.poll_telemetry_delta(false).unwrap_or(None);
+    assert_eq!(
+        second_idle, None,
+        "P 挡静止且无车况变更时后台轮询必须返回 None 零推送"
+    );
+
+    // 2. 第三方插件初始未声明 byd.write -> 车控拒绝；写入带 byd.write 的 manifest 后缓存自动刷新 -> 立即放行且唤醒增量推送
+    assert!(rt
+        .plugin_manager
+        .create_plugin(&json!({"id": "ext-ac-panel"}), 1_000)
+        .is_ok());
+    let denied = execute_byd_action_in_runtime(
+        &mut rt,
+        "ext-ac-panel",
+        "ac_temp",
+        &json!({"value": 19}),
+        false,
+    );
+    assert_eq!(
+        denied.ok().and_then(|v| v.get("denied").cloned()),
+        Some(json!(true))
+    );
+
+    assert!(rt
+        .plugin_manager
+        .write_file(
+            "ext-ac-panel",
+            "manifest.json",
+            r#"{"id":"ext-ac-panel","permissions":["byd.write"]}"#,
+            2_000,
+        )
+        .is_ok());
+    let allowed = execute_byd_action_in_runtime(
+        &mut rt,
+        "ext-ac-panel",
+        "ac_temp",
+        &json!({"value": 19}),
+        false,
+    );
+    assert_eq!(
+        allowed.ok().and_then(|v| v.get("ok").cloned()),
+        Some(json!(true))
+    );
+
+    let woke_delta = rt.poll_telemetry_delta(false).unwrap_or(None);
+    assert!(woke_delta.is_some(), "空调温度变更后增量轮询必须立即唤醒");
+    if let Some(f) = woke_delta {
+        assert!(f.peripheral_changed);
+        assert!(f.telemetry_json.contains("\"acTemp\":19"));
+    }
+    assert_eq!(rt.poll_telemetry_delta(false).unwrap_or(None), None);
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -3,6 +3,16 @@ package cc.dicore.caros.ffi
 import org.json.JSONObject
 
 /**
+ * 后台遥测增量采样帧（仅当车况发生业务语义变化或显式强制刷新时返回，无变化时直接返回 `null` 短路）。
+ */
+data class TelemetryPollDelta(
+    /** 已序列化的完整标准 `car.telemetry` JSON 字符串。 */
+    val telemetryJson: String,
+    /** 本帧是否同时包含 `car.peripherals` 关注的外设摘要变更。 */
+    val peripheralChanged: Boolean
+)
+
+/**
  * DiCore Kotlin <-> Rust JNI 唯一跨语言安全桥接门面（v2.0 全域契约版）。
  *
  * 1. 真机与 ARM 模拟器运行时加载 `libdicore_jni.so`，将车况解码/仿真、插件管理、7 域权限网关、
@@ -96,6 +106,15 @@ object RustCoreBridge {
         nativeGetBydTelemetry()
     } else {
         JvmFallbackState.getTelemetryJson()
+    }
+
+    /**
+     * 后台轮询专用增量读取通道：P 挡静止且车况无变化时直接返回 `null`，消除 UI 主线程 `post`、`evaluateJavascript` 与二次 `JSONObject` 解析。
+     */
+    fun pollTelemetryIfChanged(force: Boolean = false): TelemetryPollDelta? = if (isNativeLoaded) {
+        decodeWireTelemetryDelta(nativePollTelemetryIfChanged(force))
+    } else {
+        JvmFallbackState.pollTelemetryDelta(force)
     }
 
     fun getBydCapabilities(privilegeCoreJson: String = "{}"): String = if (isNativeLoaded) {
@@ -228,6 +247,26 @@ object RustCoreBridge {
         nativeApplyRealSignalsPatch(signalsJson)
     } else {
         JvmFallbackState.applyRealSignalsPatch(signalsJson)
+    }
+
+    /**
+     * 真车后台轮询专用增量补丁合并通道：合并反射信号并比对语义指纹，无变化时直接返回 `null` 短路。
+     */
+    fun applyRealSignalsPatchIfChanged(
+        signalsJson: String,
+        force: Boolean = false
+    ): TelemetryPollDelta? = if (isNativeLoaded) {
+        decodeWireTelemetryDelta(nativeApplyRealSignalsPatchIfChanged(signalsJson, force))
+    } else {
+        JvmFallbackState.applyRealSignalsPatchDelta(signalsJson, force)
+    }
+
+    private fun decodeWireTelemetryDelta(rawWire: String): TelemetryPollDelta? {
+        if (rawWire.length < 4 || rawWire[1] != '\n') return null
+        val periphChanged = rawWire[0] == '1'
+        val jsonBody = rawWire.substring(2)
+        if (!jsonBody.startsWith("{")) return null
+        return TelemetryPollDelta(telemetryJson = jsonBody, peripheralChanged = periphChanged)
     }
 
     fun parseLrcWindow(lrcRaw: String, posMs: Long): String = if (isNativeLoaded) {
@@ -405,6 +444,10 @@ object RustCoreBridge {
     fun setKv(key: String, value: String): String =
         if (isNativeLoaded) nativeSetKv(key, value) else JvmFallbackState.setKv(key, value)
 
+    /** 立即同步刷盘所有待防抖合并写入的持久化 KV 数据（供 `MainActivity.onStop()` / `onDestroy()` 调用）。 */
+    fun flushStorage(): String =
+        if (isNativeLoaded) nativeFlushStorage() else JvmFallbackState.flushStorage()
+
     fun studioModel(): String = if (isNativeLoaded) {
         nativeStudioModel()
     } else {
@@ -463,6 +506,7 @@ object RustCoreBridge {
     @JvmStatic private external fun nativeSimulatePanicForTest(shouldPanic: Boolean): String
 
     @JvmStatic private external fun nativeGetBydTelemetry(): String
+    @JvmStatic private external fun nativePollTelemetryIfChanged(force: Boolean): String
     @JvmStatic private external fun nativeGetBydCapabilities(privilegeCoreJson: String): String
     @JvmStatic private external fun nativeLoadReflectedFids(fidsJson: String): String
     @JvmStatic private external fun nativeSearchBydFids(keyword: String, limit: Int): String
@@ -471,6 +515,7 @@ object RustCoreBridge {
     @JvmStatic private external fun nativeBydWriteFor(pluginId: String, device: String, fidOrKey: String, value: Int): String
     @JvmStatic private external fun nativeSimApplyCommand(op: String, keyOrState: String, valueStr: String): String
     @JvmStatic private external fun nativeApplyRealSignalsPatch(signalsJson: String): String
+    @JvmStatic private external fun nativeApplyRealSignalsPatchIfChanged(signalsJson: String, force: Boolean): String
     @JvmStatic private external fun nativeParseLrcWindow(lrcRaw: String, posMs: Long): String
     @JvmStatic private external fun nativeResolveSteeringKey(keyCode: Int, gesture: String): String
 
@@ -500,6 +545,7 @@ object RustCoreBridge {
     @JvmStatic private external fun nativeGetHostLlmCredentials(): String
     @JvmStatic private external fun nativeGetKv(key: String, defVal: String): String
     @JvmStatic private external fun nativeSetKv(key: String, value: String): String
+    @JvmStatic private external fun nativeFlushStorage(): String
     @JvmStatic private external fun nativeStudioModel(): String
     @JvmStatic private external fun nativeStudioStageKey(url: String, key: String): String
     @JvmStatic private external fun nativeStudioDiscardKey(): String

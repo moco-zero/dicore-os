@@ -110,7 +110,7 @@ pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeGetKv(
     into_jstring(&env, &out)
 }
 
-/// 写入持久化 KV 键值（对应 `CarOSNative.setKv(key, value)`）。
+/// 写入持久化 KV 键值（内存 `0ms` 即时更新，后台 `800ms` 防抖合并落盘，对应 `CarOSNative.setKv(key, value)`）。
 #[no_mangle]
 pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeSetKv(
     mut env: JNIEnv<'_>,
@@ -124,6 +124,24 @@ pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeSetKv(
         with_global_runtime(|rt| {
             rt.kv_store.set_kv(&k, &v)?;
             Ok(json!({ "ok": true }))
+        })
+    });
+    into_jstring(&env, &out)
+}
+
+/// 立即同步落盘所有待防抖写入的 KV 数据（供宿主 `MainActivity.onStop()` / `onDestroy()` 兜底调用）。
+#[no_mangle]
+pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeFlushStorage(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) -> jstring {
+    let out = run_guarded_direct_json(|| {
+        with_global_runtime(|rt| {
+            rt.kv_store.flush_now()?;
+            Ok(json!({
+                "ok": true,
+                "flushCount": rt.kv_store.flush_count(),
+            }))
         })
     });
     into_jstring(&env, &out)

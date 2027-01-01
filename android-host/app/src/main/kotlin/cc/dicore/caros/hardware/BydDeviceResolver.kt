@@ -2,11 +2,12 @@ package cc.dicore.caros.hardware
 
 import android.content.Context
 import java.lang.reflect.InvocationTargetException
+import java.lang.reflect.Method
 import java.util.Locale
 import kotlin.math.abs
 
 /**
- * 比亚迪 DiLink 车机设备组编号（`deviceType`）、`BYDAuto*Device` 实例缓存与底层反射调用器。
+ * 比亚迪 DiLink 车机设备组编号（`deviceType`）、`BYDAuto*Device` 实例缓存与反射 `Method` 缓存调用器。
  */
 internal class BydDeviceResolver(
     private val appContext: Context,
@@ -14,16 +15,44 @@ internal class BydDeviceResolver(
 ) {
 
     private val deviceCache = HashMap<String, Any>()
+    private val methodCacheLock = Any()
+    /** 缓存反射查找到的 `Method`（包含未找到方法的负缓存 `null`），消除每次车控/单点读取重复反射开销。 */
+    private val methodCache = HashMap<String, Method?>()
+
+    internal fun cachedMethodEntryCount(): Int = synchronized(methodCacheLock) { methodCache.size }
+
+    private fun resolveCachedMethod(targetClass: Class<*>, methodName: String, vararg paramTypes: Class<*>?): Method? {
+        val sig = buildString {
+            append(targetClass.name)
+            append('#')
+            append(methodName)
+            for (pt in paramTypes) {
+                append(':')
+                append(pt?.name ?: "void")
+            }
+        }
+        synchronized(methodCacheLock) {
+            if (methodCache.containsKey(sig)) {
+                return methodCache[sig]
+            }
+        }
+        val resolved = runCatching { targetClass.getMethod(methodName, *paramTypes) }.getOrNull()
+        synchronized(methodCacheLock) {
+            methodCache[sig] = resolved
+        }
+        return resolved
+    }
 
     fun invokeAutoSetInt(auto: Any?, deviceType: Int, fid: Int, value: Int): Int {
         if (auto == null) return -1
         return try {
-            val m = auto.javaClass.getMethod(
+            val m = resolveCachedMethod(
+                auto.javaClass,
                 "setInt",
                 Int::class.javaPrimitiveType,
                 Int::class.javaPrimitiveType,
                 Int::class.javaPrimitiveType
-            )
+            ) ?: return -1
             parseReturnCode(m.invoke(auto, deviceType, fid, value))
         } catch (t: Throwable) {
             if (unwrapCause(t) is SecurityException) -403 else -1
@@ -33,12 +62,13 @@ internal class BydDeviceResolver(
     fun invokeAutoSetIntArray(auto: Any?, deviceType: Int, fids: IntArray, values: IntArray): Int {
         if (auto == null) return -1
         return try {
-            val m = auto.javaClass.getMethod(
+            val m = resolveCachedMethod(
+                auto.javaClass,
                 "setIntArray",
                 Int::class.javaPrimitiveType,
                 IntArray::class.java,
                 IntArray::class.java
-            )
+            ) ?: return -1
             parseReturnCode(m.invoke(auto, deviceType, fids, values))
         } catch (t: Throwable) {
             if (unwrapCause(t) is SecurityException) -403 else -1
@@ -48,8 +78,9 @@ internal class BydDeviceResolver(
     fun invokeSpecificDeviceMethod(className: String, methodName: String, value: Int): Int {
         return try {
             val cls = classResolver(className)
-            val dev = cls.getMethod("getInstance", Context::class.java).invoke(null, appContext) ?: return -1
-            val method = dev.javaClass.getMethod(methodName, Int::class.javaPrimitiveType)
+            val getInst = resolveCachedMethod(cls, "getInstance", Context::class.java) ?: return -1
+            val dev = getInst.invoke(null, appContext) ?: return -1
+            val method = resolveCachedMethod(dev.javaClass, methodName, Int::class.javaPrimitiveType) ?: return -1
             val res = method.invoke(dev, value)
             if (res == null) 0 else parseReturnCode(res)
         } catch (t: Throwable) {
@@ -59,14 +90,18 @@ internal class BydDeviceResolver(
 
     fun tryAutoInt(auto: Any, deviceType: Int, fid: Int): Int? {
         runCatching {
-            val m = auto.javaClass.getMethod("getIntArray", Int::class.javaPrimitiveType, IntArray::class.java)
-            val r = m.invoke(auto, deviceType, intArrayOf(fid))
-            if (r is IntArray && r.size == 1 && r[0] != Int.MIN_VALUE && r[0] != Int.MAX_VALUE) return r[0]
+            val m = resolveCachedMethod(auto.javaClass, "getIntArray", Int::class.javaPrimitiveType, IntArray::class.java)
+            if (m != null) {
+                val r = m.invoke(auto, deviceType, intArrayOf(fid))
+                if (r is IntArray && r.size == 1 && r[0] != Int.MIN_VALUE && r[0] != Int.MAX_VALUE) return r[0]
+            }
         }
         runCatching {
-            val m = auto.javaClass.getMethod("getInt", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
-            val v = (m.invoke(auto, deviceType, fid) as? Number)?.toInt()
-            if (v != null && v != Int.MIN_VALUE && v != Int.MAX_VALUE) return v
+            val m = resolveCachedMethod(auto.javaClass, "getInt", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+            if (m != null) {
+                val v = (m.invoke(auto, deviceType, fid) as? Number)?.toInt()
+                if (v != null && v != Int.MIN_VALUE && v != Int.MAX_VALUE) return v
+            }
         }
         return null
     }
@@ -74,7 +109,8 @@ internal class BydDeviceResolver(
     fun tryAutoDouble(auto: Any, deviceType: Int, fid: Int): Double? {
         for (name in arrayOf("getDoubleArray", "getFloatArray")) {
             runCatching {
-                val m = auto.javaClass.getMethod(name, Int::class.javaPrimitiveType, IntArray::class.java)
+                val m = resolveCachedMethod(auto.javaClass, name, Int::class.javaPrimitiveType, IntArray::class.java)
+                    ?: return@runCatching
                 val r = m.invoke(auto, deviceType, intArrayOf(fid))
                 val v = when {
                     r is DoubleArray && r.size == 1 -> r[0]
@@ -86,7 +122,8 @@ internal class BydDeviceResolver(
         }
         for (name in arrayOf("getDouble", "getFloat")) {
             runCatching {
-                val m = auto.javaClass.getMethod(name, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+                val m = resolveCachedMethod(auto.javaClass, name, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+                    ?: return@runCatching
                 val v = (m.invoke(auto, deviceType, fid) as? Number)?.toDouble() ?: Double.NaN
                 if (v.isFinite() && abs(v) < 1e12) return v
             }
@@ -100,7 +137,8 @@ internal class BydDeviceResolver(
         if (deviceCache.containsKey(clsName)) return deviceCache[clsName]
         return runCatching {
             val cls = classResolver(clsName)
-            val inst = cls.getMethod("getInstance", Context::class.java).invoke(null, appContext)
+            val getInst = resolveCachedMethod(cls, "getInstance", Context::class.java) ?: return null
+            val inst = getInst.invoke(null, appContext)
             if (inst != null) deviceCache[clsName] = inst
             inst
         }.getOrNull()
@@ -109,12 +147,16 @@ internal class BydDeviceResolver(
     fun invokeDeviceGet(dev: Any, devType: Int, fid: Int): Int? {
         for (mn in arrayOf("get", "getInt", "getValue")) {
             runCatching {
-                val m2 = dev.javaClass.getMethod(mn, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
-                (m2.invoke(dev, devType, fid) as? Number)?.toInt()?.let { return it }
+                val m2 = resolveCachedMethod(dev.javaClass, mn, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+                if (m2 != null) {
+                    (m2.invoke(dev, devType, fid) as? Number)?.toInt()?.let { return it }
+                }
             }
             runCatching {
-                val m1 = dev.javaClass.getMethod(mn, Int::class.javaPrimitiveType)
-                (m1.invoke(dev, fid) as? Number)?.toInt()?.let { return it }
+                val m1 = resolveCachedMethod(dev.javaClass, mn, Int::class.javaPrimitiveType)
+                if (m1 != null) {
+                    (m1.invoke(dev, fid) as? Number)?.toInt()?.let { return it }
+                }
             }
         }
         return null
@@ -123,17 +165,18 @@ internal class BydDeviceResolver(
     fun invokeDeviceSet(dev: Any, devType: Int, fid: Int, value: Int): Boolean {
         for (mn in arrayOf("set", "setInt", "setValue")) {
             runCatching {
-                val m3 = dev.javaClass.getMethod(
+                val m3 = resolveCachedMethod(
+                    dev.javaClass,
                     mn,
                     Int::class.javaPrimitiveType,
                     Int::class.javaPrimitiveType,
                     Int::class.javaPrimitiveType
                 )
-                if (parseReturnCode(m3.invoke(dev, devType, fid, value)) == 0) return true
+                if (m3 != null && parseReturnCode(m3.invoke(dev, devType, fid, value)) == 0) return true
             }
             runCatching {
-                val m2 = dev.javaClass.getMethod(mn, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
-                if (parseReturnCode(m2.invoke(dev, fid, value)) == 0) return true
+                val m2 = resolveCachedMethod(dev.javaClass, mn, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+                if (m2 != null && parseReturnCode(m2.invoke(dev, fid, value)) == 0) return true
             }
         }
         return false
