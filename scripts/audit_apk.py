@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-DiCore v0.2.2 双 Flavor L4 APK 产物静态合规审计与 SHA-256 清单生成脚本。
+DiCore v0.2.3 双 Flavor L4 APK 产物静态合规审计与 SHA-256 清单生成脚本。
 
 在 GitHub Actions 组装完成双版本 Release 签名 APK 后强制执行六大硬门禁：
 1. 双包齐备与体积红线：
-   - `dist/cc.dicore.caros-v0.2.2-byd-direct-release.apk`（比亚迪宋PLUS DM-i / DiLink 4.0 免拦截直装版）
-   - `dist/cc.dicore.caros-v0.2.2-standard-launcher-release.apk`（标准系统桌面版）
+   - `dist/cc.dicore.caros-v0.2.3-byd-direct-release.apk`（比亚迪宋PLUS DM-i / DiLink 4.0 免拦截直装版）
+   - `dist/cc.dicore.caros-v0.2.3-standard-launcher-release.apk`（标准系统桌面版）
    两个 APK 体积均须 `<= 8.50 MB`；
 2. 二进制 `AndroidManifest.xml` (AXML String Pool + 原始 UTF-8/UTF-16LE 字节流 + `aapt2 dump xmltree`) 三重硬断言：
    - `byd-direct` 直装包：**严禁出现任何 `android.intent.category.HOME` 或 `HOME_ONLY` 字符串**（100% 杜绝比亚迪安装器拦截）；
    - `standard-launcher` 标准桌面包：**必须包含 `android.intent.category.HOME` 与 `android.intent.category.HOME_ONLY`**；
-   - 两个包均须具备 `package='cc.dicore.caros'`、`versionCode='202'`、`versionName='0.2.2'`、`targetSdkVersion:'30'` 及 46+ 项比亚迪权限；
-3. V1/V2/V3 持久化证书签名校验：必须通过 `apksigner verify --verbose --print-certs` 全方案验证，证书主体为 `CN=DiCore CarOS` 且双包证书指纹一致；
+   - 两个包均须具备 `package='cc.dicore.caros'`、`versionCode='203'`、`versionName='0.2.3'`、`targetSdkVersion:'30'` 及 46+ 项比亚迪权限；
+3. V1/V2/V3 证书签名与零入库密钥校验：必须通过 `apksigner verify --verbose --print-certs` 全方案验证，证书主体含 `CN=DiCore CarOS`（或由外部 Secret 注入）、双包证书指纹一致，且仓库工作树零 `.p12/.jks/.keystore` 私钥文件与零遗留硬编码口令；
 4. 双 ABI 原生库完整性：必须包含 `arm64-v8a` 与 `armeabi-v7a` `libdicore_jni.so`，已剥离调试符号且 `arm64-v8a` 满足 `>= 16384` (16KB) 页对齐；
 5. 1:1 原版前端资产完整性：`dashboard`、12 套主题壁纸及全部 14 个 `core-*` 内置插件 100% 齐备；
 6. 输出双包 `dist/SHA256SUMS.txt` 与结构化 Markdown 审计报告 `dist/audit-report.md`。
@@ -32,8 +32,8 @@ import zipfile
 from dataclasses import dataclass
 
 EXPECTED_PACKAGE = "cc.dicore.caros"
-EXPECTED_VERSION_CODE = "202"
-EXPECTED_VERSION_NAME = "0.2.2"
+EXPECTED_VERSION_CODE = "203"
+EXPECTED_VERSION_NAME = "0.2.3"
 EXPECTED_TARGET_SDK = "30"
 
 HOME_CATEGORY = "android.intent.category.HOME"
@@ -46,9 +46,12 @@ REQUIRED_ABIS = [
 REQUIRED_JNI_SYMBOLS = [
     b"Java_cc_dicore_caros_ffi_RustCoreBridge_nativeInit",
     b"Java_cc_dicore_caros_ffi_RustCoreBridge_nativeGetBydTelemetry",
+    b"Java_cc_dicore_caros_ffi_RustCoreBridge_nativePollTelemetryIfChanged",
     b"Java_cc_dicore_caros_ffi_RustCoreBridge_nativeApplyRealSignalsPatch",
+    b"Java_cc_dicore_caros_ffi_RustCoreBridge_nativeApplyRealSignalsPatchIfChanged",
     b"Java_cc_dicore_caros_ffi_RustCoreBridge_nativeLoadReflectedFids",
     b"Java_cc_dicore_caros_ffi_RustCoreBridge_nativePluginsList",
+    b"Java_cc_dicore_caros_ffi_RustCoreBridge_nativeFlushStorage",
 ]
 REQUIRED_CORE_ASSETS = [
     "assets/dashboard/index.html",
@@ -449,8 +452,8 @@ def main() -> int:
         src_direct = locate_flavor_apk(apk_outputs_root, "bydDirect")
         src_standard = locate_flavor_apk(apk_outputs_root, "standardLauncher")
 
-        direct_apk = dist_dir / "cc.dicore.caros-v0.2.2-byd-direct-release.apk"
-        standard_apk = dist_dir / "cc.dicore.caros-v0.2.2-standard-launcher-release.apk"
+        direct_apk = dist_dir / "cc.dicore.caros-v0.2.3-byd-direct-release.apk"
+        standard_apk = dist_dir / "cc.dicore.caros-v0.2.3-standard-launcher-release.apk"
         shutil.copy2(src_direct, direct_apk)
         shutil.copy2(src_standard, standard_apk)
 
@@ -493,7 +496,7 @@ def main() -> int:
     direct_mb = m_direct.apk_bytes / (1024 * 1024)
     std_mb = m_std.apk_bytes / (1024 * 1024)
     print(
-        f"::notice title=DiCore v0.2.2 Dual APK L4 Audit Passed::"
+        f"::notice title=DiCore v0.2.3 Dual APK L4 Audit Passed::"
         f"bydDirect={m_direct.apk_name} ({direct_mb:.2f}MB, {m_direct.apk_bytes}B, HOME={m_direct.has_home_category}/{m_direct.has_home_only_category}, bydPerms={m_direct.byd_perm_count}, arm64={m_direct.arm64_size}B/align={m_direct.arm64_align}, armv7={m_std.armv7_size}B, sha256={m_direct.sha256_hex}) | "
         f"standardLauncher={m_std.apk_name} ({std_mb:.2f}MB, {m_std.apk_bytes}B, HOME={m_std.has_home_category}/{m_std.has_home_only_category}, sha256={m_std.sha256_hex}) | "
         f"certSha256={m_direct.cert_sha256}",
@@ -502,7 +505,7 @@ def main() -> int:
 
     report_md = "\n".join(
         [
-            "## DiCore (迪核 CarOS Release v0.2.2) 双 Flavor L4 APK 产物静态审计报告",
+            "## DiCore (迪核 CarOS Release v0.2.3) 双 Flavor L4 APK 产物静态审计报告",
             "",
             "| 审计维度 | `byd-direct` (宋PLUS DM-i 免拦截直装版) | `standard-launcher` (标准桌面版) | 红线门禁 | 状态 |",
             "| :--- | :--- | :--- | :--- | :--- |",

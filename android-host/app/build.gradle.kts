@@ -19,8 +19,8 @@ android {
         minSdk = 24
         // 对齐小迪原版 targetSdk=30，规避 DiLink 4.0 (Android 10) 高 targetSdk 隐藏 API 反射与后台拉起限制
         targetSdk = 30
-        versionCode = 202
-        versionName = "0.2.2"
+        versionCode = 203
+        versionName = "0.2.3"
 
         // 仅打包车机主流 64 位与 32 位 ARM 双架构动态库，严控含 12 主题高清壁纸的通用 APK 体积 <= 8.5 MB
         ndk {
@@ -48,25 +48,21 @@ android {
         }
     }
 
-    // Release 签名配置：优先读取环境变量/CI Secret 注入证书，未指定时默认使用仓库持久化证书 keystore/dicore-release.p12，
-    // 确保比亚迪宋PLUS DM-i 车主后续下载新版本 APK 可直接覆盖安装升级，保留全部插件与个性化配置
+    // Release 签名配置：严格实行代码与私钥双轨安全隔离，彻底清零仓库内置密钥库与硬编码口令。
+    // 仅当环境变量 DICORE_KEYSTORE_PATH（且文件存在）、DICORE_KEYSTORE_PASSWORD、DICORE_KEY_ALIAS、DICORE_KEY_PASSWORD
+    // 全部非空时启用正式 V1+V2+V3 Release 签名；本地未配置环境变量时自动安全回退至 debug 签名。
     signingConfigs {
         create("release") {
-            val envKsPath = System.getenv("DICORE_KEYSTORE_PATH")
-            val persistentKs = rootProject.file("keystore/dicore-release.p12")
-            val resolvedKs = when {
-                !envKsPath.isNullOrBlank() && file(envKsPath).exists() -> file(envKsPath)
-                persistentKs.exists() -> persistentKs
-                else -> null
-            }
-            if (resolvedKs != null) {
-                storeFile = resolvedKs
-                storePassword = System.getenv("DICORE_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() }
-                    ?: "dicore_os_release_2027"
-                keyAlias = System.getenv("DICORE_KEY_ALIAS")?.takeIf { it.isNotBlank() }
-                    ?: "dicore_caros"
-                keyPassword = System.getenv("DICORE_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
-                    ?: "dicore_os_release_2027"
+            val ksPath = System.getenv("DICORE_KEYSTORE_PATH")?.trim().orEmpty()
+            val ksPass = System.getenv("DICORE_KEYSTORE_PASSWORD")?.trim().orEmpty()
+            val kAlias = System.getenv("DICORE_KEY_ALIAS")?.trim().orEmpty()
+            val kPass = System.getenv("DICORE_KEY_PASSWORD")?.trim().orEmpty()
+            val ksFile = if (ksPath.isNotEmpty()) file(ksPath) else null
+            if (ksFile != null && ksFile.isFile && ksPass.isNotEmpty() && kAlias.isNotEmpty() && kPass.isNotEmpty()) {
+                storeFile = ksFile
+                storePassword = ksPass
+                keyAlias = kAlias
+                keyPassword = kPass
                 enableV1Signing = true
                 enableV2Signing = true
                 enableV3Signing = true

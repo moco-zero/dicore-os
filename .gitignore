@@ -21,11 +21,11 @@ android-host/app/src/main/jniLibs/
 # 保留 Gradle Wrapper 核心引导包以支持离线与 CI 一键构建
 !android-host/gradle/wrapper/gradle-wrapper.jar
 
-# 签名密钥与临时证书（仅显式保留项目固定开源发布证书以支持车机直装覆盖升级不丢配置）
+# 签名密钥与证书硬隔离（严禁将任何 .p12 / .jks / .keystore 私钥文件提交入库）
 *.jks
 *.keystore
 *.p12
-!android-host/keystore/dicore-release.p12
+android-host/keystore/
 
 # IDE 与操作系统临时文件
 .idea/

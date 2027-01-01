@@ -1,21 +1,34 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-DiCore 架构门禁审计脚本：极简门面（Facade-Only）行数与纯净度检查器。
-
-强制规则（《DiCore 架构与测试总纲 v1.0》一.2 & 二.2.1）：
-1. 任何 Crate 的 `src/lib.rs` 及任何 `mod.rs` 单文件不得超过 60 行；
-2. `lib.rs` 与 `mod.rs` 严禁编写具体业务 `struct`、`enum`、`trait`、`fn`、`const` 或 `#[cfg(test)]`。
+DiCore 架构与安全门禁审计脚本：
+1. 极简门面（Facade-Only）行数与纯净度检查：任何 Crate 的 `src/lib.rs` 及任何 `mod.rs` 单文件不得超过 60 行，
+   严禁编写具体业务 `struct`、`enum`、`trait`、`fn`、`const` 或 `#[cfg(test)]`；
+2. 签名密钥零入库与零硬编码口令永久门禁：扫描仓库工作树，若发现任何 `.p12` / `.jks` / `.keystore` 文件
+   或任何源码残留旧版硬编码密钥口令字符串，则立即失败退出。
 """
 
 from __future__ import annotations
 
+import os
 import pathlib
 import re
 import sys
 
 # 门面文件最大允许行数
 MAX_FACADE_LINES = 60
+
+# 禁止入库的密钥库文件后缀集合
+FORBIDDEN_KEYSTORE_SUFFIXES = {".p12", ".jks", ".keystore"}
+
+# 禁止出现在仓库任何文件中的历史硬编码签名口令（分段拼接确保本审计脚本自身不含该字面量）
+FORBIDDEN_LEGACY_PASS = "dicore_os_" + "release_2027"
+
+# 扫描工作树时跳过的构建缓存与版本控制内部目录
+SKIP_WALK_DIRS = {".git", "target", "dist", ".gradle", "build", ".cxx", ".idea", "jniLibs"}
+
+# 不做 UTF-8 文本扫描的静态二进制扩展名
+BINARY_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico", ".jar", ".so", ".apk", ".woff", ".woff2", ".ttf"}
 
 # 严禁出现在门面文件中的业务实现或测试定义模式
 FORBIDDEN_PATTERNS = [
@@ -28,7 +41,37 @@ FORBIDDEN_PATTERNS = [
 ]
 
 
+def audit_repository_secret_hygiene(repo_root: pathlib.Path, errors: list[str]) -> int:
+    """扫描仓库工作树，硬拦截任何入库私钥证书文件（.p12/.jks/.keystore）与残留硬编码口令。"""
+    scanned_files = 0
+    for cur_root, dir_names, file_names in os.walk(repo_root):
+        dir_names[:] = [d for d in dir_names if d not in SKIP_WALK_DIRS]
+        root_path = pathlib.Path(cur_root)
+        for fname in file_names:
+            fpath = root_path / fname
+            rel = fpath.relative_to(repo_root).as_posix()
+            suffix = fpath.suffix.lower()
+            if suffix in FORBIDDEN_KEYSTORE_SUFFIXES:
+                errors.append(f"[私钥泄漏门禁] 严禁在仓库工作树存放签名密钥文件: {rel}")
+                continue
+            if suffix in BINARY_EXTENSIONS:
+                continue
+            scanned_files += 1
+            try:
+                text = fpath.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            if FORBIDDEN_LEGACY_PASS in text:
+                errors.append(f"[硬编码口令门禁] 发现残留的历史硬编码签名口令字符串: {rel}")
+    return scanned_files
+
+
 def main() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8")
+
     repo_root = pathlib.Path(__file__).resolve().parent.parent
     crates_dir = repo_root / "crates"
     facade_files = sorted(
@@ -40,12 +83,12 @@ def main() -> int:
         return 1
 
     errors: list[str] = []
-    print("=== DiCore 极简门面（Facade-Only）架构合规审计 ===")
+    print("=== DiCore 极简门面（Facade-Only）与零私钥安全门禁审计 ===")
     for path in facade_files:
         rel = path.relative_to(repo_root).as_posix()
         lines = path.read_text(encoding="utf-8").splitlines()
         line_count = len(lines)
-        print(f"  [检查] {rel}: {line_count} 行 (上限 {MAX_FACADE_LINES} 行)")
+        print(f"  [门面检查] {rel}: {line_count} 行 (上限 {MAX_FACADE_LINES} 行)")
 
         if line_count > MAX_FACADE_LINES:
             errors.append(f"{rel}: 行数超标 ({line_count} > {MAX_FACADE_LINES})")
@@ -58,13 +101,16 @@ def main() -> int:
                 if regex.search(line):
                     errors.append(f"{rel}:{idx}: {reason} -> `{stripped}`")
 
+    scanned_count = audit_repository_secret_hygiene(repo_root, errors)
+    print(f"  [密钥门禁] 已扫描工作树 {scanned_count} 个文本源码/配置文件，确认零 .p12/.jks/.keystore 且零遗留口令")
+
     if errors:
-        print("\n[审计失败] 发现违反极简门面规范的代码：", file=sys.stderr)
+        print("\n[审计失败] 发现违反架构或安全门禁的问题：", file=sys.stderr)
         for err in errors:
             print(f"  - {err}", file=sys.stderr)
         return 1
 
-    print(f"[审计通过] 共核验 {len(facade_files)} 个门面文件，100% 满足 <= {MAX_FACADE_LINES} 行零业务堆砌红线！")
+    print(f"[审计通过] 共核验 {len(facade_files)} 个门面文件 (100% <= {MAX_FACADE_LINES} 行) 及全仓零私钥安全门禁！")
     return 0
 
 
