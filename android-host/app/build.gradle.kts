@@ -106,6 +106,11 @@ android {
     }
 }
 
+// 确保 AGP 8.5+ 在执行 Robolectric L3 单元测试前已完成 assets/ 目录合并，使 context.assets 可直接读取 14 个内置插件
+tasks.matching { it.name.startsWith("test") && it.name.endsWith("UnitTest") }.configureEach {
+    dependsOn("mergeDebugAssets")
+}
+
 dependencies {
     // 生产运行期保持零臃肿第三方 UI 依赖，100% 采用原生轻量视图以确保 APK 远小于 6.5 MB 红线
     // L3 无头宿主组件测试依赖（JUnit 4 + Robolectric 模拟 API 24~34 视图事件与降级环境）

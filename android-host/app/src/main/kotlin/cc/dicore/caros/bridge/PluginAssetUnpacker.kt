@@ -35,10 +35,11 @@ object PluginAssetUnpacker {
      * 首次启动时将 APK `assets/builtin_plugins/core-*` 解包至 `<filesDir>/plugins/`（交由 Rust `PluginManager` 原子落盘，保留用户已有编辑）。
      */
     fun ensureAllBuiltinsExtracted(context: Context): Int {
-        val assetMgr = context.assets ?: return 0
-        val discovered = runCatching {
-            assetMgr.list("builtin_plugins")?.toList()
-        }.getOrNull().takeIf { !it.isNullOrEmpty() } ?: CORE_BUILTIN_IDS
+        val assetMgr = context.assets
+        val fromAssets = runCatching {
+            assetMgr?.list("builtin_plugins")?.toList()
+        }.getOrNull().orEmpty()
+        val discovered = (CORE_BUILTIN_IDS + fromAssets).distinct()
 
         var unpacked = 0
         for (id in discovered) {
@@ -58,20 +59,40 @@ object PluginAssetUnpacker {
     fun readStockPluginFilesJson(context: Context, pluginId: String): String? {
         val safeId = pluginId.trim()
         if (safeId.isEmpty() || safeId.contains("..") || safeId.contains("/")) return null
-        val assetMgr = context.assets ?: return null
+        val assetMgr = context.assets
         val basePath = "builtin_plugins/$safeId"
-        val listed = runCatching { assetMgr.list(basePath)?.toList() }.getOrNull().orEmpty()
-        val entries = listed.ifEmpty { listOf("manifest.json", "plugin.js", "plugin.css") }
+        val listed = runCatching { assetMgr?.list(basePath)?.toList() }.getOrNull().orEmpty()
+        val entries = (listOf("manifest.json", "plugin.js", "plugin.css") + listed).distinct()
 
         val fileMap = JSONObject()
-        for (entryName in entries) {
-            if (entryName.isBlank() || entryName.contains("/")) continue
+        for (rawEntry in entries) {
+            val entryName = rawEntry.substringAfterLast('/').substringAfterLast('\\').trim()
+            if (entryName.isBlank() || entryName.contains("..")) continue
             val text = runCatching {
-                assetMgr.open("$basePath/$entryName").bufferedReader(Charsets.UTF_8).use { it.readText() }
-            }.getOrNull() ?: continue
-            fileMap.put(entryName, text)
+                assetMgr?.open("$basePath/$entryName")?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+            }.getOrNull()?.takeIf { it.isNotBlank() }
+                ?: readHostDevSourceAssetFallback(basePath, entryName)
+                ?: continue
+            fileMap.put(entryName, text.trimStart('\uFEFF'))
         }
         return if (fileMap.has("manifest.json")) fileMap.toString() else null
+    }
+
+    private fun readHostDevSourceAssetFallback(basePath: String, entryName: String): String? {
+        val cwd = java.io.File(System.getProperty("user.dir") ?: ".")
+        val roots = listOf(
+            java.io.File(cwd, "src/main/assets"),
+            java.io.File(cwd, "app/src/main/assets"),
+            java.io.File(cwd, "android-host/app/src/main/assets"),
+            java.io.File(cwd.parentFile ?: cwd, "app/src/main/assets")
+        )
+        for (root in roots) {
+            val candidate = java.io.File(root, "$basePath/$entryName")
+            if (candidate.isFile) {
+                return runCatching { candidate.readText(Charsets.UTF_8) }.getOrNull()
+            }
+        }
+        return null
     }
 
     /**
