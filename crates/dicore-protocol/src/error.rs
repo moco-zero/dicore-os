@@ -3,8 +3,8 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// DiCore 微内核跨语言协议版本号。
-pub const DICORE_PROTOCOL_VERSION: &str = "1.0.0";
+/// DiCore 微内核跨语言协议版本号（v2.0 原版前端 1:1 契约兼容版）。
+pub const DICORE_PROTOCOL_VERSION: &str = "2.0.0";
 
 /// DiCore 微内核统一错误枚举。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)]
@@ -43,6 +43,20 @@ pub enum DiCoreError {
         reason: String,
     },
 
+    /// 文件原子读写、快照轮转或本机套接字 I/O 失败。
+    #[error("文件系统或本机通信异常: {reason}")]
+    IoFailure {
+        /// 失败原因说明。
+        reason: String,
+    },
+
+    /// 乐观锁版本冲突或目标状态不满足前置约束。
+    #[error("状态或并发冲突: {reason}")]
+    Conflict {
+        /// 冲突原因说明。
+        reason: String,
+    },
+
     /// FFI 边界捕获到未预期内部异常并已完成安全隔离。
     #[error("FFI 边界已隔离内部异常: {reason}")]
     FfiPanicIsolated {
@@ -59,6 +73,8 @@ impl DiCoreError {
             Self::UnsafeFeatureBlocked { .. } => "UNSAFE_FEATURE_BLOCKED",
             Self::PermissionDenied { .. } => "PERMISSION_DENIED",
             Self::InvalidPayload { .. } => "INVALID_PAYLOAD",
+            Self::IoFailure { .. } => "IO_FAILURE",
+            Self::Conflict { .. } => "CONFLICT",
             Self::FfiPanicIsolated { .. } => "FFI_PANIC_ISOLATED",
         }
     }

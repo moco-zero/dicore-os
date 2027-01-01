@@ -14,3 +14,5 @@ workspace = true
 
 [dependencies]
 dicore-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
