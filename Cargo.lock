@@ -31,8 +31,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "dicore-adb"
+version = "0.2.0"
+dependencies = [
+ "dicore-protocol",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "dicore-auto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "dicore-protocol",
  "serde",
@@ -40,14 +49,25 @@ dependencies = [
 
 [[package]]
 name = "dicore-bus"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "dicore-protocol",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "dicore-config"
+version = "0.2.0"
+dependencies = [
+ "dicore-protocol",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
 name = "dicore-ffi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "dicore-auto",
  "dicore-bus",
@@ -60,7 +80,7 @@ dependencies = [
 
 [[package]]
 name = "dicore-plugin"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "dicore-auto",
  "dicore-protocol",
@@ -70,7 +90,7 @@ dependencies = [
 
 [[package]]
 name = "dicore-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",

@@ -1,0 +1,18 @@
+# dicore-config：DiCore 核心配置、持久化 KV 存储引擎与 API 端点规范化/密钥脱敏模块
+
+[package]
+name = "dicore-config"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "DiCore 宿主核心配置、原子持久化 KV 存储与大模型/语音 API 密钥脱敏规范化模块"
+
+[lints]
+workspace = true
+
+[dependencies]
+dicore-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true

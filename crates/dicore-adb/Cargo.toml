@@ -1,0 +1,18 @@
+# dicore-adb：纯 Rust 本机 127.0.0.1:5555 ADB 协议栈与一键特权自授权命令编排器
+
+[package]
+name = "dicore-adb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "DiCore 纯 Rust 本机回环 ADB TCP 握手执行器与系统特权自授权脚本编排模块"
+
+[lints]
+workspace = true
+
+[dependencies]
+dicore-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
