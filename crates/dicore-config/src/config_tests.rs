@@ -101,11 +101,68 @@ fn test_l1_kv_store_defaults_persistence_and_sensitive_filter() {
     assert_eq!(kv.get_kv("ui.force_land", "false"), "true");
     assert!(kv.set_kv("theme.slot", "8").is_ok());
     assert!(kv.set_kv("user_api_token", "sk-shouldNotLeak").is_ok());
+    assert!(kv.flush_now().is_ok());
 
     let reloaded = KvStore::load_or_default(&kv_path);
     assert_eq!(reloaded.get_kv("theme.slot", "5"), "8");
     assert!(is_sensitive_kv_key("user_api_token"));
     assert!(reloaded.get_studio_safe_kv("user_api_token").is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_l1_kv_write_behind_immediate_memory_read_debounce_coalescing_and_flush_now() {
+    use std::thread;
+    use std::time::Duration;
+
+    use crate::kv_flusher::DEFAULT_KV_DEBOUNCE_MS;
+
+    assert_eq!(DEFAULT_KV_DEBOUNCE_MS, 800);
+
+    let dir = env::temp_dir().join("dicore_test_kv_flusher_v023");
+    let _ = fs::remove_dir_all(&dir);
+    let kv_path = dir.join("kv_store.json");
+
+    // 1. 使用 120ms 测试窗口验证：连续 20 次高频 set_kv 内存 0ms 即时可读，且仅触发 1 次合并原子落盘
+    let mut kv = KvStore::with_debounce_ms(120);
+    kv.set_storage_path(&kv_path);
+
+    for idx in 1..=20 {
+        let val = idx.to_string();
+        assert!(kv.set_kv("theme.slot", &val).is_ok());
+        assert_eq!(kv.get_kv("theme.slot", "0"), val);
+    }
+    assert_eq!(
+        kv.flush_count(),
+        0,
+        "防抖窗口尚未到期前不得同步阻塞调用线程写盘"
+    );
+    assert!(kv.has_pending_flush());
+
+    thread::sleep(Duration::from_millis(260));
+    assert_eq!(
+        kv.flush_count(),
+        1,
+        "连续 20 次写入必须合并为恰好 1 次磁盘原子落盘"
+    );
+    assert!(!kv.has_pending_flush());
+
+    let from_disk = KvStore::load_or_default(&kv_path);
+    assert_eq!(from_disk.get_kv("theme.slot", "0"), "20");
+
+    // 2. 验证默认 800ms 窗口下调用 flush_now()（熄火/onStop 场景）无需等待 800ms 即可立即同步持久化
+    let mut prod_kv = KvStore::load_or_default(&kv_path);
+    assert!(prod_kv
+        .set_kv("ignition.guard", "flushed_immediately")
+        .is_ok());
+    assert_eq!(prod_kv.get_kv("ignition.guard", ""), "flushed_immediately");
+    assert!(prod_kv.flush_now().is_ok());
+    assert!(!prod_kv.has_pending_flush());
+    assert_eq!(prod_kv.flush_count(), 1);
+
+    let reloaded = KvStore::load_or_default(&kv_path);
+    assert_eq!(reloaded.get_kv("ignition.guard", ""), "flushed_immediately");
 
     let _ = fs::remove_dir_all(&dir);
 }

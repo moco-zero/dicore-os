@@ -6,6 +6,7 @@
 
 pub mod api_rules;
 pub mod core_config;
+pub mod kv_flusher;
 pub mod kv_store;
 pub mod studio_model;
 
@@ -14,5 +15,6 @@ pub use api_rules::{
     origin_of, redact_sensitive_text, validate_api_key,
 };
 pub use core_config::{HostConfigStore, DEFAULT_LLM_BASE_URL, DEFAULT_SPEECH_BASE_URL};
+pub use kv_flusher::{KvWriteBehindFlusher, DEFAULT_KV_DEBOUNCE_MS};
 pub use kv_store::KvStore;
 pub use studio_model::{StudioModelStore, DEFAULT_STUDIO_MODEL};

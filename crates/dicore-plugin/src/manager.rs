@@ -1,7 +1,9 @@
 //! 对齐原版 `PluginManager.java` 的热重载插件生命周期管理、内置插件解包、原子写入与乐观锁更新引擎。
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 use dicore_protocol::DiCoreError;
 use serde_json::{json, Value};
@@ -13,11 +15,23 @@ use crate::backup::{
 use crate::gateway::CapabilityGateway;
 use crate::manifest::{is_bundled_core_plugin, sanitize_plugin_id, validate_flat_plugin_filename};
 
-/// 热重载桌面插件文件系统管理器（工作于 `<filesDir>/plugins/`）。
-#[derive(Debug, Clone)]
+/// 热重载桌面插件文件系统管理器（工作于 `<filesDir>/plugins/`，内置 `manifest.json` 权限声明内存缓存）。
+#[derive(Debug)]
 pub struct PluginManager {
     plugins_root: PathBuf,
     snapshot_seq: u64,
+    declared_perms_cache: Mutex<BTreeMap<String, Vec<String>>>,
+}
+
+impl Clone for PluginManager {
+    fn clone(&self) -> Self {
+        let cloned_cache = lock_perms_cache(&self.declared_perms_cache).clone();
+        Self {
+            plugins_root: self.plugins_root.clone(),
+            snapshot_seq: self.snapshot_seq,
+            declared_perms_cache: Mutex::new(cloned_cache),
+        }
+    }
 }
 
 impl PluginManager {
@@ -26,12 +40,53 @@ impl PluginManager {
         Self {
             plugins_root: plugins_root.into(),
             snapshot_seq: 1,
+            declared_perms_cache: Mutex::new(BTreeMap::new()),
         }
     }
 
     /// 获取可写插件根目录路径。
     pub fn plugins_root(&self) -> &Path {
         &self.plugins_root
+    }
+
+    /// 读取指定插件 `manifest.json` 声明的权限域列表（命中内存缓存时 `0` 磁盘 I/O；插件变更时自动失效刷新）。
+    pub fn declared_permissions(&self, plugin_id: &str) -> Vec<String> {
+        let Ok(safe_id) = sanitize_plugin_id(plugin_id) else {
+            return Vec::new();
+        };
+        {
+            let cache = lock_perms_cache(&self.declared_perms_cache);
+            if let Some(cached) = cache.get(&safe_id) {
+                return cached.clone();
+            }
+        }
+        let perms = self
+            .read_file(&safe_id, "manifest.json")
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .map(|val| extract_manifest_permissions(&val))
+            .unwrap_or_default();
+        lock_perms_cache(&self.declared_perms_cache).insert(safe_id, perms.clone());
+        perms
+    }
+
+    /// 使指定插件的权限声明内存缓存立即失效。
+    pub fn invalidate_permissions_cache(&self, plugin_id: &str) {
+        let mut cache = lock_perms_cache(&self.declared_perms_cache);
+        cache.remove(plugin_id.trim());
+        if let Ok(safe_id) = sanitize_plugin_id(plugin_id) {
+            cache.remove(&safe_id);
+        }
+    }
+
+    /// 清空全部插件权限声明内存缓存。
+    pub fn clear_permissions_cache(&self) {
+        lock_perms_cache(&self.declared_perms_cache).clear();
+    }
+
+    /// 返回当前已缓存权限声明的插件条目数（供 L1 缓存命中与失效一致性单测断言）。
+    pub fn cached_permissions_count(&self) -> usize {
+        lock_perms_cache(&self.declared_perms_cache).len()
     }
 
     /// 确保单个内置插件已解包至 `files/plugins/<id>/`（若已存在 `manifest.json` 则绝不覆盖用户修改）。
@@ -52,6 +107,7 @@ impl PluginManager {
             let safe_file = validate_flat_plugin_filename(raw_name)?;
             write_text_atomic(&target_dir.join(safe_file), content)?;
         }
+        self.invalidate_permissions_cache(&safe_id);
         Ok(true)
     }
 
@@ -143,6 +199,7 @@ impl PluginManager {
                         .collect()
                 })
                 .unwrap_or_default();
+            lock_perms_cache(&self.declared_perms_cache).insert(dir_id.clone(), declared.clone());
             let granted = gateway.granted_domain_strings(&dir_id, bundled, &declared);
 
             obj.insert("id".to_string(), json!(dir_id));
@@ -207,6 +264,7 @@ impl PluginManager {
         }
 
         write_text_atomic(&target, content)?;
+        self.invalidate_permissions_cache(&safe_id);
         let backups = count_snapshots(&self.plugins_root, &safe_id);
         Ok(json!({
             "ok": true,
@@ -318,6 +376,7 @@ impl PluginManager {
             })?;
         write_text_atomic(&dir.join("manifest.json"), &manifest_str)?;
         write_text_atomic(&dir.join("plugin.js"), code)?;
+        self.invalidate_permissions_cache(&safe_id);
 
         Ok(json!({
             "ok": true,
@@ -353,13 +412,15 @@ impl PluginManager {
         }))
     }
 
-    /// 一键回滚插件至最近一次（或指定名称）备份快照。
+    /// 一键回滚插件至最近一次（或指定名称）备份快照（自动失效权限声明缓存）。
     pub fn rollback(
         &mut self,
         plugin_id: &str,
         snapshot_name: Option<&str>,
     ) -> Result<Value, DiCoreError> {
-        rollback_snapshot(&self.plugins_root, plugin_id, snapshot_name)
+        let res = rollback_snapshot(&self.plugins_root, plugin_id, snapshot_name)?;
+        self.invalidate_permissions_cache(plugin_id);
+        Ok(res)
     }
 
     /// 列出指定插件的历史快照清单。
@@ -395,6 +456,7 @@ impl PluginManager {
             let safe_file = validate_flat_plugin_filename(raw_name)?;
             write_text_atomic(&dir.join(safe_file), content)?;
         }
+        self.invalidate_permissions_cache(&safe_id);
         Ok(json!({
             "ok": true,
             "id": safe_id,
@@ -421,6 +483,7 @@ impl PluginManager {
         fs::remove_dir_all(&dir).map_err(|e| DiCoreError::IoFailure {
             reason: format!("删除插件 '{safe_id}' 失败: {e}"),
         })?;
+        self.invalidate_permissions_cache(&safe_id);
         Ok(json!({
             "ok": true,
             "id": safe_id,
@@ -431,6 +494,27 @@ impl PluginManager {
         let cur = self.snapshot_seq;
         self.snapshot_seq = self.snapshot_seq.wrapping_add(1);
         cur
+    }
+}
+
+fn extract_manifest_permissions(val: &Value) -> Vec<String> {
+    val.get("permissions")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn lock_perms_cache(
+    mutex: &Mutex<BTreeMap<String, Vec<String>>>,
+) -> MutexGuard<'_, BTreeMap<String, Vec<String>>> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
     }
 }
 

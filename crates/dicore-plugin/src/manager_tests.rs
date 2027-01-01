@@ -214,3 +214,59 @@ fn test_l1_studio_diagnostics_ring_buffer_and_secret_redaction() {
     assert!(snap_str.contains("sk-***"));
     assert!(snap_str.contains("ark-***"));
 }
+
+#[test]
+fn test_l1_plugin_permissions_memory_cache_and_invalidation_consistency() {
+    let dir = env::temp_dir().join("dicore_test_plugin_perm_cache_v023");
+    let _ = fs::remove_dir_all(&dir);
+
+    let mut mgr = PluginManager::new(&dir);
+    assert_eq!(mgr.cached_permissions_count(), 0);
+
+    // 1. 创建初始无 byd.write 声明的第三方插件并验证权限读取写入内存缓存
+    let created = mgr.create_plugin(
+        &json!({
+            "id": "user-climate-bar",
+            "name": "自定义空调条",
+            "slot": "extra-cards"
+        }),
+        1_000,
+    );
+    assert!(created.is_ok());
+    assert_eq!(
+        mgr.declared_permissions("user-climate-bar"),
+        Vec::<String>::new()
+    );
+    assert_eq!(mgr.cached_permissions_count(), 1);
+
+    // 2. 更新 manifest.json 声明 byd.write 后，内存缓存必须自动失效并即时读出最新权限
+    let updated_manifest =
+        r#"{"id":"user-climate-bar","name":"自定义空调条","permissions":["byd.read","byd.write"]}"#;
+    assert!(mgr
+        .write_file("user-climate-bar", "manifest.json", updated_manifest, 2_000)
+        .is_ok());
+    assert_eq!(
+        mgr.cached_permissions_count(),
+        0,
+        "write_file 修改清单后必须立即淘汰旧缓存"
+    );
+    assert_eq!(
+        mgr.declared_permissions("user-climate-bar"),
+        vec!["byd.read".to_string(), "byd.write".to_string()]
+    );
+    assert_eq!(mgr.cached_permissions_count(), 1);
+
+    // 3. 回滚至上一份快照后，缓存再次自动失效并回到空权限声明
+    assert!(mgr.rollback("user-climate-bar", None).is_ok());
+    assert_eq!(mgr.cached_permissions_count(), 0);
+    assert_eq!(
+        mgr.declared_permissions("user-climate-bar"),
+        Vec::<String>::new()
+    );
+
+    // 4. 删除插件后缓存自动清理
+    assert!(mgr.delete_plugin("user-climate-bar", 3_000).is_ok());
+    assert_eq!(mgr.cached_permissions_count(), 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
