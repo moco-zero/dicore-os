@@ -17,6 +17,7 @@ import cc.dicore.caros.bridge.CarOSNativeBridge
 import cc.dicore.caros.bridge.HostEventEmitter
 import cc.dicore.caros.bridge.PluginAssetUnpacker
 import cc.dicore.caros.ffi.RustCoreBridge
+import cc.dicore.caros.ffi.TelemetryPollDelta
 import cc.dicore.caros.hardware.BridgeOperatingMode
 import cc.dicore.caros.hardware.BydRawBridge
 import cc.dicore.caros.pip.PipDisplayHost
@@ -39,9 +40,9 @@ import kotlin.math.hypot
  *
  * 严格遵循《DiCore 架构与测试总纲 v2.0》三.2 双层叠加与桥接契约：
  * - **Layer 0（底层）**：[PipDisplayHost] 动态对齐前端 `#pip-hole` 物理像素矩形，承载高德/百度导航 `VirtualDisplay`；
- * - **Layer 1（顶层）**：[CarDashboardWebView] 全透明加载原版 `file:///android_asset/dashboard/index.html`，
+ * - **Layer 1（顶层）**：[CarDashboardWebView] 全透明加载虚拟安全域 `https://appassets.androidplatform.net/assets/dashboard/index.html`，
  *   挂载 `"CarOSNative"` 同名桥接并基于 [TouchPassThroughController] 实现零延迟触摸穿透与模态防误触锁死；
- * - **受信覆盖层**：[StudioWindow] 挂载 `"Studio"` 同名桥接，支持顶部居中（`downY < 34dp`, `|downX - width/2| < 110dp`）
+ * - **受信覆盖层**：[StudioWindow] 按需懒加载挂载 `"Studio"` 同名桥接，支持顶部居中（`downY < 34dp`, `|downX - width/2| < 110dp`）
  *   长按 `850ms` 原生逃生手势一键呼出插件工作室。
  */
 class MainActivity : Activity(), HostEventEmitter {
@@ -68,9 +69,15 @@ class MainActivity : Activity(), HostEventEmitter {
             activeRef?.get()?.dispatchEventToJs(type, payloadJson)
         }
 
-        /** 供 `SimDebugReceiver` 收到 ADB 仿真广播后实时刷新前端仪表与卡片。 */
+        /** 供 `SimDebugReceiver` 收到 ADB 仿真广播后实时刷新前端仪表与外设卡片（直接复用 Rust 增量签名，零主线程 JSON 解析）。 */
         fun pushTelemetryToActiveWebView(telemetryJson: String) {
-            activeRef?.get()?.emitTelemetryWithPeripheralCheck(telemetryJson)
+            val active = activeRef?.get() ?: return
+            val delta = RustCoreBridge.pollTelemetryIfChanged(force = true)
+            if (delta != null) {
+                active.emitTelemetryDelta(delta)
+            } else {
+                active.dispatchEventToJs("car.telemetry", telemetryJson)
+            }
         }
     }
 
@@ -102,7 +109,6 @@ class MainActivity : Activity(), HostEventEmitter {
     @Volatile
     private var telemetryLoopActive = false
     private var hideSystemNavBar = true
-    private var lastPeripheralSignature = ""
 
     // 顶部居中长按 850ms 呼出 StudioWindow 原生逃生手势跟踪状态
     private var gestureDownX = 0f
@@ -215,16 +221,18 @@ class MainActivity : Activity(), HostEventEmitter {
             telemetryWorker.scheduleWithFixedDelay(
                 {
                     if (!telemetryLoopActive) return@scheduleWithFixedDelay
-                    val snapJson = runCatching {
+                    // 后台线程执行 Rust 语义指纹增量短路：P 挡静止无变化时直接返回 null，
+                    // 不向 UI 主线程 post、不调 evaluateJavascript、也不在主线程做任何 JSONObject 二次解析
+                    val delta = runCatching {
                         if (bydRawBridge.operatingMode == BridgeOperatingMode.BYD_HARDWARE_REFLECTION) {
-                            bydRawBridge.sampleRealTelemetryOnWorker()
+                            bydRawBridge.sampleRealTelemetryDeltaOnWorker(force = false)
                         } else {
-                            RustCoreBridge.getBydTelemetry()
+                            RustCoreBridge.pollTelemetryIfChanged(force = false)
                         }
                     }.getOrNull() ?: return@scheduleWithFixedDelay
                     mainHandler.post {
                         if (telemetryLoopActive) {
-                            emitTelemetryWithPeripheralCheck(snapJson)
+                            emitTelemetryDelta(delta)
                         }
                     }
                 },
@@ -250,6 +258,8 @@ class MainActivity : Activity(), HostEventEmitter {
         telemetrySchedule = null
         mainHandler.removeCallbacks(triggerStudioEscapeRunnable)
         RustCoreBridge.setTelemetryActive(false)
+        // 切入后台或车机 STR 熄火待机前立即同步刷盘所有待防抖落盘的 KV 键值，确保零丢数据
+        runCatching { RustCoreBridge.flushStorage() }
         super.onStop()
     }
 
@@ -258,8 +268,26 @@ class MainActivity : Activity(), HostEventEmitter {
         telemetrySchedule?.cancel(true)
         telemetrySchedule = null
         runCatching { telemetryWorker.shutdownNow() }
+        runCatching { RustCoreBridge.flushStorage() }
         mainHandler.removeCallbacksAndMessages(null)
-        layer0PipHost.releaseVirtualDisplay()
+        if (::carOsBridge.isInitialized) {
+            runCatching { carOsBridge.shutdown() }
+        }
+        if (::studioWindow.isInitialized) {
+            runCatching { studioWindow.releaseResources() }
+        }
+        if (::layer1DashboardWeb.isInitialized) {
+            if (::rootStack.isInitialized) {
+                runCatching { rootStack.removeView(layer1DashboardWeb) }
+            }
+            runCatching { layer1DashboardWeb.stopLoading() }
+            runCatching { layer1DashboardWeb.removeJavascriptInterface("CarOSNative") }
+            runCatching { layer1DashboardWeb.webChromeClient = null }
+            runCatching { layer1DashboardWeb.destroy() }
+        }
+        if (::layer0PipHost.isInitialized) {
+            runCatching { layer0PipHost.releaseVirtualDisplay() }
+        }
         if (activeRef?.get() === this) activeRef = null
         super.onDestroy()
     }
@@ -398,30 +426,21 @@ class MainActivity : Activity(), HostEventEmitter {
             "pip.visibility",
             JSONObject().put("visible", layer0PipHost.isDisplayingMap()).toString()
         )
-        emitTelemetryWithPeripheralCheck(RustCoreBridge.getBydTelemetry())
+        val initialDelta = RustCoreBridge.pollTelemetryIfChanged(force = true)
+        if (initialDelta != null) {
+            emitTelemetryDelta(initialDelta)
+        } else {
+            val fallbackJson = RustCoreBridge.getBydTelemetry()
+            dispatchEventToJs("car.telemetry", fallbackJson)
+            dispatchEventToJs("car.peripherals", fallbackJson)
+        }
         dispatchEventToJs("music.state", MediaNotificationService.latestMusicStateJson())
     }
 
-    private fun emitTelemetryWithPeripheralCheck(telemetryJson: String) {
-        dispatchEventToJs("car.telemetry", telemetryJson)
-        runCatching {
-            val t = JSONObject(telemetryJson)
-            val sig = listOf(
-                t.optString("tyreFL"),
-                t.optString("tyreFR"),
-                t.optString("tyreRL"),
-                t.optString("tyreRR"),
-                t.optString("acWindMode"),
-                t.optInt("acTemp").toString(),
-                t.optInt("acPassTemp").toString(),
-                t.optInt("acWind").toString(),
-                t.optBoolean("mirrorHeat").toString(),
-                t.optString("wifiSsid")
-            ).joinToString(",")
-            if (sig != lastPeripheralSignature) {
-                lastPeripheralSignature = sig
-                dispatchEventToJs("car.peripherals", telemetryJson)
-            }
+    private fun emitTelemetryDelta(delta: TelemetryPollDelta) {
+        dispatchEventToJs("car.telemetry", delta.telemetryJson)
+        if (delta.peripheralChanged) {
+            dispatchEventToJs("car.peripherals", delta.telemetryJson)
         }
     }
 

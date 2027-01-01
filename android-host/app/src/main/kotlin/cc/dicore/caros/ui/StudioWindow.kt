@@ -3,6 +3,7 @@ package cc.dicore.caros.ui
 import android.annotation.SuppressLint
 import android.app.AlertDialog
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.os.Handler
 import android.os.Looper
@@ -10,6 +11,7 @@ import android.text.InputType
 import android.view.View
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -21,16 +23,20 @@ import cc.dicore.caros.ffi.RustCoreBridge
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 
 /**
- * 独立受信的插件工作室全屏浮层（加载 `file:///android_asset/dashboard/studio.html`，注入桥接名 `"Studio"`）。
+ * 独立受信的插件工作室全屏浮层（通过虚拟安全域加载 `https://appassets.androidplatform.net/assets/dashboard/studio.html`，注入桥接名 `"Studio"`）。
  *
- * 安全隔离规范（《DiCore 架构与测试总纲 v2.0》三.1 & 三.2）：
- * - 独立于顶层桌面 WebView，显式禁用网络直接加载与本地任意文件访问；
- * - 覆盖原版 `StudioWindow.java` 全部 13 个 `@JavascriptInterface` 方法签名，
- *   通过 `window.receive(type, data)` 推送回调并在保存/回滚/启停后自动驱动 `window.__carosHotReload(id)`。
+ * 安全隔离与零泄漏生命周期规范（v0.2.3 专项加固）：
+ * 1. **按需懒加载**：构造期绝不实例化 `WebView`（冷启动 `hasAllocatedWebView() == false`，省去第二个 Chromium 实例数十 MB 内存与冷启动耗时）；
+ *    首次调用 [showStudio] 时通过 [ensureStudioWebView] 延迟创建并挂载，关闭 [hideStudio] 后启动 `120_000ms`（2 分钟）空闲自动销毁回收；
+ * 2. **100% 确定性离线沙箱**：移除 `blockNetworkLoads = true`（避免 Android 10 Chromium 拦截 `https://appassets.androidplatform.net` 主文档），
+ *    在 `shouldInterceptRequest` 中仅允许 [VirtualAssetLoader] 服务 APK 内部资产，其余任何域名/协议一律硬返回 `403 Forbidden`；
+ * 3. **全量资源释放**：提供 [releaseResources] 供 `MainActivity.onDestroy()` 彻底销毁内部 `WebView`、清理 `Handler` 回调与工作线程。
  */
 @SuppressLint("SetJavaScriptEnabled", "ViewConstructor")
 class StudioWindow(
@@ -41,8 +47,10 @@ class StudioWindow(
 ) : FrameLayout(context) {
 
     companion object {
-        const val STUDIO_ASSET_URL = "file:///android_asset/dashboard/studio.html"
+        const val STUDIO_ASSET_URL = VirtualAssetLoader.STUDIO_HOME_URL
         const val MODAL_TAG_STUDIO = "modal.studio.window"
+        /** 关闭工作室浮层后的空闲自动回收延迟（2 分钟 = 120,000 ms）。 */
+        internal const val IDLE_RECLAIM_DELAY_MS = 120_000L
         /** 深色主题预置 WebView 底色（对齐 `studio.css` `body.dark` `#0c1118`，消除首次加载 0.5s 浅色闪白）。 */
         val DARK_PRELOAD_BG_COLOR: Int = Color.parseColor("#0C1118")
         /** 浅色主题预置 WebView 底色（对齐 `studio.css` `:root` `#ecefff`）。 */
@@ -50,8 +58,12 @@ class StudioWindow(
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val studioExecutor = Executors.newSingleThreadExecutor()
-    private val studioWebView = WebView(context)
+    private val studioExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "dicore-studio-worker").apply { isDaemon = true }
+    }
+
+    /** 按需延迟分配的内部 WebView（冷启动与空闲回收后均为 `null`）。 */
+    private var studioWebView: WebView? = null
     private var initializedPage = false
     private var latestThemeJson: String = ""
 
@@ -62,67 +74,38 @@ class StudioWindow(
     @Volatile
     private var activeTaskCancelled = false
 
+    /** 关闭浮层 2 分钟仍未再次打开时自动移除并销毁 `studioWebView`，归还 Chromium 渲染内存。 */
+    private val idleReclaimRunnable = Runnable {
+        if (!isVisibleWindow()) {
+            destroyStudioWebView()
+        }
+    }
+
     init {
         visibility = View.GONE
         setBackgroundColor(Color.parseColor("#E60B101B"))
-        setupHardenedWebView()
-        addView(
-            studioWebView,
-            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
-        )
     }
 
-    private fun setupHardenedWebView() {
-        studioWebView.setBackgroundColor(Color.TRANSPARENT)
-        studioWebView.settings.apply {
-            javaScriptEnabled = true
-            domStorageEnabled = true
-            blockNetworkLoads = true
-            allowFileAccess = false
-            allowContentAccess = false
-            cacheMode = WebSettings.LOAD_NO_CACHE
-        }
-        studioWebView.webViewClient = object : WebViewClient() {
-            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = true
-
-            override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
-                super.onPageStarted(view, url, favicon)
-                if (resolveStudioPreloadBgColor() == DARK_PRELOAD_BG_COLOR) {
-                    view?.evaluateJavascript(
-                        "document.documentElement&&(document.documentElement.style.background='#0c1118');",
-                        null
-                    )
-                }
-            }
-
-            override fun onPageFinished(view: WebView?, url: String?) {
-                super.onPageFinished(view, url)
-                if (latestThemeJson.isNotEmpty()) {
-                    sendToStudioJs("theme", latestThemeJson)
-                }
-                if (isVisibleWindow()) {
-                    sendToStudioJs("shown", "{}")
-                }
-            }
-        }
-        studioWebView.addJavascriptInterface(StudioBridge(), "Studio")
-    }
+    /** 查询当前是否已分配内部 Studio `WebView` 实例（供 L3 懒加载与回收单元测试断言）。 */
+    internal fun hasAllocatedWebView(): Boolean = studioWebView != null
 
     /** 判断插件工作室当前是否处于可见展示态。 */
     fun isVisibleWindow(): Boolean = visibility == View.VISIBLE
 
-    /** 呼出插件工作室浮层并立即锁死底层地图触摸穿透（首次 `loadUrl` 前按当前主题预置深/浅底色，彻底消除深色模式 0.5s 闪白）。 */
+    /** 呼出插件工作室浮层并立即锁死底层地图触摸穿透（首次呼出时按需创建 WebView 并预置深/浅底色，彻底消除闪白）。 */
     fun showStudio() {
         val preloadBg = resolveStudioPreloadBgColor()
         applyPreloadBackground(preloadBg)
-        mainHandler.post {
+        runOnMain {
+            mainHandler.removeCallbacks(idleReclaimRunnable)
             touchController.setModalOpen(MODAL_TAG_STUDIO, true)
+            val wv = ensureStudioWebView()
             applyPreloadBackground(resolveStudioPreloadBgColor())
             visibility = View.VISIBLE
             bringToFront()
             if (!initializedPage) {
                 initializedPage = true
-                studioWebView.loadUrl(STUDIO_ASSET_URL)
+                wv.loadUrl(STUDIO_ASSET_URL)
             } else {
                 if (latestThemeJson.isNotEmpty()) sendToStudioJs("theme", latestThemeJson)
                 sendToStudioJs("shown", "{}")
@@ -145,29 +128,117 @@ class StudioWindow(
 
     private fun applyPreloadBackground(bgColor: Int) {
         lastPreloadedWebViewBgColor = bgColor
-        studioWebView.setBackgroundColor(bgColor)
+        studioWebView?.setBackgroundColor(bgColor)
         setBackgroundColor(
             if (bgColor == DARK_PRELOAD_BG_COLOR) Color.parseColor("#F20B101B")
             else Color.parseColor("#F2ECEFFF")
         )
     }
 
-    /** 关闭插件工作室浮层并释放模态穿透锁。 */
-    fun hideStudio() {
-        mainHandler.post {
-            if (visibility != View.VISIBLE) return@post
-            RustCoreBridge.studioDiscardKey()
-            visibility = View.GONE
-            touchController.setModalOpen(MODAL_TAG_STUDIO, false)
-            sendToStudioJs("hidden", "{}")
+    @Suppress("DEPRECATION")
+    private fun ensureStudioWebView(): WebView {
+        studioWebView?.let { return it }
+        val initialBg = if (lastPreloadedWebViewBgColor != Color.TRANSPARENT) {
+            lastPreloadedWebViewBgColor
+        } else {
+            resolveStudioPreloadBgColor()
         }
+        val wv = WebView(context).apply {
+            setBackgroundColor(initialBg)
+            settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                allowFileAccess = false
+                allowContentAccess = false
+                allowFileAccessFromFileURLs = false
+                allowUniversalAccessFromFileURLs = false
+                cacheMode = WebSettings.LOAD_DEFAULT
+            }
+            webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = true
+
+                override fun shouldInterceptRequest(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): WebResourceResponse = VirtualAssetLoader.interceptStudioOfflineRequest(context, request?.url)
+
+                @Deprecated("Deprecated in Java")
+                override fun shouldInterceptRequest(
+                    view: WebView?,
+                    url: String?
+                ): WebResourceResponse = VirtualAssetLoader.interceptStudioOfflineUrl(context, url)
+
+                override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                    super.onPageStarted(view, url, favicon)
+                    if (resolveStudioPreloadBgColor() == DARK_PRELOAD_BG_COLOR) {
+                        view?.evaluateJavascript(
+                            "document.documentElement&&(document.documentElement.style.background='#0c1118');",
+                            null
+                        )
+                    }
+                }
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    if (latestThemeJson.isNotEmpty()) {
+                        sendToStudioJs("theme", latestThemeJson)
+                    }
+                    if (isVisibleWindow()) {
+                        sendToStudioJs("shown", "{}")
+                    }
+                }
+            }
+            addJavascriptInterface(StudioBridge(), "Studio")
+        }
+        addView(wv, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        studioWebView = wv
+        initializedPage = false
+        return wv
+    }
+
+    /** 关闭插件工作室浮层、释放模态穿透锁，并启动 2 分钟空闲延迟销毁定时器。 */
+    fun hideStudio() {
+        runOnMain {
+            if (visibility == View.VISIBLE) {
+                RustCoreBridge.studioDiscardKey()
+                visibility = View.GONE
+                touchController.setModalOpen(MODAL_TAG_STUDIO, false)
+                sendToStudioJs("hidden", "{}")
+            }
+            if (studioWebView != null) {
+                mainHandler.removeCallbacks(idleReclaimRunnable)
+                mainHandler.postDelayed(idleReclaimRunnable, IDLE_RECLAIM_DELAY_MS)
+            }
+        }
+    }
+
+    /** 安全卸载并彻底销毁内部 `studioWebView`，重置初始化状态以支持后续再次按需拉起。 */
+    internal fun destroyStudioWebView() {
+        mainHandler.removeCallbacks(idleReclaimRunnable)
+        val wv = studioWebView ?: return
+        studioWebView = null
+        initializedPage = false
+        runCatching { removeView(wv) }
+        runCatching { wv.stopLoading() }
+        runCatching { wv.removeJavascriptInterface("Studio") }
+        runCatching { wv.webChromeClient = null }
+        runCatching { wv.destroy() }
+    }
+
+    /** 宿主 `MainActivity.onDestroy()` 专用：取消全部回调、销毁内部 `WebView` 并关闭后台执行器。 */
+    fun releaseResources() {
+        activeTaskCancelled = true
+        mainHandler.removeCallbacksAndMessages(null)
+        touchController.setModalOpen(MODAL_TAG_STUDIO, false)
+        runOnMain { destroyStudioWebView() }
+        runCatching { studioExecutor.shutdownNow() }
     }
 
     /** 同步桌面主题配置到插件工作室界面，并即时刷新 WebView 预置底色。 */
     fun updateThemeJson(themeJson: String) {
         latestThemeJson = themeJson
         applyPreloadBackground(resolveStudioPreloadBgColor())
-        if (initializedPage) {
+        if (initializedPage && studioWebView != null) {
             sendToStudioJs("theme", themeJson)
         }
     }
@@ -176,11 +247,28 @@ class StudioWindow(
     fun sendToStudioJs(type: String, payloadJson: String) {
         val safeJson = payloadJson.trim().ifEmpty { "{}" }
         val quotedType = JSONObject.quote(type)
-        mainHandler.post {
-            studioWebView.evaluateJavascript(
+        runOnMain {
+            studioWebView?.evaluateJavascript(
                 "window.receive && window.receive($quotedType, $safeJson);",
                 null
             )
+        }
+    }
+
+    private fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post(block)
+        }
+    }
+
+    private fun submitStudioTask(task: () -> Unit) {
+        if (studioExecutor.isShutdown) return
+        try {
+            studioExecutor.execute(task)
+        } catch (_: RejectedExecutionException) {
+            // 宿主销毁期静默忽略已取消任务
         }
     }
 
@@ -206,7 +294,7 @@ class StudioWindow(
         @JavascriptInterface
         fun command(token: String?, json: String?) {
             val tok = token.orEmpty()
-            studioExecutor.execute {
+            submitStudioTask {
                 val res = executeStudioOp(json.orEmpty())
                 sendToStudioJs(tok, res.toString())
             }
@@ -218,7 +306,7 @@ class StudioWindow(
         @JavascriptInterface
         fun fetchModels(token: String?, url: String?) {
             val tok = token.orEmpty()
-            studioExecutor.execute {
+            submitStudioTask {
                 val delegate = networkDelegateProvider()
                 val req = JSONObject().put("base_url", url.orEmpty()).toString()
                 val res = delegate?.fetchModelsDirectSync(req)
@@ -267,14 +355,14 @@ class StudioWindow(
         fun run(id: String?, text: String?, @Suppress("UNUSED_PARAMETER") history: String?) {
             val reqId = id.orEmpty().ifEmpty { "studio_${System.currentTimeMillis()}" }
             activeTaskCancelled = false
-            studioExecutor.execute {
+            submitStudioTask {
                 val cred = JSONObject(RustCoreBridge.studioCredentials())
                 if (cred.optString("apiKey", "").isBlank() && cred.optString("url", "").contains("api.deepseek.com")) {
                     sendToStudioJs(
                         "studio.error",
                         JSONObject().put("reqId", reqId).put("error", "请先点击右上角模型设置配置 Studio API 密钥").toString()
                     )
-                    return@execute
+                    return@submitStudioTask
                 }
                 if (!activeTaskCancelled) {
                     sendToStudioJs(

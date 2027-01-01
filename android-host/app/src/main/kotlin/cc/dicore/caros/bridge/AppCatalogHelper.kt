@@ -14,10 +14,9 @@ import cc.dicore.caros.service.CarAccessibilityService
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
-import java.util.concurrent.ConcurrentHashMap
 
 /**
- * 车机已安装应用列表检索、`64x64` PNG Base64 图标缓存与应用安全拉起辅助器。
+ * 车机已安装应用列表检索、`64x64` PNG Base64 图标有界缓存与应用安全拉起辅助器。
  *
  * 100% 对齐原版 `core-virtual-navbar`（「全部应用」抽屉）与 `core-settings-studio`（「常用应用」）
  * 对 `{name, pkg, icon: "data:image/png;base64,..."}` 的数据结构契约。
@@ -25,19 +24,39 @@ import java.util.concurrent.ConcurrentHashMap
 object AppCatalogHelper {
 
     private const val ICON_SIZE_PX = 64
-    private val appIconCache = ConcurrentHashMap<String, String>()
+    /** 图标 Base64 内存缓存最大容量上限（超出 96 项自动按 LRU 淘汰最久未访问项，防止大量装机应用撑爆堆内存）。 */
+    internal const val MAX_ICON_CACHE_ENTRIES = 96
+
+    private val iconCacheLock = Any()
+    private val appIconCache = object : LinkedHashMap<String, String>(96, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean =
+            size > MAX_ICON_CACHE_ENTRIES
+    }
 
     /** 清空应用图标内存缓存（供单测或包变更刷新使用）。 */
     fun clearIconCache() {
-        appIconCache.clear()
+        synchronized(iconCacheLock) {
+            appIconCache.clear()
+        }
+    }
+
+    /** 返回当前内存缓存中的应用图标条目数量（供 L3 容量边界单元测试断言）。 */
+    internal fun cachedIconCount(): Int = synchronized(iconCacheLock) { appIconCache.size }
+
+    private fun getCachedIcon(pkg: String): String? = synchronized(iconCacheLock) { appIconCache[pkg] }
+
+    private fun putCachedIcon(pkg: String, dataUrl: String) {
+        synchronized(iconCacheLock) {
+            appIconCache[pkg] = dataUrl
+        }
     }
 
     /**
-     * 将应用 `Drawable` 图标渲染为 `64x64` PNG 并编码为 `data:image/png;base64,...` Data URL（按包名缓存）。
+     * 将应用 `Drawable` 图标渲染为 `64x64` PNG 并编码为 `data:image/png;base64,...` Data URL（按包名有界 LRU 缓存）。
      */
     fun renderDrawableToBase64Png(pkg: String, drawable: Drawable?): String {
         if (pkg.isBlank() || drawable == null) return ""
-        appIconCache[pkg]?.let { return it }
+        getCachedIcon(pkg)?.let { return it }
 
         var bitmap: Bitmap? = null
         return try {
@@ -51,7 +70,7 @@ object AppCatalogHelper {
             val encoded = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
             if (encoded.isNullOrEmpty()) return ""
             val dataUrl = "data:image/png;base64,$encoded"
-            appIconCache[pkg] = dataUrl
+            putCachedIcon(pkg, dataUrl)
             dataUrl
         } catch (_: Throwable) {
             ""
@@ -94,7 +113,7 @@ object AppCatalogHelper {
             if (kw.isNotEmpty() && !label.lowercase().contains(kw) && !pkg.lowercase().contains(kw)) {
                 continue
             }
-            val iconData = appIconCache[pkg] ?: renderDrawableToBase64Png(pkg, iconDrawable)
+            val iconData = getCachedIcon(pkg) ?: renderDrawableToBase64Png(pkg, iconDrawable)
             result.put(
                 JSONObject()
                     .put("name", label)
@@ -118,7 +137,7 @@ object AppCatalogHelper {
         if (kw.isNotEmpty() && !label.lowercase().contains(kw) && !pkg.lowercase().contains(kw)) {
             return
         }
-        val icon = appIconCache[pkg] ?: run {
+        val icon = getCachedIcon(pkg) ?: run {
             val drawable = runCatching { pm.getApplicationIcon(ai) }.getOrNull() ?: fallbackDrawable
             renderDrawableToBase64Png(pkg, drawable)
         }
