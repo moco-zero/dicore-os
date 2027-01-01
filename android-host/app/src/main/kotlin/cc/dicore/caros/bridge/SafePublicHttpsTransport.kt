@@ -15,7 +15,7 @@ import javax.net.ssl.HttpsURLConnection
  * 安全保证：
  * 1. 严格对齐 `AndroidManifest.xml` `usesCleartextTraffic="false"`，拒绝一切 `http://` 明文请求或明文降级跳转；
  * 2. 预解析并拦截 `localhost`、回环、未指定地址、链路本地、CGNAT、RFC1918 私网、IPv6 ULA/Link-Local、
- *    IPv4-mapped IPv6（`::ffff:a.b.c.d`）及 NAT64（`64:ff9b::a.b.c.d`）内网映射地址；
+ *    IPv4-mapped IPv6（`::ffff:a.b.c.d`）、NAT64（`64:ff9b::a.b.c.d`）、6to4（`2002::/16`）与 Teredo（`2001:0000::/32`）内网映射地址；
  * 3. 连接期执行双层防 `TTL=0` DNS 重绑定校验：发起 I/O 前复核域名解析与预验证公网 IP 集合一致，
  *    并在 [PinnedPublicIpSslSocketFactory] 底层 TLS 握手前核验真实 TCP 远端 `InetAddress`，违例立即关闭套接字；
  * 4. 强制 `instanceFollowRedirects = false`，手工接管 `301/302/303/307/308` 每一跳目标校验，
@@ -93,7 +93,8 @@ class SafePublicHttpsTransport(
                 if (conn is HttpsURLConnection) {
                     conn.sslSocketFactory = PinnedPublicIpSslSocketFactory(
                         delegate = HttpsURLConnection.getDefaultSSLSocketFactory(),
-                        pinnedAddresses = target.pinnedAddresses
+                        pinnedAddresses = target.pinnedAddresses,
+                        connectTimeoutMs = request.connectTimeoutMs
                     )
                     conn.hostnameVerifier = HttpsURLConnection.getDefaultHostnameVerifier()
                 }
@@ -297,8 +298,23 @@ class SafePublicHttpsTransport(
             if (bytes.size == 16) {
                 val b0 = bytes[0].toInt() and 0xFF
                 val b1 = bytes[1].toInt() and 0xFF
+                val b2 = bytes[2].toInt() and 0xFF
+                val b3 = bytes[3].toInt() and 0xFF
                 if ((b0 and 0xFE) == 0xFC || (b0 == 0xFE && (b1 and 0xC0) == 0x80)) {
                     return true
+                }
+                // 6to4 隧道前缀 (2002::/16)：bytes[2..5] 直接承载 32 位 IPv4 地址
+                if (b0 == 0x20 && b1 == 0x02 && isPrivateOrReservedIpv4(bytes, 2)) {
+                    return true
+                }
+                // Teredo 隧道前缀 (2001:0000::/32)：bytes[12..15] 按位取反后为真实客户端 IPv4 地址
+                if (b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && b3 == 0x00) {
+                    val teredoClientIpv4 = ByteArray(4) { idx ->
+                        (bytes[12 + idx].toInt().inv() and 0xFF).toByte()
+                    }
+                    if (isPrivateOrReservedIpv4(teredoClientIpv4, 0)) {
+                        return true
+                    }
                 }
                 val isV4Mapped = (0 until 10).all { bytes[it].toInt() == 0 } &&
                     (bytes[10].toInt() and 0xFF) == 0xFF &&
