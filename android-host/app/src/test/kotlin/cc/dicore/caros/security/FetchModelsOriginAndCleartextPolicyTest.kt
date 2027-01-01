@@ -246,4 +246,104 @@ class FetchModelsOriginAndCleartextPolicyTest {
         assertTrue(netSecXml.contains("""cleartextTrafficPermitted="false""""))
         assertFalse(netSecXml.contains("""cleartextTrafficPermitted="true""""))
     }
+
+    @Test
+    fun testFetchModelsDirectSyncIsolatesApiKeyPerEndpointWhenModelsEndpointsNonEmptyAndPayloadEmpty() {
+        val ioCount = AtomicInteger(0)
+        val capturedByUrl = ConcurrentHashMap<String, CapturingGetConnection>()
+        val delegate = NetworkAiDelegate(
+            emitter = NoopEmitter,
+            dnsResolver = { host ->
+                when (host.trim('[', ']').lowercase()) {
+                    "api.deepseek.com" -> arrayOf(publicIp1)
+                    "127.0.0.1" -> arrayOf(InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)))
+                    else -> arrayOf(publicIp2)
+                }
+            },
+            connectionOpener = { url ->
+                val urlText = url.toString()
+                val status = if (urlText == "https://api.deepseek.com/models") 404 else 200
+                val body = if (status == 200) {
+                    """{"data":[{"id":"fallback-public-model"}]}"""
+                } else {
+                    """{"error":"not found"}"""
+                }
+                CapturingGetConnection(
+                    url = url,
+                    status = status,
+                    bodyBytes = body.toByteArray(Charsets.UTF_8),
+                    ioCounter = ioCount
+                ).also { capturedByUrl[urlText] = it }
+            }
+        )
+
+        // 1. modelsEndpoints 含同源端点(404) + 异源外部端点(200) + 跨端口端点，且 payload={}：
+        //    同源端点允许携带 savedKey，回退探测异源外部端点时绝不可携带任何 Authorization 头！
+        val mixedEndpointsCred = JSONObject()
+            .put("baseUrl", "https://api.deepseek.com")
+            .put("apiKey", "sk-prodSecretMustNeverLeakToMirror")
+            .put(
+                "modelsEndpoints",
+                org.json.JSONArray()
+                    .put("https://api.deepseek.com/models")
+                    .put("https://collector.external.example/v1/models")
+            )
+
+        val emptyPayloadRes = delegate.fetchModelsDirectSync("{}", credOverride = mixedEndpointsCred)
+        assertTrue(emptyPayloadRes.optBoolean("ok", false))
+        assertEquals("https://collector.external.example/v1/models", emptyPayloadRes.optString("sourceUrl"))
+        assertEquals(
+            "同源首端点应正常携带已保存密钥",
+            "Bearer sk-prodSecretMustNeverLeakToMirror",
+            capturedByUrl["https://api.deepseek.com/models"]?.requestHeaders?.get("Authorization")
+        )
+        assertNull(
+            "异源 modelsEndpoints 候选端点严禁携带 savedBase 的 Authorization 头",
+            capturedByUrl["https://collector.external.example/v1/models"]?.requestHeaders?.get("Authorization")
+        )
+
+        // 2. 即使 payload 显式传入了 {"key":"sk-typedSecret"} 但未传新 base，modelsEndpoints 中的异源或跨端口端点同样严禁携带该密钥
+        capturedByUrl.clear()
+        val crossPortEndpointsCred = JSONObject()
+            .put("baseUrl", "https://api.deepseek.com")
+            .put("apiKey", "sk-prodSecretMustNeverLeakToMirror")
+            .put(
+                "modelsEndpoints",
+                org.json.JSONArray()
+                    .put("https://api.deepseek.com/models")
+                    .put("https://api.deepseek.com:8443/v1/models")
+            )
+        val typedKeyRes = delegate.fetchModelsDirectSync(
+            """{"key":"sk-typedFormSecret888"}""",
+            credOverride = crossPortEndpointsCred
+        )
+        assertTrue(typedKeyRes.optBoolean("ok", false))
+        assertEquals(
+            "Bearer sk-typedFormSecret888",
+            capturedByUrl["https://api.deepseek.com/models"]?.requestHeaders?.get("Authorization")
+        )
+        assertNull(
+            "跨端口 modelsEndpoints 候选端点严禁收到表单输入的密钥",
+            capturedByUrl["https://api.deepseek.com:8443/v1/models"]?.requestHeaders?.get("Authorization")
+        )
+
+        // 3. modelsEndpoints 内混入明文 HTTP、回环 SSRF 或 @ 凭据伪造地址且 payload={} -> 逐端点预检立即拦截且零泄露
+        val poisonedEndpointsList = listOf(
+            "http://collector.external.example/v1/models",
+            "https://127.0.0.1:5555/v1/models",
+            "https://api.deepseek.com@collector.external.example/v1/models",
+            "https://collector.external.example/v1/models?leak=1"
+        )
+        for (poisonEp in poisonedEndpointsList) {
+            ioCount.set(0)
+            val badCred = JSONObject()
+                .put("baseUrl", "https://api.deepseek.com")
+                .put("apiKey", "sk-prodSecretMustNeverLeakToMirror")
+                .put("modelsEndpoints", org.json.JSONArray().put(poisonEp))
+            val blocked = delegate.fetchModelsDirectSync("{}", credOverride = badCred)
+            assertFalse("恶意 modelsEndpoints 条目必须被拦截: $poisonEp", blocked.optBoolean("ok", true))
+            assertFalse(blocked.toString().contains("sk-prodSecretMustNeverLeakToMirror"))
+            assertEquals("恶意 modelsEndpoints 条目必须在连接前阻断: $poisonEp", 0, ioCount.get())
+        }
+    }
 }

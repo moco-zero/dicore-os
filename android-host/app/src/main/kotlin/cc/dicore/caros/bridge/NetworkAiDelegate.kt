@@ -54,38 +54,58 @@ class NetworkAiDelegate(
             SafePublicHttpsTransport.extractNormalizedOrigin(urlStr)
 
         /**
-         * 解析模型探测请求允许携带的 API 密钥：
+         * 按单个探测端点 URL 严格执行同源校验并单独解析允许携带的 API 密钥：
          * 1. `reset == true` 时绝不附带旧密钥；
-         * 2. 用户显式输入 `key` / `api_key` 时优先采用；
-         * 3. 未输入密钥时，仅当目标地址为 HTTPS 且与 `stagedUrl` 或已保存 `baseUrl`/`url` 严格同源时才复用对应密钥。
+         * 2. 目标端点必须具备合法的公网 `https://host:port` 规范化源标识；
+         * 3. 用户显式输入 `key` / `api_key` 时，仅当 [expectedTypedOrigin] 为空或与当前端点源严格同源时才携带，异源端点绝不附带；
+         * 4. 未输入密钥（如 `payload = "{}"`）时，逐端点分别比对 `stagedUrl` 与已保存 `baseUrl`/`url` 的规范化源，
+         *    异源端点一律返回空串 `""`（绝不发送 `Authorization` 头）。
          */
-        internal fun resolveScopedApiKey(
+        internal fun resolveScopedApiKeyForEndpoint(
             req: JSONObject,
             cred: JSONObject,
-            targetBaseUrl: String
+            endpointUrl: String,
+            expectedTypedOrigin: String? = null
         ): String {
             if (req.optBoolean("reset", false)) return ""
-            val targetOrigin = extractNormalizedOrigin(targetBaseUrl) ?: return ""
-            if (!targetOrigin.startsWith("https://")) return ""
+            val endpointOrigin = extractNormalizedOrigin(endpointUrl) ?: return ""
+            if (!endpointOrigin.startsWith("https://")) return ""
 
             val typedKey = req.optString("api_key", "")
                 .ifBlank { req.optString("key", "") }
                 .trim()
-            if (typedKey.isNotEmpty()) return typedKey
+            if (typedKey.isNotEmpty()) {
+                return if (expectedTypedOrigin == null || endpointOrigin == expectedTypedOrigin) {
+                    typedKey
+                } else {
+                    ""
+                }
+            }
 
             val stagedUrl = cred.optString("stagedUrl", "").trim()
             val stagedKey = cred.optString("stagedKey", "").trim()
-            if (stagedKey.isNotEmpty() && extractNormalizedOrigin(stagedUrl) == targetOrigin) {
+            if (stagedKey.isNotEmpty() && extractNormalizedOrigin(stagedUrl) == endpointOrigin) {
                 return stagedKey
             }
             val savedBase = cred.optString("baseUrl", cred.optString("url", "")).trim()
             val savedKey = cred.optString("apiKey", "").trim()
-            return if (savedKey.isNotEmpty() && extractNormalizedOrigin(savedBase) == targetOrigin) {
+            return if (savedKey.isNotEmpty() && extractNormalizedOrigin(savedBase) == endpointOrigin) {
                 savedKey
             } else {
                 ""
             }
         }
+
+        internal fun resolveScopedApiKey(
+            req: JSONObject,
+            cred: JSONObject,
+            targetBaseUrl: String
+        ): String = resolveScopedApiKeyForEndpoint(
+            req = req,
+            cred = cred,
+            endpointUrl = targetBaseUrl,
+            expectedTypedOrigin = null
+        )
 
         internal fun readBoundedUtf8(stream: InputStream?, maxBytes: Int): String =
             SafePublicHttpsTransport.readBoundedUtf8(stream, maxBytes)
@@ -123,35 +143,61 @@ class NetworkAiDelegate(
                 return JSONObject().put("ok", false).put("error", "模型接口基础地址不允许包含 ? 查询参数、# 锚点或 @ 用户凭据")
             }
             val typedRawSecret = req.optString("api_key", "").ifBlank { req.optString("key", "") }.trim()
+            val savedRawSecret = cred.optString("apiKey", "").trim()
+            val stagedRawSecret = cred.optString("stagedKey", "").trim()
+            fun scrubAllSecrets(text: String): String =
+                scrubSecret(scrubSecret(scrubSecret(text, typedRawSecret), savedRawSecret), stagedRawSecret)
+
+            val expectedBaseOrigin = extractNormalizedOrigin(targetBase)
+            if (expectedBaseOrigin == null || !expectedBaseOrigin.startsWith("https://")) {
+                return JSONObject().put("ok", false).put("error", "无效的模型接口地址（仅支持公网 HTTPS）")
+            }
             val baseSsrfErr = validateSafePublicHttpUrl(targetBase, dnsResolver)
             if (baseSsrfErr != null) {
-                return JSONObject().put("ok", false).put("error", scrubSecret(baseSsrfErr, typedRawSecret))
+                return JSONObject().put("ok", false).put("error", scrubAllSecrets(baseSsrfErr))
             }
-            val apiKey = resolveScopedApiKey(req, cred, targetBase)
 
             val endpoints = cred.optJSONArray("modelsEndpoints") ?: JSONArray()
             val candidates = mutableListOf<String>()
             if (customUrl.isNotEmpty() || endpoints.length() == 0) {
-                if (!targetBase.startsWith("https://", ignoreCase = true) &&
-                    !targetBase.startsWith("http://", ignoreCase = true)
-                ) {
-                    return JSONObject().put("ok", false).put("error", "无效的模型接口地址")
-                }
                 candidates.add("$targetBase/models")
                 if (!targetBase.endsWith("/v1")) candidates.add("$targetBase/v1/models")
             } else {
                 for (i in 0 until endpoints.length()) {
-                    candidates.add(endpoints.optString(i))
+                    val epItem = endpoints.optString(i, "").trim()
+                    if (epItem.isNotEmpty()) {
+                        candidates.add(epItem)
+                    }
+                }
+                if (candidates.isEmpty()) {
+                    return JSONObject().put("ok", false).put("error", "模型探测端点列表为空")
                 }
             }
 
             var lastErr = "无法获取模型列表"
             for (ep in candidates.distinct()) {
+                if (ep.contains('?') || ep.contains('#') || ep.contains('@')) {
+                    return JSONObject().put("ok", false).put("error", "模型探测端点不允许包含 ? 查询参数、# 锚点或 @ 用户凭据")
+                }
+                val epOrigin = extractNormalizedOrigin(ep)
+                if (epOrigin == null || !epOrigin.startsWith("https://")) {
+                    return JSONObject().put("ok", false).put("error", "模型探测端点必须为合法的公网 HTTPS 地址")
+                }
+                val epSsrfErr = validateSafePublicHttpUrl(ep, dnsResolver)
+                if (epSsrfErr != null) {
+                    return JSONObject().put("ok", false).put("error", scrubAllSecrets(epSsrfErr))
+                }
+                val epApiKey = resolveScopedApiKeyForEndpoint(
+                    req = req,
+                    cred = cred,
+                    endpointUrl = ep,
+                    expectedTypedOrigin = expectedBaseOrigin
+                )
                 val outcome = transport.executeText(
                     request = SafePublicHttpsTransport.SafeHttpRequest(
                         url = ep,
                         method = "GET",
-                        bearerToken = apiKey,
+                        bearerToken = epApiKey,
                         connectTimeoutMs = 8_000,
                         readTimeoutMs = 10_000,
                         maxRedirects = 2,
@@ -161,10 +207,10 @@ class NetworkAiDelegate(
                 )
                 when (outcome) {
                     is SafePublicHttpsTransport.SafeStreamOutcome.Blocked -> {
-                        return JSONObject().put("ok", false).put("error", scrubSecret(outcome.reason, apiKey))
+                        return JSONObject().put("ok", false).put("error", scrubAllSecrets(outcome.reason))
                     }
                     is SafePublicHttpsTransport.SafeStreamOutcome.TransportError -> {
-                        lastErr = scrubSecret(outcome.message, apiKey)
+                        lastErr = scrubAllSecrets(outcome.message)
                     }
                     is SafePublicHttpsTransport.SafeStreamOutcome.Success -> {
                         if (outcome.status in 200..299) {
@@ -182,7 +228,7 @@ class NetworkAiDelegate(
                                 .put("models", models)
                                 .put("data", JSONObject().put("models", models).put("sourceUrl", outcome.finalUrl))
                         } else {
-                            lastErr = scrubSecret("HTTP ${outcome.status}: ${outcome.payload.take(160)}", apiKey)
+                            lastErr = scrubAllSecrets("HTTP ${outcome.status}: ${outcome.payload.take(160)}")
                         }
                     }
                 }
