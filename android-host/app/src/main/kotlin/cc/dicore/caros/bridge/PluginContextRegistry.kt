@@ -1,0 +1,233 @@
+package cc.dicore.caros.bridge
+
+import cc.dicore.caros.ffi.RustCoreBridge
+import org.json.JSONArray
+import org.json.JSONObject
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * 宿主侧真实插件上下文句柄注册表（Capability-Token 零信任调用方身份绑定器）。
+ *
+ * 安全架构红线：
+ * 1. **彻底废除信任 JS 传入明文 `pluginId`**：`CarOSNativeBridge` 全部 `*For` / `*ForAsync` 与特权管理接口只接受本注册表签发的
+ *    `256-bit` 密码学随机不透明句柄（`ctx_<64位十六进制>`），任何直接传入 `"__dashboard__"`、`"core-settings-studio"` 或任意插件名的调用一律按伪造身份硬拦截；
+ * 2. **单次引导会话锁定（One-Time Bootstrap Seal）**：每次桌面页面加载（[resetPageSession]）仅允许 APK 只读 `runtime.js` 在执行任何插件脚本前
+ *    认领一次 [claimRuntimeSession]，认领后立即闭锁，杜绝后续挂载的恶意插件二次认领获取 `runtimeSecret`；
+ * 3. **微内核真实清单交叉校验与即时吊销**：签发插件句柄时强制反查 [RustCoreBridge.pluginsList] 确认插件真实存在且处于启用态，
+ *    插件卸载或热重载时立即吊销旧句柄，实现宿主强绑定的插件生命周期隔离。
+ */
+class PluginContextRegistry(
+    private val activePluginVerifier: (String) -> Boolean = { id -> isPluginInstalledAndEnabled(id) }
+) {
+
+    companion object {
+        /** 桌面顶层宿主内置主体标识（仅限单次引导会话内部签发句柄，绝不接受明文直传）。 */
+        const val DASHBOARD_SUBJECT_ID: String = "__dashboard__"
+        private const val TOKEN_PREFIX: String = "ctx_"
+        private const val RANDOM_BYTES_LEN: Int = 32
+        private const val EXPECTED_TOKEN_LENGTH: Int = TOKEN_PREFIX.length + RANDOM_BYTES_LEN * 2
+        private val HEX_DIGITS: CharArray = "0123456789abcdef".toCharArray()
+
+        /** 反查微内核插件列表，校验目标 `pluginId` 真实已安装且未被停用。 */
+        internal fun isPluginInstalledAndEnabled(pluginId: String): Boolean {
+            val target = pluginId.trim()
+            if (target.isEmpty() || target == DASHBOARD_SUBJECT_ID) return false
+            return runCatching {
+                val arr = JSONArray(RustCoreBridge.pluginsList())
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    if (item.optString("id", "") == target) {
+                        return item.optBoolean("enabled", true)
+                    }
+                }
+                false
+            }.getOrDefault(false)
+        }
+    }
+
+    private val secureRandom = SecureRandom()
+    private val tokenToPluginId = ConcurrentHashMap<String, String>()
+    private val pluginIdToToken = ConcurrentHashMap<String, String>()
+
+    private var runtimeMasterSecret: String = generateHexSecret()
+    private var sessionClaimed: Boolean = false
+
+    /** 页面重新加载时清空全部历史插件句柄并重铸单次引导密钥。 */
+    @Synchronized
+    fun resetPageSession() {
+        tokenToPluginId.clear()
+        pluginIdToToken.clear()
+        runtimeMasterSecret = generateHexSecret()
+        sessionClaimed = false
+    }
+
+    /**
+     * 供 APK 只读 `assets/dashboard/runtime.js` 在首帧初始化时单次认领宿主引导凭证。
+     *
+     * 首次认领成功后立即将 [sessionClaimed] 置为 `true`，后续任何脚本再次调用均被硬拒绝。
+     */
+    @Synchronized
+    fun claimRuntimeSession(): String {
+        if (sessionClaimed) {
+            return buildForgedCallerDeniedJson(
+                rawCaller = "",
+                requiredDomain = "host.runtime_session",
+                customReason = "宿主运行时引导会话已锁定，拒绝非法二次认领"
+            )
+        }
+        sessionClaimed = true
+        val dashboardToken = mintTokenLocked(DASHBOARD_SUBJECT_ID)
+        return JSONObject()
+            .put("ok", true)
+            .put("runtimeSecret", runtimeMasterSecret)
+            .put("dashboardToken", dashboardToken)
+            .toString()
+    }
+
+    /**
+     * 由持有合法 [runtimeSecret] 的宿主引导层在挂载插件时绑定并签发唯一插件上下文句柄。
+     */
+    @Synchronized
+    fun bindPluginContext(runtimeSecret: String?, pluginId: String?): String {
+        if (!verifyRuntimeSecretLocked(runtimeSecret)) {
+            return buildForgedCallerDeniedJson(
+                rawCaller = pluginId,
+                requiredDomain = "host.plugin_context",
+                customReason = "非法或未授权的运行时引导凭证，拒绝签发插件上下文"
+            )
+        }
+        val id = pluginId?.trim().orEmpty()
+        if (id.isEmpty() || id == DASHBOARD_SUBJECT_ID) {
+            return buildForgedCallerDeniedJson(
+                rawCaller = id,
+                requiredDomain = "host.plugin_context",
+                customReason = "非法的插件主体标识，禁止签发保留上下文"
+            )
+        }
+        if (!activePluginVerifier(id)) {
+            return buildForgedCallerDeniedJson(
+                rawCaller = id,
+                requiredDomain = "host.plugin_context",
+                customReason = "插件 [$id] 未安装或已停用，宿主拒绝绑定上下文"
+            )
+        }
+        val token = mintTokenLocked(id)
+        return JSONObject()
+            .put("ok", true)
+            .put("pluginId", id)
+            .put("contextToken", token)
+            .toString()
+    }
+
+    /** 卸载插件或挂载失败回滚时立即吊销该插件已签发的上下文句柄。 */
+    @Synchronized
+    fun revokePluginContext(runtimeSecret: String?, pluginId: String?): String {
+        if (!verifyRuntimeSecretLocked(runtimeSecret)) {
+            return buildForgedCallerDeniedJson(
+                rawCaller = pluginId,
+                requiredDomain = "host.plugin_context",
+                customReason = "非法或未授权的运行时引导凭证，拒绝吊销插件上下文"
+            )
+        }
+        val id = pluginId?.trim().orEmpty()
+        if (id.isEmpty() || id == DASHBOARD_SUBJECT_ID) {
+            return JSONObject()
+                .put("ok", false)
+                .put("denied", true)
+                .put("error", "禁止吊销桌面根上下文")
+                .toString()
+        }
+        revokePluginLocked(id)
+        return JSONObject().put("ok", true).put("pluginId", id).toString()
+    }
+
+    /** 常量时间校验宿主引导密钥（仅供插件挂载崩溃自动回滚等宿主内部流程调用）。 */
+    @Synchronized
+    fun verifyRuntimeSecret(runtimeSecret: String?): Boolean =
+        verifyRuntimeSecretLocked(runtimeSecret)
+
+    /**
+     * 将前端传入的不透明上下文句柄解析为宿主已绑定的真实 `pluginId`。
+     *
+     * 安全保证：绝不回退信任任何明文 `pluginId`（传入 `"__dashboard__"`、`"core-settings-studio"`、空串或已吊销句柄均返回 `null`）。
+     */
+    fun resolveBoundPluginId(callerToken: String?): String? {
+        val tok = callerToken?.trim().orEmpty()
+        if (tok.length != EXPECTED_TOKEN_LENGTH || !tok.startsWith(TOKEN_PREFIX)) {
+            return null
+        }
+        return tokenToPluginId[tok]
+    }
+
+    /** 生成标准的伪造/未绑定调用方拒绝 JSON。 */
+    fun buildForgedCallerDeniedJson(
+        rawCaller: String?,
+        requiredDomain: String,
+        customReason: String? = null
+    ): String {
+        val safeCaller = rawCaller?.trim().orEmpty().take(64)
+        val msg = customReason
+            ?: "安全沙箱已拦截未绑定宿主真实上下文的伪造身份调用 (caller='$safeCaller', domain='$requiredDomain')"
+        return JSONObject()
+            .put("ok", false)
+            .put("denied", true)
+            .put("forgedCaller", true)
+            .put("permission", requiredDomain)
+            .put("error", msg)
+            .toString()
+    }
+
+    /**
+     * 仅供宿主 Kotlin 侧与 L3 单元测试直接签发受控上下文句柄（`@JvmSynthetic` 确保对 Java 反射与 WebView JS 完全不可见）。
+     */
+    @JvmSynthetic
+    @Synchronized
+    internal fun issueHostBoundContextForTest(pluginId: String): String {
+        val id = pluginId.trim()
+        require(id.isNotEmpty()) { "pluginId 不能为空" }
+        return mintTokenLocked(id)
+    }
+
+    /** 仅供宿主 Kotlin L3 单元测试吊销指定插件句柄。 */
+    @JvmSynthetic
+    @Synchronized
+    internal fun revokeHostBoundContextForTest(pluginId: String) {
+        revokePluginLocked(pluginId.trim())
+    }
+
+    private fun verifyRuntimeSecretLocked(candidate: String?): Boolean {
+        if (!sessionClaimed || candidate.isNullOrEmpty()) return false
+        val a = candidate.toByteArray(Charsets.UTF_8)
+        val b = runtimeMasterSecret.toByteArray(Charsets.UTF_8)
+        return MessageDigest.isEqual(a, b)
+    }
+
+    private fun mintTokenLocked(pluginId: String): String {
+        revokePluginLocked(pluginId)
+        val token = TOKEN_PREFIX + generateHexSecret()
+        tokenToPluginId[token] = pluginId
+        pluginIdToToken[pluginId] = token
+        return token
+    }
+
+    private fun revokePluginLocked(pluginId: String) {
+        val prev = pluginIdToToken.remove(pluginId)
+        if (prev != null) {
+            tokenToPluginId.remove(prev)
+        }
+    }
+
+    private fun generateHexSecret(): String {
+        val bytes = ByteArray(RANDOM_BYTES_LEN)
+        secureRandom.nextBytes(bytes)
+        val chars = CharArray(RANDOM_BYTES_LEN * 2)
+        for (i in bytes.indices) {
+            val v = bytes[i].toInt() and 0xFF
+            chars[i * 2] = HEX_DIGITS[v ushr 4]
+            chars[i * 2 + 1] = HEX_DIGITS[v and 0x0F]
+        }
+        return String(chars)
+    }
+}

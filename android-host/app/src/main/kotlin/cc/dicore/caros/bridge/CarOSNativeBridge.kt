@@ -52,15 +52,75 @@ class CarOSNativeBridge(
     val systemDelegate = SystemMediaDelegate(context, bydRawBridge, pipHostProvider, emitter)
     val bydDelegate = BydBridgeDelegate(bydRawBridge, emitter) { task -> submitIo(task) }
     val sysProviderDelegate = SysProviderDelegate(context, emitter)
+    private val contextRegistry = PluginContextRegistry()
 
-    /** 在宿主桥接入口统一强制核验插件能力域，未获授权时立即回调标准 `denied` RPC 结果并阻断执行。 */
+    /** 重置当前桌面页面会话并吊销全部旧插件句柄（由 `CarDashboardWebView` 页面重新加载时触发）。 */
+    fun resetRuntimeSession() {
+        contextRegistry.resetPageSession()
+    }
+
+    /** 仅供宿主 Kotlin 侧与 L3 单测签发真实绑定句柄（`@JvmSynthetic` 确保 WebView JS 反射完全不可见）。 */
+    @JvmSynthetic
+    internal fun issueHostPluginContext(pluginId: String): String =
+        contextRegistry.issueHostBoundContextForTest(pluginId)
+
+    /** 仅供宿主 Kotlin L3 单测吊销指定插件句柄。 */
+    @JvmSynthetic
+    internal fun revokeHostPluginContext(pluginId: String) {
+        contextRegistry.revokeHostBoundContextForTest(pluginId)
+    }
+
+    /** 解析宿主强绑定上下文句柄；若传入明文 `pluginId`（如 `__dashboard__`、`core-settings-studio`）或无效句柄则立即返回拒绝 JSON。 */
+    private fun resolveBoundPluginOrDeniedJson(
+        callerToken: String?,
+        requiredDomain: String,
+        enforceGatewayDomain: Boolean = false
+    ): Pair<String?, String?> {
+        val boundPluginId = contextRegistry.resolveBoundPluginId(callerToken)
+            ?: return null to contextRegistry.buildForgedCallerDeniedJson(callerToken, requiredDomain)
+        if (enforceGatewayDomain) {
+            val chk = runCatching {
+                JSONObject(RustCoreBridge.checkPluginDomain(boundPluginId, requiredDomain))
+            }.getOrElse {
+                JSONObject().put("ok", false).put("denied", true).put("error", "权限网关校验异常")
+            }
+            if (!chk.optBoolean("ok", false)) {
+                return null to chk.toString()
+            }
+        }
+        return boundPluginId to null
+    }
+
+    /** 异步桥接入口统一解析真实插件句柄并校验所需能力域，伪造身份或未授权时立即派发 `denied` RPC 并阻断执行。 */
+    private fun resolveBoundCallerForAsyncOrReject(
+        reqId: String,
+        callerToken: String?,
+        vararg requiredDomains: String
+    ): String? {
+        val primaryDomain = requiredDomains.firstOrNull().orEmpty()
+        val boundPluginId = contextRegistry.resolveBoundPluginId(callerToken)
+        if (boundPluginId == null) {
+            val denied = JSONObject(contextRegistry.buildForgedCallerDeniedJson(callerToken, primaryDomain))
+                .put("reqId", reqId)
+            emitter.dispatchEventToJs("rpc.result", denied.toString())
+            return null
+        }
+        for (domain in requiredDomains) {
+            if (!enforceAsyncDomainOrReject(reqId, boundPluginId, domain)) {
+                return null
+            }
+        }
+        return boundPluginId
+    }
+
+    /** 在宿主桥接入口统一强制核验已绑定插件的能力域，未获授权时立即回调标准 `denied` RPC 结果并阻断执行。 */
     private fun enforceAsyncDomainOrReject(
         reqId: String,
-        pluginId: String,
+        boundPluginId: String,
         requiredDomain: String
     ): Boolean {
         val chk = runCatching {
-            JSONObject(RustCoreBridge.checkPluginDomain(pluginId, requiredDomain))
+            JSONObject(RustCoreBridge.checkPluginDomain(boundPluginId, requiredDomain))
         }.getOrElse {
             JSONObject().put("ok", false).put("denied", true).put("error", "权限网关校验异常")
         }
@@ -85,6 +145,27 @@ class CarOSNativeBridge(
         } catch (_: RejectedExecutionException) {
             // 宿主销毁期静默忽略已拒绝的异步任务
         }
+    }
+
+    // ==================== 0. 宿主引导会话单次锁定与真实插件上下文绑定 ====================
+
+    @JavascriptInterface
+    fun claimRuntimeSession(): String = contextRegistry.claimRuntimeSession()
+
+    @JavascriptInterface
+    fun bindPluginContext(runtimeSecret: String?, pluginId: String?): String =
+        contextRegistry.bindPluginContext(runtimeSecret, pluginId)
+
+    @JavascriptInterface
+    fun revokePluginContext(runtimeSecret: String?, pluginId: String?): String =
+        contextRegistry.revokePluginContext(runtimeSecret, pluginId)
+
+    @JavascriptInterface
+    fun hostRollbackPluginOnMountError(runtimeSecret: String?, pluginId: String?): String {
+        if (!contextRegistry.verifyRuntimeSecret(runtimeSecret)) {
+            return contextRegistry.buildForgedCallerDeniedJson(pluginId, "plugin.manage")
+        }
+        return RustCoreBridge.pluginRollback(pluginId.orEmpty())
     }
 
     // ==================== 1. 双层视图、空洞穿透与系统导航 ====================
@@ -165,8 +246,15 @@ class CarOSNativeBridge(
 
     @JavascriptInterface
     fun saveAiApiSettingsAsync(reqId: String?, payloadJson: String?) {
+        saveAiApiSettingsForAsync(reqId, "", payloadJson)
+    }
+
+    @JavascriptInterface
+    fun saveAiApiSettingsForAsync(reqId: String?, callerToken: String?, payloadJson: String?) {
         val id = reqId.orEmpty()
+        val tok = callerToken.orEmpty()
         submitIo {
+            if (resolveBoundCallerForAsyncOrReject(id, tok, "sys.control") == null) return@submitIo
             val res = runCatching {
                 JSONObject(RustCoreBridge.saveAiApiSettings(payloadJson.orEmpty()))
             }.getOrElse { JSONObject().put("ok", false).put("error", it.message ?: "保存失败") }
@@ -177,15 +265,15 @@ class CarOSNativeBridge(
 
     @JavascriptInterface
     fun fetchLlmModelsAsync(reqId: String?, payloadJson: String?) {
-        fetchLlmModelsForAsync(reqId, "__dashboard__", payloadJson)
+        fetchLlmModelsForAsync(reqId, "", payloadJson)
     }
 
     @JavascriptInterface
-    fun fetchLlmModelsForAsync(reqId: String?, pluginId: String?, payloadJson: String?) {
+    fun fetchLlmModelsForAsync(reqId: String?, callerToken: String?, payloadJson: String?) {
         val id = reqId.orEmpty()
-        val pid = pluginId.orEmpty()
+        val tok = callerToken.orEmpty()
         submitIo {
-            if (!enforceAsyncDomainOrReject(id, pid, "net.access")) return@submitIo
+            if (resolveBoundCallerForAsyncOrReject(id, tok, "net.access") == null) return@submitIo
             networkDelegate.fetchLlmModels(id, payloadJson.orEmpty())
         }
     }
@@ -205,36 +293,48 @@ class CarOSNativeBridge(
 
     @JavascriptInterface
     fun bydAction(action: String?, paramsJson: String?): String =
-        bydActionFor("__dashboard__", action, paramsJson)
+        bydActionFor("", action, paramsJson)
 
     @JavascriptInterface
-    fun bydActionFor(pluginId: String?, action: String?, paramsJson: String?): String =
-        bydDelegate.actionFor(pluginId.orEmpty(), action.orEmpty(), paramsJson.orEmpty())
+    fun bydActionFor(callerToken: String?, action: String?, paramsJson: String?): String {
+        val (boundPluginId, deniedJson) = resolveBoundPluginOrDeniedJson(callerToken, "byd.write")
+        if (boundPluginId == null) return deniedJson.orEmpty()
+        return bydDelegate.actionFor(boundPluginId, action.orEmpty(), paramsJson.orEmpty())
+    }
 
     @JavascriptInterface
     fun bydRead(device: String?, fid: String?): String =
-        bydReadFor("__dashboard__", device, fid, "auto")
+        bydReadFor("", device, fid, "auto")
 
     @JavascriptInterface
-    fun bydReadFor(pluginId: String?, device: String?, fid: String?, kind: String?): String =
-        bydDelegate.readFor(pluginId.orEmpty(), device.orEmpty(), fid.orEmpty(), kind.orEmpty())
+    fun bydReadFor(callerToken: String?, device: String?, fid: String?, kind: String?): String {
+        val (boundPluginId, deniedJson) = resolveBoundPluginOrDeniedJson(callerToken, "byd.read")
+        if (boundPluginId == null) return deniedJson.orEmpty()
+        return bydDelegate.readFor(boundPluginId, device.orEmpty(), fid.orEmpty(), kind.orEmpty())
+    }
 
     @JavascriptInterface
     fun bydWrite(device: String?, fid: String?, value: Int): String =
-        bydWriteFor("__dashboard__", device, fid, value)
+        bydWriteFor("", device, fid, value)
 
     @JavascriptInterface
-    fun bydWriteFor(pluginId: String?, device: String?, fid: String?, value: Int): String =
-        bydDelegate.writeFor(pluginId.orEmpty(), device.orEmpty(), fid.orEmpty(), value)
+    fun bydWriteFor(callerToken: String?, device: String?, fid: String?, value: Int): String {
+        val (boundPluginId, deniedJson) = resolveBoundPluginOrDeniedJson(callerToken, "byd.write")
+        if (boundPluginId == null) return deniedJson.orEmpty()
+        return bydDelegate.writeFor(boundPluginId, device.orEmpty(), fid.orEmpty(), value)
+    }
 
     @JavascriptInterface
-    fun bydWriteArrayFor(pluginId: String?, device: String?, fidsJson: String?, valuesJson: String?): String =
-        bydDelegate.writeArrayFor(
-            pluginId.orEmpty(),
+    fun bydWriteArrayFor(callerToken: String?, device: String?, fidsJson: String?, valuesJson: String?): String {
+        val (boundPluginId, deniedJson) = resolveBoundPluginOrDeniedJson(callerToken, "byd.write")
+        if (boundPluginId == null) return deniedJson.orEmpty()
+        return bydDelegate.writeArrayFor(
+            boundPluginId,
             device.orEmpty(),
             fidsJson.orEmpty(),
             valuesJson.orEmpty()
         )
+    }
 
     // ==================== 4. 插件生命周期管理、7 域权限矩阵与挂载诊断 ====================
 
@@ -257,12 +357,30 @@ class CarOSNativeBridge(
 
     @JavascriptInterface
     fun pluginWrite(id: String?, file: String?, content: String?): String =
-        RustCoreBridge.pluginWrite(id.orEmpty(), file.orEmpty(), content.orEmpty())
+        pluginWriteFor("", id, file, content)
+
+    @JavascriptInterface
+    fun pluginWriteFor(callerToken: String?, id: String?, file: String?, content: String?): String {
+        val (boundPluginId, deniedJson) = resolveBoundPluginOrDeniedJson(
+            callerToken,
+            "plugin.manage",
+            enforceGatewayDomain = true
+        )
+        if (boundPluginId == null) return deniedJson.orEmpty()
+        return RustCoreBridge.pluginWrite(id.orEmpty(), file.orEmpty(), content.orEmpty())
+    }
 
     @JavascriptInterface
     fun writePluginAsync(reqId: String?, id: String?, file: String?, content: String?) {
+        writePluginForAsync(reqId, "", id, file, content)
+    }
+
+    @JavascriptInterface
+    fun writePluginForAsync(reqId: String?, callerToken: String?, id: String?, file: String?, content: String?) {
         val rid = reqId.orEmpty()
+        val tok = callerToken.orEmpty()
         submitIo {
+            if (resolveBoundCallerForAsyncOrReject(rid, tok, "plugin.manage") == null) return@submitIo
             val res = JSONObject(RustCoreBridge.pluginWrite(id.orEmpty(), file.orEmpty(), content.orEmpty()))
             val ok = res.optBoolean("ok", false)
             emitter.dispatchRpcResult(rid, ok = ok, data = if (ok) res else null, error = res.optString("error", "").ifEmpty { null })
@@ -270,17 +388,59 @@ class CarOSNativeBridge(
     }
 
     @JavascriptInterface
-    fun pluginCreate(specJson: String?): String = RustCoreBridge.pluginCreate(specJson.orEmpty())
+    fun pluginCreate(specJson: String?): String = pluginCreateFor("", specJson)
+
+    @JavascriptInterface
+    fun pluginCreateFor(callerToken: String?, specJson: String?): String {
+        val (boundPluginId, deniedJson) = resolveBoundPluginOrDeniedJson(
+            callerToken,
+            "plugin.manage",
+            enforceGatewayDomain = true
+        )
+        if (boundPluginId == null) return deniedJson.orEmpty()
+        return RustCoreBridge.pluginCreate(specJson.orEmpty())
+    }
 
     @JavascriptInterface
     fun pluginSetEnabled(id: String?, enabled: Boolean): String =
-        RustCoreBridge.pluginSetEnabled(id.orEmpty(), enabled)
+        pluginSetEnabledFor("", id, enabled)
 
     @JavascriptInterface
-    fun pluginRollback(id: String?): String = RustCoreBridge.pluginRollback(id.orEmpty())
+    fun pluginSetEnabledFor(callerToken: String?, id: String?, enabled: Boolean): String {
+        val (boundPluginId, deniedJson) = resolveBoundPluginOrDeniedJson(
+            callerToken,
+            "plugin.manage",
+            enforceGatewayDomain = true
+        )
+        if (boundPluginId == null) return deniedJson.orEmpty()
+        return RustCoreBridge.pluginSetEnabled(id.orEmpty(), enabled)
+    }
 
     @JavascriptInterface
-    fun pluginResetBuiltin(id: String?): String {
+    fun pluginRollback(id: String?): String = pluginRollbackFor("", id)
+
+    @JavascriptInterface
+    fun pluginRollbackFor(callerToken: String?, id: String?): String {
+        val (boundPluginId, deniedJson) = resolveBoundPluginOrDeniedJson(
+            callerToken,
+            "plugin.manage",
+            enforceGatewayDomain = true
+        )
+        if (boundPluginId == null) return deniedJson.orEmpty()
+        return RustCoreBridge.pluginRollback(id.orEmpty())
+    }
+
+    @JavascriptInterface
+    fun pluginResetBuiltin(id: String?): String = pluginResetBuiltinFor("", id)
+
+    @JavascriptInterface
+    fun pluginResetBuiltinFor(callerToken: String?, id: String?): String {
+        val (boundPluginId, deniedJson) = resolveBoundPluginOrDeniedJson(
+            callerToken,
+            "plugin.manage",
+            enforceGatewayDomain = true
+        )
+        if (boundPluginId == null) return deniedJson.orEmpty()
         val pid = id?.trim().orEmpty()
         val stockJson = PluginAssetUnpacker.readStockPluginFilesJson(context, pid)
             ?: return """{"ok":false,"error":"非内置核心插件，无法恢复出厂"}"""
@@ -288,20 +448,30 @@ class CarOSNativeBridge(
     }
 
     @JavascriptInterface
-    fun pluginDelete(id: String?): String = RustCoreBridge.pluginDelete(id.orEmpty())
+    fun pluginDelete(id: String?): String = pluginDeleteFor("", id)
 
     @JavascriptInterface
-    fun pluginInstallZipUrlAsync(reqId: String?, url: String?) {
-        pluginInstallZipUrlForAsync(reqId, "__dashboard__", url)
+    fun pluginDeleteFor(callerToken: String?, id: String?): String {
+        val (boundPluginId, deniedJson) = resolveBoundPluginOrDeniedJson(
+            callerToken,
+            "plugin.manage",
+            enforceGatewayDomain = true
+        )
+        if (boundPluginId == null) return deniedJson.orEmpty()
+        return RustCoreBridge.pluginDelete(id.orEmpty())
     }
 
     @JavascriptInterface
-    fun pluginInstallZipUrlForAsync(reqId: String?, pluginId: String?, url: String?) {
+    fun pluginInstallZipUrlAsync(reqId: String?, url: String?) {
+        pluginInstallZipUrlForAsync(reqId, "", url)
+    }
+
+    @JavascriptInterface
+    fun pluginInstallZipUrlForAsync(reqId: String?, callerToken: String?, url: String?) {
         val rid = reqId.orEmpty()
-        val pid = pluginId.orEmpty()
+        val tok = callerToken.orEmpty()
         submitIo {
-            if (!enforceAsyncDomainOrReject(rid, pid, "plugin.manage")) return@submitIo
-            if (!enforceAsyncDomainOrReject(rid, pid, "net.access")) return@submitIo
+            if (resolveBoundCallerForAsyncOrReject(rid, tok, "plugin.manage", "net.access") == null) return@submitIo
             val res = PluginAssetUnpacker.installZipFromUrl(url.orEmpty(), networkDelegate.transport)
             val ok = res.optBoolean("ok", false)
             emitter.dispatchRpcResult(rid, ok = ok, data = if (ok) res else null, error = res.optString("error", "").ifEmpty { null })
@@ -317,21 +487,29 @@ class CarOSNativeBridge(
     ): String = """{"ok":false,"error":"DiCore 安全沙箱已禁用未签名动态 DEX 执行"}"""
 
     @JavascriptInterface
-    fun privilegeStatus(pluginId: String?): String =
-        RustCoreBridge.privilegeStatus(pluginId.orEmpty(), systemDelegate.buildPrivilegeCoreJson())
+    fun privilegeStatus(pluginIdOrToken: String?): String {
+        val resolved = contextRegistry.resolveBoundPluginId(pluginIdOrToken) ?: pluginIdOrToken.orEmpty()
+        return RustCoreBridge.privilegeStatus(resolved, systemDelegate.buildPrivilegeCoreJson())
+    }
 
     @JavascriptInterface
-    fun privilegeMatrix(callerPluginId: String?): String =
-        RustCoreBridge.privilegeMatrix(callerPluginId.orEmpty(), systemDelegate.buildPrivilegeCoreJson())
+    fun privilegeMatrix(callerToken: String?): String {
+        val (boundPluginId, deniedJson) = resolveBoundPluginOrDeniedJson(callerToken, "plugin.manage")
+        if (boundPluginId == null) return deniedJson.orEmpty()
+        return RustCoreBridge.privilegeMatrix(boundPluginId, systemDelegate.buildPrivilegeCoreJson())
+    }
 
     @JavascriptInterface
-    fun setPluginPermission(callerPluginId: String?, targetPluginId: String?, perm: String?, mode: String?): String =
-        RustCoreBridge.setPluginPermission(
-            callerPluginId.orEmpty(),
+    fun setPluginPermission(callerToken: String?, targetPluginId: String?, perm: String?, mode: String?): String {
+        val (boundPluginId, deniedJson) = resolveBoundPluginOrDeniedJson(callerToken, "plugin.manage")
+        if (boundPluginId == null) return deniedJson.orEmpty()
+        return RustCoreBridge.setPluginPermission(
+            boundPluginId,
             targetPluginId.orEmpty(),
             perm.orEmpty(),
             mode.orEmpty()
         )
+    }
 
     @JavascriptInterface
     fun reportPluginDiagnostics(pluginId: String?, phase: String?, mounted: Boolean, error: String?) {
@@ -348,61 +526,116 @@ class CarOSNativeBridge(
 
     @JavascriptInterface
     fun oneClickAuthorizeAsync(reqId: String?) {
-        val rid = reqId.orEmpty()
-        submitIo { systemDelegate.oneClickAuthorize(rid) }
+        oneClickAuthorizeForAsync(reqId, "")
     }
 
     @JavascriptInterface
-    fun toggleAdbAsync(reqId: String?, enable: Boolean) {
+    fun oneClickAuthorizeForAsync(reqId: String?, callerToken: String?) {
         val rid = reqId.orEmpty()
-        submitIo { systemDelegate.toggleWirelessAdb(rid, enable) }
-    }
-
-    @JavascriptInterface
-    fun collectLogsAsync(reqId: String?) {
-        val rid = reqId.orEmpty()
-        submitIo { systemDelegate.collectLogs(rid) }
-    }
-
-    @JavascriptInterface
-    fun shellExecAsync(reqId: String?, cmd: String?, @Suppress("UNUSED_PARAMETER") useShizuku: Boolean) {
-        shellExecForAsync(reqId, "__dashboard__", cmd, false, 15_000)
-    }
-
-    @JavascriptInterface
-    fun shellExecForAsync(reqId: String?, pluginId: String?, cmd: String?, usePrivileged: Boolean, timeoutMs: Int) {
-        val rid = reqId.orEmpty()
+        val tok = callerToken.orEmpty()
         submitIo {
-            systemDelegate.shellExecFor(rid, pluginId.orEmpty(), cmd.orEmpty(), usePrivileged, timeoutMs)
+            if (resolveBoundCallerForAsyncOrReject(rid, tok, "sys.shell") == null) return@submitIo
+            systemDelegate.oneClickAuthorize(rid)
         }
     }
 
     @JavascriptInterface
-    fun sysGetProp(pluginId: String?, key: String?): String =
-        sysProviderDelegate.getSystemProp(pluginId.orEmpty(), key.orEmpty())
+    fun toggleAdbAsync(reqId: String?, enable: Boolean) {
+        toggleAdbForAsync(reqId, "", enable)
+    }
+
+    @JavascriptInterface
+    fun toggleAdbForAsync(reqId: String?, callerToken: String?, enable: Boolean) {
+        val rid = reqId.orEmpty()
+        val tok = callerToken.orEmpty()
+        submitIo {
+            if (resolveBoundCallerForAsyncOrReject(rid, tok, "sys.shell") == null) return@submitIo
+            systemDelegate.toggleWirelessAdb(rid, enable)
+        }
+    }
+
+    @JavascriptInterface
+    fun collectLogsAsync(reqId: String?) {
+        collectLogsForAsync(reqId, "")
+    }
+
+    @JavascriptInterface
+    fun collectLogsForAsync(reqId: String?, callerToken: String?) {
+        val rid = reqId.orEmpty()
+        val tok = callerToken.orEmpty()
+        submitIo {
+            if (resolveBoundCallerForAsyncOrReject(rid, tok, "sys.shell") == null) return@submitIo
+            systemDelegate.collectLogs(rid)
+        }
+    }
+
+    @JavascriptInterface
+    fun shellExecAsync(reqId: String?, cmd: String?, @Suppress("UNUSED_PARAMETER") useShizuku: Boolean) {
+        shellExecForAsync(reqId, "", cmd, false, 15_000)
+    }
+
+    @JavascriptInterface
+    fun shellExecForAsync(reqId: String?, callerToken: String?, cmd: String?, usePrivileged: Boolean, timeoutMs: Int) {
+        val rid = reqId.orEmpty()
+        val tok = callerToken.orEmpty()
+        submitIo {
+            val boundPluginId = contextRegistry.resolveBoundPluginId(tok)
+            if (boundPluginId == null) {
+                val denied = JSONObject(contextRegistry.buildForgedCallerDeniedJson(tok, "sys.shell"))
+                    .put("reqId", rid)
+                emitter.dispatchEventToJs("rpc.result", denied.toString())
+                return@submitIo
+            }
+            systemDelegate.shellExecFor(rid, boundPluginId, cmd.orEmpty(), usePrivileged, timeoutMs)
+        }
+    }
+
+    @JavascriptInterface
+    fun sysGetProp(callerToken: String?, key: String?): String {
+        val (boundPluginId, deniedJson) = resolveBoundPluginOrDeniedJson(callerToken, "car.provider")
+        if (boundPluginId == null) return deniedJson.orEmpty()
+        return sysProviderDelegate.getSystemProp(boundPluginId, key.orEmpty())
+    }
 
     @JavascriptInterface
     fun sysQueryProviderAsync(
         reqId: String?,
-        pluginId: String?,
+        callerToken: String?,
         uri: String?,
         @Suppress("UNUSED_PARAMETER") projectionJson: String?,
         @Suppress("UNUSED_PARAMETER") selection: String?,
         @Suppress("UNUSED_PARAMETER") limit: Int
     ) {
         val rid = reqId.orEmpty()
+        val tok = callerToken.orEmpty()
         submitIo {
-            sysProviderDelegate.queryProvider(rid, pluginId.orEmpty(), uri.orEmpty())
+            val boundPluginId = contextRegistry.resolveBoundPluginId(tok)
+            if (boundPluginId == null) {
+                val denied = JSONObject(contextRegistry.buildForgedCallerDeniedJson(tok, "car.provider"))
+                    .put("reqId", rid)
+                emitter.dispatchEventToJs("rpc.result", denied.toString())
+                return@submitIo
+            }
+            sysProviderDelegate.queryProvider(rid, boundPluginId, uri.orEmpty())
         }
     }
 
     @JavascriptInterface
-    fun sysSettingAsync(reqId: String?, pluginId: String?, op: String?, ns: String?, key: String?, value: String?) {
+    fun sysSettingAsync(reqId: String?, callerToken: String?, op: String?, ns: String?, key: String?, value: String?) {
         val rid = reqId.orEmpty()
+        val tok = callerToken.orEmpty()
         submitIo {
+            val reqDomain = if (op?.trim().equals("put", ignoreCase = true)) "sys.control" else "car.provider"
+            val boundPluginId = contextRegistry.resolveBoundPluginId(tok)
+            if (boundPluginId == null) {
+                val denied = JSONObject(contextRegistry.buildForgedCallerDeniedJson(tok, reqDomain))
+                    .put("reqId", rid)
+                emitter.dispatchEventToJs("rpc.result", denied.toString())
+                return@submitIo
+            }
             sysProviderDelegate.handleSysSetting(
                 reqId = rid,
-                pluginId = pluginId.orEmpty(),
+                pluginId = boundPluginId,
                 op = op.orEmpty(),
                 ns = ns.orEmpty(),
                 key = key.orEmpty(),
@@ -412,8 +645,8 @@ class CarOSNativeBridge(
     }
 
     @JavascriptInterface
-    fun sysKeyEventAsync(reqId: String?, pluginId: String?, keycode: Int) {
-        shellExecForAsync(reqId, pluginId, "input keyevent $keycode", true, 5_000)
+    fun sysKeyEventAsync(reqId: String?, callerToken: String?, keycode: Int) {
+        shellExecForAsync(reqId, callerToken, "input keyevent $keycode", true, 5_000)
     }
 
     @JavascriptInterface
@@ -536,52 +769,52 @@ class CarOSNativeBridge(
 
     @JavascriptInterface
     fun llmChatAsync(reqId: String?, bodyJson: String?) {
-        llmChatForAsync(reqId, "__dashboard__", bodyJson)
+        llmChatForAsync(reqId, "", bodyJson)
     }
 
     @JavascriptInterface
-    fun llmChatForAsync(reqId: String?, pluginId: String?, bodyJson: String?) {
+    fun llmChatForAsync(reqId: String?, callerToken: String?, bodyJson: String?) {
         val rid = reqId.orEmpty()
-        val pid = pluginId.orEmpty()
+        val tok = callerToken.orEmpty()
         submitIo {
-            if (!enforceAsyncDomainOrReject(rid, pid, "net.access")) return@submitIo
+            if (resolveBoundCallerForAsyncOrReject(rid, tok, "net.access") == null) return@submitIo
             networkDelegate.llmChat(rid, bodyJson.orEmpty())
         }
     }
 
     @JavascriptInterface
     fun webSearchAsync(reqId: String?, query: String?) {
-        webSearchForAsync(reqId, "__dashboard__", query)
+        webSearchForAsync(reqId, "", query)
     }
 
     @JavascriptInterface
-    fun webSearchForAsync(reqId: String?, pluginId: String?, query: String?) {
+    fun webSearchForAsync(reqId: String?, callerToken: String?, query: String?) {
         val rid = reqId.orEmpty()
-        val pid = pluginId.orEmpty()
+        val tok = callerToken.orEmpty()
         submitIo {
-            if (!enforceAsyncDomainOrReject(rid, pid, "net.access")) return@submitIo
+            if (resolveBoundCallerForAsyncOrReject(rid, tok, "net.access") == null) return@submitIo
             networkDelegate.webSearch(rid, query.orEmpty())
         }
     }
 
     @JavascriptInterface
     fun httpFetchAsync(reqId: String?, url: String?, method: String?, headers: String?, body: String?) {
-        httpFetchForAsync(reqId, "__dashboard__", url, method, headers, body)
+        httpFetchForAsync(reqId, "", url, method, headers, body)
     }
 
     @JavascriptInterface
     fun httpFetchForAsync(
         reqId: String?,
-        pluginId: String?,
+        callerToken: String?,
         url: String?,
         method: String?,
         headers: String?,
         body: String?
     ) {
         val rid = reqId.orEmpty()
-        val pid = pluginId.orEmpty()
+        val tok = callerToken.orEmpty()
         submitIo {
-            if (!enforceAsyncDomainOrReject(rid, pid, "net.access")) return@submitIo
+            if (resolveBoundCallerForAsyncOrReject(rid, tok, "net.access") == null) return@submitIo
             networkDelegate.httpFetch(rid, url.orEmpty(), method.orEmpty(), headers.orEmpty(), body.orEmpty())
         }
     }

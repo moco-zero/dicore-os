@@ -35,6 +35,9 @@ class CarDashboardWebView(
     private val onDashboardPageReady: (() -> Unit)? = null
 ) : WebView(context) {
 
+    /** 页面重新加载前触发的宿主会话重置钩子（用于清空旧插件句柄并重铸单次引导密钥）。 */
+    var onPageSessionReset: (() -> Unit)? = null
+
     companion object {
         const val DASHBOARD_ASSET_URL = VirtualAssetLoader.DASHBOARD_HOME_URL
 
@@ -159,9 +162,10 @@ class CarDashboardWebView(
         super.loadUrl(url, additionalHttpHeaders)
     }
 
-    /** 加载原版 1:1 桌面首页。 */
+    /** 加载原版 1:1 桌面首页，并在发起加载前重置宿主运行时引导密钥与插件句柄会话。 */
     fun loadDashboardHome() {
         isPageLoaded = false
+        onPageSessionReset?.invoke()
         super.loadUrl(DASHBOARD_ASSET_URL)
     }
 

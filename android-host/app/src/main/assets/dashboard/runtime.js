@@ -1,6 +1,15 @@
 (function () {
   const native = window.CarOSNative;
   try { delete window.CarOSNative; } catch (_) {}
+  let bootSession = {};
+  try {
+    if (native && typeof native.claimRuntimeSession === 'function') {
+      bootSession = JSON.parse(native.claimRuntimeSession() || '{}') || {};
+    }
+  } catch (_) {}
+  const runtimeSecret = String(bootSession.runtimeSecret || '');
+  const unboundDeniedSync = () => ({ ok: false, denied: true, forgedCaller: true, error: '需通过已挂载插件上下文 ctx.api 调用' });
+  const unboundDeniedAsync = () => Promise.resolve(unboundDeniedSync());
   const listeners = new Map();
   const pendingRpc = new Map();
   const mountedPlugins = new Map();
@@ -340,9 +349,9 @@
       isVirtualNavBarEnabled: () => CarOS.kv.get('ui.virtual_navbar', '1') !== '0',
       status: () => safeJsonParse(native && native.getSystemStatus ? native.getSystemStatus() : '{}', {}),
       openPage: (page) => native && native.openSystemPage ? !!native.openSystemPage(page) : false,
-      oneClickAuthorize: () => makeRpc((id) => native.oneClickAuthorizeAsync(id)),
-      toggleAdb: (enable) => makeRpc((id) => native.toggleAdbAsync(id, !!enable)),
-      collectLogs: () => makeRpc((id) => native.collectLogsAsync(id)),
+      oneClickAuthorize: unboundDeniedAsync,
+      toggleAdb: unboundDeniedAsync,
+      collectLogs: unboundDeniedAsync,
       rebootApp: () => native && native.rebootApp && native.rebootApp()
     },
     config: {
@@ -352,20 +361,8 @@
         if(k==='wake_word') emit('voice.name', {name:v});
         if (k === 'theme_mode') { applyThemeFromConfig(); emit('theme.changed',CarOS.theme.current()); }
       },
-      saveAiApi: (payload) => makeRpc((id) => {
-        if (!native || typeof native.saveAiApiSettingsAsync !== 'function') throw new Error('当前宿主不支持 API 验证保存');
-        native.saveAiApiSettingsAsync(id, JSON.stringify(payload || {}));
-      }),
-      fetchLlmModels: (payload) => makeRpc((id) => {
-        const caller = currentId || '__dashboard__';
-        if (native && typeof native.fetchLlmModelsForAsync === 'function') {
-          native.fetchLlmModelsForAsync(id, caller, JSON.stringify(payload || {}));
-        } else if (native && typeof native.fetchLlmModelsAsync === 'function') {
-          native.fetchLlmModelsAsync(id, JSON.stringify(payload || {}));
-        } else {
-          throw new Error('当前宿主不支持线上模型检测');
-        }
-      })
+      saveAiApi: unboundDeniedAsync,
+      fetchLlmModels: unboundDeniedAsync
     },
     kv: {
       get: (k, def) => native ? native.getKv(String(k), def == null ? '' : String(def)) : (def || ''),
@@ -378,22 +375,22 @@
     byd: {
       capabilities: () => safeJsonParse(native && native.bydCapabilities ? native.bydCapabilities() : '{}', {}),
       telemetry: () => safeJsonParse(native ? native.bydTelemetry() : '{}', {}),
-      action: (act, params) => safeJsonParse(native ? native.bydAction(act, JSON.stringify(params || {})) : '{"ok":false}', { ok: false }),
-      read: (dev, fid, kind) => safeJsonParse(native ? (native.bydReadFor ? native.bydReadFor('__dashboard__', dev, String(fid), kind || 'auto') : native.bydRead(dev, String(fid))) : '{"ok":false}', { ok: false }),
-      write: (dev, fid, val) => safeJsonParse(native ? native.bydWrite(dev, String(fid), Number(val)) : '{"ok":false}', { ok: false }),
-      writeArray: (dev, fids, vals) => safeJsonParse(native && native.bydWriteArrayFor ? native.bydWriteArrayFor('__dashboard__', dev, JSON.stringify(fids || []), JSON.stringify(vals || [])) : '{"ok":false}', { ok: false }),
+      action: unboundDeniedSync,
+      read: unboundDeniedSync,
+      write: unboundDeniedSync,
+      writeArray: unboundDeniedSync,
       searchFids: (kw, limit) => safeJsonParse(native ? native.bydSearchFids(kw || '', limit || 50) : '[]', [])
     },
     privilege: {
       status: () => safeJsonParse(native && native.privilegeStatus ? native.privilegeStatus('__dashboard__') : '{}', { ok: false }),
-      matrix: () => ({ ok: false, denied: true, error: '需通过已挂载插件上下文调用' }),
-      setPermission: () => ({ ok: false, denied: true, error: '需通过已挂载插件上下文调用' }),
-      getProp: (key) => safeJsonParse(native && native.sysGetProp ? native.sysGetProp('__dashboard__', String(key || '')) : '{"ok":false}', { ok: false }),
-      queryProvider: (uri, projection, selection, limit) => makeRpc((id) => native.sysQueryProviderAsync(id, '__dashboard__', String(uri || ''), JSON.stringify(projection || []), String(selection || ''), Number(limit || 60))),
-      getSetting: (ns, key) => makeRpc((id) => native.sysSettingAsync(id, '__dashboard__', 'get', String(ns || 'system'), String(key || ''), '')),
-      putSetting: (ns, key, val) => makeRpc((id) => native.sysSettingAsync(id, '__dashboard__', 'put', String(ns || 'system'), String(key || ''), String(val == null ? '' : val))),
-      keyEvent: (keycode) => makeRpc((id) => native.sysKeyEventAsync(id, '__dashboard__', Number(keycode))),
-      exec: (cmd, timeoutMs) => makeRpc((id) => native.shellExecForAsync(id, '__dashboard__', String(cmd || ''), true, Number(timeoutMs || 15000)))
+      matrix: unboundDeniedSync,
+      setPermission: unboundDeniedSync,
+      getProp: unboundDeniedSync,
+      queryProvider: unboundDeniedAsync,
+      getSetting: unboundDeniedAsync,
+      putSetting: unboundDeniedAsync,
+      keyEvent: unboundDeniedAsync,
+      exec: unboundDeniedAsync
     },
     music: {
       state: () => safeJsonParse(native ? native.musicState() : '{}', {}),
@@ -428,23 +425,10 @@
       stopTts: () => native && native.speechStopTts(),
       chime: (open) => native && native.speechChime(!!open)
     },
-    llmChat: (bodyObj) => makeRpc((id) => {
-      const caller = currentId || '__dashboard__';
-      if (native && native.llmChatForAsync) native.llmChatForAsync(id, caller, JSON.stringify(bodyObj || {}));
-      else native.llmChatAsync(id, JSON.stringify(bodyObj));
-    }),
-    webSearch: (q) => makeRpc((id) => {
-      const caller = currentId || '__dashboard__';
-      if (native && native.webSearchForAsync) native.webSearchForAsync(id, caller, q || '');
-      else native.webSearchAsync(id, q || '');
-    }),
-    httpFetch: (url, method, headers, body) => makeRpc((id) => {
-      const caller = currentId || '__dashboard__';
-      const m = method || 'GET', h = JSON.stringify(headers || {}), b = body || '';
-      if (native && native.httpFetchForAsync) native.httpFetchForAsync(id, caller, url, m, h, b);
-      else native.httpFetchAsync(id, url, m, h, b);
-    }),
-    shellExec: (cmd, useShizuku) => makeRpc((id) => native.shellExecAsync(id, cmd, !!useShizuku)),
+    llmChat: unboundDeniedAsync,
+    webSearch: unboundDeniedAsync,
+    httpFetch: unboundDeniedAsync,
+    shellExec: unboundDeniedAsync,
     listApps: (kw) => {
       const key = String(kw || '');
       const now = Date.now();
@@ -467,14 +451,14 @@
       list: () => safeJsonParse(native ? native.pluginsList() : '[]', []),
       readFile: (id, file) => native ? native.pluginRead(id, file || 'plugin.js') : '',
       readFileAsync: (id, file) => new Promise((resolve,reject)=> { const reqId='file_'+(++rpcSeq); const timer=setTimeout(()=>{ pendingRpc.delete(reqId); reject(new Error('读取超时')); },65000); pendingRpc.set(reqId,(res)=>{clearTimeout(timer); if(res&&res.ok)resolve(res);else reject(new Error(res&&res.error||'无法读取插件'));}); native.readPluginAsync(reqId,id,file||'plugin.js'); }),
-      writeFileAsync: (id,file,content) => makeRpc((reqId) => native.writePluginAsync(reqId,id,file||'plugin.js',content||'' )).then(x=>x&&x.data||x),
-      writeFile: (id, file, content) => safeJsonParse(native ? native.pluginWrite(id, file || 'plugin.js', content || '') : '{"ok":false}', { ok: false }),
-      create: (spec) => safeJsonParse(native ? native.pluginCreate(JSON.stringify(spec)) : '{"ok":false}', { ok: false }),
-      setEnabled: (id, en) => safeJsonParse(native ? native.pluginSetEnabled(id, !!en) : '{"ok":false}', { ok: false }),
-      rollback: (id) => safeJsonParse(native ? native.pluginRollback(id) : '{"ok":false}', { ok: false }),
-      resetBuiltin: (id) => safeJsonParse(native ? native.pluginResetBuiltin(id) : '{"ok":false}', { ok: false }),
-      remove: (id) => safeJsonParse(native ? native.pluginDelete(id) : '{"ok":false}', { ok: false }),
-      installZipUrl: (url) => makeRpc((id) => native.pluginInstallZipUrlAsync(id, url)),
+      writeFileAsync: unboundDeniedAsync,
+      writeFile: unboundDeniedSync,
+      create: unboundDeniedSync,
+      setEnabled: unboundDeniedSync,
+      rollback: unboundDeniedSync,
+      resetBuiltin: unboundDeniedSync,
+      remove: unboundDeniedSync,
+      installZipUrl: unboundDeniedAsync,
       invokeDex: (id, cls, method, arg) => safeJsonParse(native ? native.pluginInvokeDex(id, cls, method || 'run', arg || '') : '{"ok":false}', { ok: false }),
       hotReload: (id) => hotReloadPlugin(id),
       hotReloadAsync: (id) => loadAndReload(id),
@@ -517,85 +501,86 @@
   };
 
   Object.defineProperty(publicApi, 'api', { get: function () { return publicApi; }, enumerable: false });
-  function createScopedByd(pluginId) {
+  function createScopedByd(contextToken) {
     return Object.freeze({
       capabilities: CarOS.byd.capabilities,
       telemetry: CarOS.byd.telemetry,
       searchFids: CarOS.byd.searchFids,
-      action: (act, params) => safeJsonParse(native ? (native.bydActionFor ? native.bydActionFor(pluginId, act, JSON.stringify(params || {})) : native.bydAction(act, JSON.stringify(params || {}))) : '{"ok":false}', { ok: false }),
-      read: (dev, fid, kind) => safeJsonParse(native ? (native.bydReadFor ? native.bydReadFor(pluginId, dev, String(fid), kind || 'auto') : native.bydRead(dev, String(fid))) : '{"ok":false}', { ok: false }),
-      write: (dev, fid, val) => safeJsonParse(native ? (native.bydWriteFor ? native.bydWriteFor(pluginId, dev, String(fid), Number(val)) : native.bydWrite(dev, String(fid), Number(val))) : '{"ok":false}', { ok: false }),
-      writeArray: (dev, fids, vals) => safeJsonParse(native && native.bydWriteArrayFor ? native.bydWriteArrayFor(pluginId, dev, JSON.stringify(fids || []), JSON.stringify(vals || [])) : '{"ok":false}', { ok: false })
+      action: (act, params) => safeJsonParse(native && native.bydActionFor ? native.bydActionFor(contextToken, act, JSON.stringify(params || {})) : '{"ok":false}', { ok: false }),
+      read: (dev, fid, kind) => safeJsonParse(native && native.bydReadFor ? native.bydReadFor(contextToken, dev, String(fid), kind || 'auto') : '{"ok":false}', { ok: false }),
+      write: (dev, fid, val) => safeJsonParse(native && native.bydWriteFor ? native.bydWriteFor(contextToken, dev, String(fid), Number(val)) : '{"ok":false}', { ok: false }),
+      writeArray: (dev, fids, vals) => safeJsonParse(native && native.bydWriteArrayFor ? native.bydWriteArrayFor(contextToken, dev, JSON.stringify(fids || []), JSON.stringify(vals || [])) : '{"ok":false}', { ok: false })
     });
   }
-  function createScopedPrivilege(pluginId) {
+  function createScopedPrivilege(contextToken) {
     return Object.freeze({
-      status: () => safeJsonParse(native && native.privilegeStatus ? native.privilegeStatus(pluginId) : '{}', { ok: false }),
-      matrix: () => safeJsonParse(native && native.privilegeMatrix ? native.privilegeMatrix(pluginId) : '{"ok":false}', { ok: false }),
-      setPermission: (targetId, perm, mode) => safeJsonParse(native && native.setPluginPermission ? native.setPluginPermission(pluginId, String(targetId || ''), String(perm || ''), String(mode || 'default')) : '{"ok":false}', { ok: false }),
-      getProp: (key) => safeJsonParse(native && native.sysGetProp ? native.sysGetProp(pluginId, String(key || '')) : '{"ok":false}', { ok: false }),
-      queryProvider: (uri, projection, selection, limit) => makeRpc((reqId) => native.sysQueryProviderAsync(reqId, pluginId, String(uri || ''), JSON.stringify(projection || []), String(selection || ''), Number(limit || 60))),
-      getSetting: (ns, key) => makeRpc((reqId) => native.sysSettingAsync(reqId, pluginId, 'get', String(ns || 'system'), String(key || ''), '')),
-      putSetting: (ns, key, val) => makeRpc((reqId) => native.sysSettingAsync(reqId, pluginId, 'put', String(ns || 'system'), String(key || ''), String(val == null ? '' : val))),
-      keyEvent: (keycode) => makeRpc((reqId) => native.sysKeyEventAsync(reqId, pluginId, Number(keycode))),
-      exec: (cmd, timeoutMs) => makeRpc((reqId) => native.shellExecForAsync(reqId, pluginId, String(cmd || ''), true, Number(timeoutMs || 15000)))
+      status: () => safeJsonParse(native && native.privilegeStatus ? native.privilegeStatus(contextToken) : '{}', { ok: false }),
+      matrix: () => safeJsonParse(native && native.privilegeMatrix ? native.privilegeMatrix(contextToken) : '{"ok":false}', { ok: false }),
+      setPermission: (targetId, perm, mode) => safeJsonParse(native && native.setPluginPermission ? native.setPluginPermission(contextToken, String(targetId || ''), String(perm || ''), String(mode || 'default')) : '{"ok":false}', { ok: false }),
+      getProp: (key) => safeJsonParse(native && native.sysGetProp ? native.sysGetProp(contextToken, String(key || '')) : '{"ok":false}', { ok: false }),
+      queryProvider: (uri, projection, selection, limit) => makeRpc((reqId) => native.sysQueryProviderAsync(reqId, contextToken, String(uri || ''), JSON.stringify(projection || []), String(selection || ''), Number(limit || 60))),
+      getSetting: (ns, key) => makeRpc((reqId) => native.sysSettingAsync(reqId, contextToken, 'get', String(ns || 'system'), String(key || ''), '')),
+      putSetting: (ns, key, val) => makeRpc((reqId) => native.sysSettingAsync(reqId, contextToken, 'put', String(ns || 'system'), String(key || ''), String(val == null ? '' : val))),
+      keyEvent: (keycode) => makeRpc((reqId) => native.sysKeyEventAsync(reqId, contextToken, Number(keycode))),
+      exec: (cmd, timeoutMs) => makeRpc((reqId) => native.shellExecForAsync(reqId, contextToken, String(cmd || ''), true, Number(timeoutMs || 15000)))
     });
   }
-  function createScopedConfig(pluginId) {
+  function createScopedSystem(contextToken) {
+    return Object.assign({}, CarOS.system, {
+      oneClickAuthorize: () => makeRpc((reqId) => native.oneClickAuthorizeForAsync(reqId, contextToken)),
+      toggleAdb: (enable) => makeRpc((reqId) => native.toggleAdbForAsync(reqId, contextToken, !!enable)),
+      collectLogs: () => makeRpc((reqId) => native.collectLogsForAsync(reqId, contextToken))
+    });
+  }
+  function createScopedConfig(contextToken) {
     return Object.assign({}, CarOS.config, {
+      saveAiApi: (payload) => makeRpc((reqId) => {
+        if (!native || typeof native.saveAiApiSettingsForAsync !== 'function') throw new Error('当前宿主不支持 API 验证保存');
+        native.saveAiApiSettingsForAsync(reqId, contextToken, JSON.stringify(payload || {}));
+      }),
       fetchLlmModels: (payload) => makeRpc((reqId) => {
-        if (native && typeof native.fetchLlmModelsForAsync === 'function') {
-          native.fetchLlmModelsForAsync(reqId, pluginId, JSON.stringify(payload || {}));
-        } else if (native && typeof native.fetchLlmModelsAsync === 'function') {
-          native.fetchLlmModelsAsync(reqId, JSON.stringify(payload || {}));
-        } else {
-          throw new Error('当前宿主不支持线上模型检测');
-        }
+        if (!native || typeof native.fetchLlmModelsForAsync !== 'function') throw new Error('当前宿主不支持线上模型检测');
+        native.fetchLlmModelsForAsync(reqId, contextToken, JSON.stringify(payload || {}));
       })
     });
   }
-  function createScopedPlugins(pluginId, priv) {
+  function createScopedPlugins(contextToken, pluginId, priv) {
     return Object.assign({}, CarOS.plugins, {
-      installZipUrl: (url) => makeRpc((reqId) => {
-        if (native && typeof native.pluginInstallZipUrlForAsync === 'function') {
-          native.pluginInstallZipUrlForAsync(reqId, pluginId, String(url || ''));
-        } else {
-          native.pluginInstallZipUrlAsync(reqId, String(url || ''));
-        }
-      }),
+      writeFileAsync: (id, file, content) => makeRpc((reqId) => native.writePluginForAsync(reqId, contextToken, String(id || ''), file || 'plugin.js', content || '')).then(x => x && x.data || x),
+      writeFile: (id, file, content) => safeJsonParse(native && native.pluginWriteFor ? native.pluginWriteFor(contextToken, String(id || ''), file || 'plugin.js', content || '') : '{"ok":false}', { ok: false }),
+      create: (spec) => safeJsonParse(native && native.pluginCreateFor ? native.pluginCreateFor(contextToken, JSON.stringify(spec || {})) : '{"ok":false}', { ok: false }),
+      setEnabled: (id, en) => safeJsonParse(native && native.pluginSetEnabledFor ? native.pluginSetEnabledFor(contextToken, String(id || ''), !!en) : '{"ok":false}', { ok: false }),
+      rollback: (id) => safeJsonParse(native && native.pluginRollbackFor ? native.pluginRollbackFor(contextToken, String(id || '')) : '{"ok":false}', { ok: false }),
+      resetBuiltin: (id) => safeJsonParse(native && native.pluginResetBuiltinFor ? native.pluginResetBuiltinFor(contextToken, String(id || '')) : '{"ok":false}', { ok: false }),
+      remove: (id) => safeJsonParse(native && native.pluginDeleteFor ? native.pluginDeleteFor(contextToken, String(id || '')) : '{"ok":false}', { ok: false }),
+      installZipUrl: (url) => makeRpc((reqId) => native.pluginInstallZipUrlForAsync(reqId, contextToken, String(url || ''))),
       permissions: (targetId) => safeJsonParse(native && native.privilegeStatus ? native.privilegeStatus(String(targetId || pluginId)) : '{}', { ok: false }),
       matrix: priv.matrix,
       setPermission: priv.setPermission
     });
   }
-  function bindApi(api, pluginId) {
-    const pid = String(pluginId || '__dashboard__');
-    const scopedPriv = createScopedPrivilege(pid);
-    const scopedByd = createScopedByd(pid);
-    const scopedConfig = createScopedConfig(pid);
-    const scopedPlugins = createScopedPlugins(pid, scopedPriv);
-    const scopedLlmChat = (bodyObj) => makeRpc((reqId) => {
-      if (native && native.llmChatForAsync) native.llmChatForAsync(reqId, pid, JSON.stringify(bodyObj || {}));
-      else native.llmChatAsync(reqId, JSON.stringify(bodyObj || {}));
-    });
-    const scopedWebSearch = (q) => makeRpc((reqId) => {
-      if (native && native.webSearchForAsync) native.webSearchForAsync(reqId, pid, String(q || ''));
-      else native.webSearchAsync(reqId, String(q || ''));
-    });
+  function bindApi(api, contextToken, pluginId) {
+    const tok = String(contextToken || '');
+    const pid = String(pluginId || '');
+    const scopedPriv = createScopedPrivilege(tok);
+    const scopedByd = createScopedByd(tok);
+    const scopedSystem = createScopedSystem(tok);
+    const scopedConfig = createScopedConfig(tok);
+    const scopedPlugins = createScopedPlugins(tok, pid, scopedPriv);
+    const scopedLlmChat = (bodyObj) => makeRpc((reqId) => native.llmChatForAsync(reqId, tok, JSON.stringify(bodyObj || {})));
+    const scopedWebSearch = (q) => makeRpc((reqId) => native.webSearchForAsync(reqId, tok, String(q || '')));
     const scopedHttpFetch = (url, method, headers, body) => makeRpc((reqId) => {
       const m = method || 'GET';
       const h = JSON.stringify(headers || {});
       const b = body || '';
-      if (native && native.httpFetchForAsync) native.httpFetchForAsync(reqId, pid, String(url || ''), m, h, b);
-      else native.httpFetchAsync(reqId, String(url || ''), m, h, b);
+      native.httpFetchForAsync(reqId, tok, String(url || ''), m, h, b);
     });
     const scopedShell = (cmd, useShizuku, timeoutMs) => makeRpc((reqId) => {
-      if (native && native.shellExecForAsync) native.shellExecForAsync(reqId, pid, String(cmd || ''), !!useShizuku, Number(timeoutMs || 15000));
-      else native.shellExecAsync(reqId, String(cmd || ''), false);
+      native.shellExecForAsync(reqId, tok, String(cmd || ''), !!useShizuku, Number(timeoutMs || 15000));
     });
     return Object.assign(api, {emit, applyTheme:applyThemeFromConfig, syncMapHole,
       getCard1Rect:CarOS.getCard1Rect, getTopBarRect:CarOS.getTopBarRect, theme:CarOS.theme,
-      system:CarOS.system, config:scopedConfig, kv:CarOS.kv, byd:scopedByd, privilege:scopedPriv,
+      system:scopedSystem, config:scopedConfig, kv:CarOS.kv, byd:scopedByd, privilege:scopedPriv,
       music:CarOS.music, pip:CarOS.pip, speech:CarOS.speech, llmChat:scopedLlmChat,
       webSearch:scopedWebSearch, httpFetch:scopedHttpFetch, shellExec:scopedShell,
       listApps:CarOS.listApps, launchApp:CarOS.launchApp, getLocation:CarOS.getLocation,
@@ -620,6 +605,9 @@
   }
 
   function unmountPlugin(id) {
+    if (native && typeof native.revokePluginContext === 'function') {
+      try { native.revokePluginContext(runtimeSecret, id); } catch (_) {}
+    }
     for (const stop of cleanups.get(id) || []) { try { stop(); } catch(_) {} }
     cleanups.delete(id);
     for (const timer of timers.get(id) || []) clearTimeout(timer);
@@ -692,6 +680,9 @@
       const code=CarOS.plugins.readFile(id,manifest.entry||'plugin.js');
       const css=manifest.style ? CarOS.plugins.readFile(id,manifest.style) : '';
       if(!code.trim()) throw new Error('插件入口为空');
+      const bindRes=safeJsonParse(native && typeof native.bindPluginContext==='function' ? native.bindPluginContext(runtimeSecret,id) : '{}',{ok:false});
+      if(!bindRes || !bindRes.ok || !bindRes.contextToken) throw new Error((bindRes && bindRes.error) || '宿主插件上下文句柄签发失败');
+      const pluginToken=String(bindRes.contextToken);
       const factory=new Function('ctx',code);
       const slotParent=getSlotContainer(manifest.slot);
       if(slotParent){
@@ -706,7 +697,7 @@
         registerAiTool:(name,description,parameters,handler)=>{
           aiTools.set(name,{name,description,parameters,handler:inOwner(id,handler),pluginId:id});registeredTools.push(name);
         }
-      }), id)};
+      }), pluginToken, id)};
       const instance=factory(ctx)||{};
       if(typeof instance.mount==='function')instance.mount(ctx);
       if (id === 'core-settings-studio') {
@@ -720,6 +711,9 @@
       if(native && native.reportPluginDiagnostics) native.reportPluginDiagnostics(id,'mounted',true,'');
       return {ok:true,id};
     }catch(err){
+      if (native && typeof native.revokePluginContext === 'function') {
+        try { native.revokePluginContext(runtimeSecret, id); } catch (_) {}
+      }
       console.error('[MountErr]',id,err);
       if(native && native.reportPluginDiagnostics) native.reportPluginDiagnostics(id,'mount',false,String(err&&err.message||err));
       for(const stop of cleanups.get(id)||[]){try{stop();}catch(_){}}
@@ -728,7 +722,7 @@
       if(styleEl&&styleEl.parentNode)styleEl.parentNode.removeChild(styleEl);
       for(const [name,entry] of aiTools)if(entry.pluginId===id)aiTools.delete(name);
       if(allowAutoRollback){
-        const rb=CarOS.plugins.rollback(id);
+        const rb=safeJsonParse(native && typeof native.hostRollbackPluginOnMountError==='function' ? native.hostRollbackPluginOnMountError(runtimeSecret,id) : '{"ok":false}',{ok:false});
         if(rb&&rb.ok){
           const refreshed=CarOS.plugins.list().find(p=>p.id===id);
           const restored=refreshed && mountFor(refreshed,false);

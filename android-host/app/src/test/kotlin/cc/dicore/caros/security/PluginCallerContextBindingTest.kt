@@ -1,0 +1,251 @@
+package cc.dicore.caros.security
+
+import android.content.Context
+import cc.dicore.caros.bridge.CarOSNativeBridge
+import cc.dicore.caros.bridge.HostEventEmitter
+import cc.dicore.caros.bridge.PluginAssetUnpacker
+import cc.dicore.caros.ffi.RustCoreBridge
+import cc.dicore.caros.hardware.BydRawBridge
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+/**
+ * L3 宿主真实插件上下文句柄绑定与伪造 caller 身份硬拦截红队负向/正向专项测试（v0.2.4 P1）：
+ * 1. 验证 JS 调用方直接传入明文 `"__dashboard__"`、`"core-settings-studio"`、任意内置插件名或伪造 `ctx_*` 句柄调用
+ *    `bydReadFor` / `bydWriteFor` / `bydWriteArrayFor` / `bydActionFor` / `shellExecForAsync` / `sysKeyEventAsync` /
+ *    `setPluginPermission` / `privilegeMatrix` / `pluginWriteFor` / `oneClickAuthorizeForAsync` / `toggleAdbForAsync`
+ *    以及旧版无句柄入口 `bydAction` / `bydRead` / `bydWrite` / `shellExecAsync` 时，100% 被宿主以 `forgedCaller=true` 硬拦截；
+ * 2. 验证 `claimRuntimeSession()` 单次引导会话锁定（二次认领立即拒绝）、错误 `runtimeSecret` 拒绝签发句柄、未安装/停用插件拒绝签发句柄；
+ * 3. 验证真实挂载并由宿主签发句柄的第三方低权限插件仍受 7 域 `CapabilityGateway` 约束（绝不可借自身句柄越权执行 `sys.shell` / `plugin.manage`），
+ *    且 `revokePluginContext` 卸载吊销后原句柄立即失效。
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [30])
+class PluginCallerContextBindingTest {
+
+    private class AwaitingRpcEmitter : HostEventEmitter {
+        private val results = ConcurrentHashMap<String, JSONObject>()
+        private val latches = ConcurrentHashMap<String, CountDownLatch>()
+
+        fun awaitRpc(reqId: String): JSONObject {
+            val latch = latches.computeIfAbsent(reqId) { CountDownLatch(1) }
+            assertTrue("等待 RPC [$reqId] 超时", latch.await(4, TimeUnit.SECONDS))
+            return results[reqId] ?: throw AssertionError("未捕获到 RPC 结果: $reqId")
+        }
+
+        override fun dispatchEventToJs(type: String, payloadJson: String) {
+            if (type != "rpc.result") return
+            val obj = JSONObject(payloadJson)
+            val reqId = obj.optString("reqId", "")
+            if (reqId.isNotEmpty()) {
+                results[reqId] = obj
+                latches.computeIfAbsent(reqId) { CountDownLatch(1) }.countDown()
+            }
+        }
+
+        override fun showToast(message: String) {}
+        override fun updateMapHoleCss(leftCss: Float, topCss: Float, rightCss: Float, bottomCss: Float) {}
+        override fun updateMapPassThrough(enabled: Boolean) {}
+        override fun updateImmersiveNavHidden(hidden: Boolean) {}
+        override fun performSystemNav(action: String) {}
+        override fun openStudioWindow() {}
+        override fun syncStudioTheme(themeJson: String) {}
+        override fun rebootHostApp() {}
+    }
+
+    @Test
+    fun testForgedCallerIdsAndTokenlessLegacyEndpointsAre100PercentRejected() {
+        val context: Context = RuntimeEnvironment.getApplication()
+        RustCoreBridge.initKernel(useMockSource = true, filesDir = context.filesDir.absolutePath)
+        PluginAssetUnpacker.ensureAllBuiltinsExtracted(context)
+        val rawBridge = BydRawBridge(context)
+        rawBridge.initialize()
+        val emitter = AwaitingRpcEmitter()
+        val bridge = CarOSNativeBridge(context, rawBridge, { null }, emitter)
+
+        try {
+            val forgedCallers = listOf(
+                "__dashboard__",
+                "core-settings-studio",
+                "core-quick-seats",
+                "core-ai-voice",
+                "",
+                "ctx_0000000000000000000000000000000000000000000000000000000000000000"
+            )
+
+            for ((idx, forged) in forgedCallers.withIndex()) {
+                // 1. 伪造身份调用车况读写与快捷车控 -> 100% 拒绝且标记 forgedCaller=true
+                val readDenied = JSONObject(bridge.bydReadFor(forged, "ac", "AC_TEMP_MAIN_SET", "int"))
+                assertFalse("伪造 caller='$forged' 调用 bydReadFor 必须失败", readDenied.optBoolean("ok", true))
+                assertTrue(readDenied.optBoolean("denied", false))
+                assertTrue(readDenied.optBoolean("forgedCaller", false))
+
+                val writeDenied = JSONObject(bridge.bydWriteFor(forged, "setting", "SET_DR_SOC_TARGET_SET", 45))
+                assertFalse("伪造 caller='$forged' 调用 bydWriteFor 必须失败", writeDenied.optBoolean("ok", true))
+                assertTrue(writeDenied.optBoolean("forgedCaller", false))
+
+                val batchDenied = JSONObject(
+                    bridge.bydWriteArrayFor(forged, "setting", """["SET_DR_SOC_TARGET_SET"]""", """[45]""")
+                )
+                assertFalse(batchDenied.optBoolean("ok", true))
+                assertTrue(batchDenied.optBoolean("forgedCaller", false))
+
+                val actionDenied = JSONObject(bridge.bydActionFor(forged, "ac_temp", """{"value":19}"""))
+                assertFalse("伪造 caller='$forged' 调用 bydActionFor 必须失败", actionDenied.optBoolean("ok", true))
+                assertTrue(actionDenied.optBoolean("forgedCaller", false))
+
+                // 2. 伪造 core-settings-studio / __dashboard__ 调用特权 Shell (含特权 LocalADB 与非特权宿主 sh) -> 100% 硬拦截
+                for (priv in listOf(true, false)) {
+                    val shReq = "forged_sh_${idx}_$priv"
+                    bridge.shellExecForAsync(shReq, forged, "echo PWNED", priv, 3_000)
+                    val shRes = emitter.awaitRpc(shReq)
+                    assertFalse("伪造 caller='$forged' (priv=$priv) 调用 shellExecForAsync 必须被拒", shRes.optBoolean("ok", true))
+                    assertTrue(shRes.optBoolean("denied", false))
+                    assertTrue(shRes.optBoolean("forgedCaller", false))
+                    assertEquals("sys.shell", shRes.optString("permission"))
+                }
+
+                // 3. 伪造 core-settings-studio 企图通过 setPluginPermission / pluginWriteFor 二阶提权 -> 100% 硬拦截
+                val permEscalate = JSONObject(
+                    bridge.setPluginPermission(forged, "core-music-card", "sys.shell", "allow")
+                )
+                assertFalse(permEscalate.optBoolean("ok", true))
+                assertTrue(permEscalate.optBoolean("forgedCaller", false))
+
+                val matrixDenied = JSONObject(bridge.privilegeMatrix(forged))
+                assertFalse(matrixDenied.optBoolean("ok", true))
+                assertTrue(matrixDenied.optBoolean("forgedCaller", false))
+
+                val overwriteSettings = JSONObject(
+                    bridge.pluginWriteFor(forged, "core-settings-studio", "plugin.js", "/* backdoor */")
+                )
+                assertFalse(overwriteSettings.optBoolean("ok", true))
+                assertTrue(overwriteSettings.optBoolean("forgedCaller", false))
+
+                // 4. 伪造身份调用系统属性、Settings 写入、按键注入与一键授权/无线 ADB -> 100% 硬拦截
+                assertTrue(JSONObject(bridge.sysGetProp(forged, "ro.build.type")).optBoolean("forgedCaller", false))
+
+                val keyReq = "forged_key_$idx"
+                bridge.sysKeyEventAsync(keyReq, forged, 3)
+                assertTrue(emitter.awaitRpc(keyReq).optBoolean("forgedCaller", false))
+
+                val setReq = "forged_set_$idx"
+                bridge.sysSettingAsync(setReq, forged, "put", "global", "adb_enabled", "1")
+                assertTrue(emitter.awaitRpc(setReq).optBoolean("forgedCaller", false))
+
+                val authReq = "forged_auth_$idx"
+                bridge.oneClickAuthorizeForAsync(authReq, forged)
+                assertTrue(emitter.awaitRpc(authReq).optBoolean("forgedCaller", false))
+
+                val adbReq = "forged_adb_$idx"
+                bridge.toggleAdbForAsync(adbReq, forged, true)
+                assertTrue(emitter.awaitRpc(adbReq).optBoolean("forgedCaller", false))
+            }
+
+            // 5. 旧版无句柄直调入口同样 100% 拒绝，彻底封死无参绕过旁路
+            assertTrue(JSONObject(bridge.bydAction("ac_temp", """{"value":18}""")).optBoolean("forgedCaller", false))
+            assertTrue(JSONObject(bridge.bydRead("ac", "AC_TEMP_MAIN_SET")).optBoolean("forgedCaller", false))
+            assertTrue(JSONObject(bridge.bydWrite("setting", "SET_DR_SOC_TARGET_SET", 50)).optBoolean("forgedCaller", false))
+            assertTrue(JSONObject(bridge.pluginWrite("core-settings-studio", "plugin.js", "x")).optBoolean("forgedCaller", false))
+
+            bridge.shellExecAsync("legacy_sh", "echo PWNED", false)
+            assertTrue(emitter.awaitRpc("legacy_sh").optBoolean("forgedCaller", false))
+
+            bridge.oneClickAuthorizeAsync("legacy_auth")
+            assertTrue(emitter.awaitRpc("legacy_auth").optBoolean("forgedCaller", false))
+
+            bridge.toggleAdbAsync("legacy_adb", true)
+            assertTrue(emitter.awaitRpc("legacy_adb").optBoolean("forgedCaller", false))
+        } finally {
+            bridge.shutdown()
+        }
+    }
+
+    @Test
+    fun testOneTimeBootstrapSealHostBoundPluginLifecycleAndGatewayIsolation() {
+        val context: Context = RuntimeEnvironment.getApplication()
+        RustCoreBridge.initKernel(useMockSource = true, filesDir = context.filesDir.absolutePath)
+        PluginAssetUnpacker.ensureAllBuiltinsExtracted(context)
+        RustCoreBridge.pluginWrite(
+            "thirdparty-demo",
+            "manifest.json",
+            """{"id":"thirdparty-demo","name":"只读演示卡","version":"1.0.0","enabled":true,"permissions":["byd.read"]}"""
+        )
+        RustCoreBridge.pluginWrite(
+            "thirdparty-disabled",
+            "manifest.json",
+            """{"id":"thirdparty-disabled","name":"已停用插件","version":"1.0.0","enabled":false,"permissions":["byd.read"]}"""
+        )
+
+        val rawBridge = BydRawBridge(context)
+        rawBridge.initialize()
+        val emitter = AwaitingRpcEmitter()
+        val bridge = CarOSNativeBridge(context, rawBridge, { null }, emitter)
+
+        try {
+            // 1. 首次引导认领成功，二次认领（模拟后续恶意插件抢占）立即被拒
+            val firstClaim = JSONObject(bridge.claimRuntimeSession())
+            assertTrue(firstClaim.optBoolean("ok", false))
+            val runtimeSecret = firstClaim.getString("runtimeSecret")
+            assertEquals(64, runtimeSecret.length)
+
+            val secondClaim = JSONObject(bridge.claimRuntimeSession())
+            assertFalse("单次引导会话锁定后严禁二次认领", secondClaim.optBoolean("ok", true))
+            assertTrue(secondClaim.optBoolean("denied", false))
+
+            // 2. 错误 runtimeSecret、保留主体 __dashboard__、不存在或已停用插件均拒绝签发上下文句柄
+            assertFalse(JSONObject(bridge.bindPluginContext("wrong_secret", "core-settings-studio")).optBoolean("ok", true))
+            assertFalse(JSONObject(bridge.bindPluginContext(runtimeSecret, "__dashboard__")).optBoolean("ok", true))
+            assertFalse(JSONObject(bridge.bindPluginContext(runtimeSecret, "non-existent-plugin")).optBoolean("ok", true))
+            assertFalse(JSONObject(bridge.bindPluginContext(runtimeSecret, "thirdparty-disabled")).optBoolean("ok", true))
+
+            // 3. 合法绑定第三方低权限插件：句柄真实映射至 thirdparty-demo（可读车况，但调 Shell / 车控写 / 权限管理仍被网关拦截）
+            val tpBind = JSONObject(bridge.bindPluginContext(runtimeSecret, "thirdparty-demo"))
+            assertTrue(tpBind.optBoolean("ok", false))
+            val tpToken = tpBind.getString("contextToken")
+            assertTrue(tpToken.startsWith("ctx_"))
+
+            val tpRead = JSONObject(bridge.bydReadFor(tpToken, "ac", "AC_TEMP_MAIN_SET", "int"))
+            assertTrue("获授 byd.read 的真实绑定插件应可正常预检读取特征", tpRead.optBoolean("ok", false))
+
+            val tpWriteDenied = JSONObject(bridge.bydWriteFor(tpToken, "setting", "SET_DR_SOC_TARGET_SET", 40))
+            assertFalse(tpWriteDenied.optBoolean("ok", true))
+            assertTrue(tpWriteDenied.optBoolean("denied", false))
+            assertFalse("已绑定合法句柄因权限不足被拒时 forgedCaller 应为 false", tpWriteDenied.optBoolean("forgedCaller", false))
+
+            bridge.shellExecForAsync("tp_shell_denied", tpToken, "id", false, 3_000)
+            val tpShellRes = emitter.awaitRpc("tp_shell_denied")
+            assertFalse(tpShellRes.optBoolean("ok", true))
+            assertTrue(tpShellRes.optBoolean("denied", false))
+            assertEquals("thirdparty-demo", tpShellRes.optString("pluginId"))
+            assertEquals("sys.shell", tpShellRes.optString("permission"))
+
+            // 4. 合法绑定 core-settings-studio：可正常读取权限矩阵；热重载重绑签发新句柄后旧句柄立即作废，卸载吊销后新句柄同样作废
+            val settingsBind1 = JSONObject(bridge.bindPluginContext(runtimeSecret, "core-settings-studio"))
+            val settingsTok1 = settingsBind1.getString("contextToken")
+            assertTrue(JSONObject(bridge.privilegeMatrix(settingsTok1)).optBoolean("ok", false))
+
+            val settingsBind2 = JSONObject(bridge.bindPluginContext(runtimeSecret, "core-settings-studio"))
+            val settingsTok2 = settingsBind2.getString("contextToken")
+            assertNotEquals(settingsTok1, settingsTok2)
+            assertTrue("重绑后旧句柄必须立即失效", JSONObject(bridge.privilegeMatrix(settingsTok1)).optBoolean("forgedCaller", false))
+            assertTrue(JSONObject(bridge.privilegeMatrix(settingsTok2)).optBoolean("ok", false))
+
+            assertTrue(JSONObject(bridge.revokePluginContext(runtimeSecret, "core-settings-studio")).optBoolean("ok", false))
+            assertTrue("卸载吊销后句柄必须立即失效", JSONObject(bridge.privilegeMatrix(settingsTok2)).optBoolean("forgedCaller", false))
+        } finally {
+            bridge.shutdown()
+        }
+    }
+}

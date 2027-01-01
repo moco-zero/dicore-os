@@ -496,10 +496,13 @@ class LlmEndpointRedirectRebindAndDomainTest {
         )
 
         try {
+            val settingsToken = bridge.issueHostPluginContext("core-settings-studio")
+            val voiceToken = bridge.issueHostPluginContext("core-ai-voice")
+            val dashboardToken = bridge.issueHostPluginContext("__dashboard__")
             bridge.setConfig("base_url", "https://public-a.example")
             bridge.setConfig("api_key", "sk-bridgeDomainTestKey")
 
-            // 1. 空插件标识 `""` 调用全部网络与远程安装桥接入口 -> 100% 拒绝且 0 网络执行
+            // 1. 空插件标识 `""` 或明文伪造 caller 调用全部网络与远程安装桥接入口 -> 100% 拒绝且 0 网络执行
             emitter.registerWait("empty_chat")
             bridge.llmChatForAsync("empty_chat", "", """{"messages":[]}""")
             val emptyChat = emitter.awaitRpc("empty_chat")
@@ -507,9 +510,9 @@ class LlmEndpointRedirectRebindAndDomainTest {
             assertTrue(emptyChat.optBoolean("denied", false))
             assertEquals("net.access", emptyChat.optString("permission"))
 
-            emitter.registerWait("empty_models")
-            bridge.fetchLlmModelsForAsync("empty_models", "", """{"base":"https://public-a.example"}""")
-            assertTrue(emitter.awaitRpc("empty_models").optBoolean("denied", false))
+            emitter.registerWait("forged_settings_models")
+            bridge.fetchLlmModelsForAsync("forged_settings_models", "core-settings-studio", """{"base":"https://public-a.example"}""")
+            assertTrue(emitter.awaitRpc("forged_settings_models").optBoolean("forgedCaller", false))
 
             emitter.registerWait("empty_http")
             bridge.httpFetchForAsync("empty_http", "", "https://public-a.example/ping", "GET", "{}", "")
@@ -520,66 +523,73 @@ class LlmEndpointRedirectRebindAndDomainTest {
             assertTrue(emitter.awaitRpc("empty_search").optBoolean("denied", false))
             assertEquals("未授权调用不得触发任何底层网络请求", 0, networkExecCount.get())
 
-            // 2. 未声明 `net.access` 的第三方插件（含企图冒用 `core-` 前缀的伪造插件 ID）必须 100% 拒绝
+            // 2. 未声明 `net.access` 的第三方插件（含企图冒用 `core-` 前缀的伪造插件 ID）即使持有宿主签发的自身句柄也必须 100% 拒绝
             for (untrustedId in listOf("thirdparty-clock", "core-spoofed-evil")) {
-                bridge.pluginWrite(
+                bridge.pluginWriteFor(
+                    settingsToken,
                     untrustedId,
                     "manifest.json",
                     """{"id":"$untrustedId","name":"无网插件","version":"1.0.0","permissions":["byd.read"]}"""
                 )
+                val untrustedToken = bridge.issueHostPluginContext(untrustedId)
                 val chatReq = "deny_chat_$untrustedId"
-                bridge.llmChatForAsync(chatReq, untrustedId, """{"messages":[]}""")
+                bridge.llmChatForAsync(chatReq, untrustedToken, """{"messages":[]}""")
                 val chatDenied = emitter.awaitRpc(chatReq)
                 assertTrue("[$untrustedId] 缺少 net.access 必须拒绝 llmChat", chatDenied.optBoolean("denied", false))
                 assertEquals("net.access", chatDenied.optString("permission"))
 
                 val modelReq = "deny_models_$untrustedId"
-                bridge.fetchLlmModelsForAsync(modelReq, untrustedId, """{"base":"https://public-a.example"}""")
+                bridge.fetchLlmModelsForAsync(modelReq, untrustedToken, """{"base":"https://public-a.example"}""")
                 assertTrue("[$untrustedId] 缺少 net.access 必须拒绝 fetchLlmModels", emitter.awaitRpc(modelReq).optBoolean("denied", false))
 
                 val httpReq = "deny_http_$untrustedId"
-                bridge.httpFetchForAsync(httpReq, untrustedId, "https://public-a.example/ping", "GET", "{}", "")
+                bridge.httpFetchForAsync(httpReq, untrustedToken, "https://public-a.example/ping", "GET", "{}", "")
                 assertTrue("[$untrustedId] 缺少 net.access 必须拒绝 httpFetch", emitter.awaitRpc(httpReq).optBoolean("denied", false))
 
                 val zipReq = "deny_zip_$untrustedId"
-                bridge.pluginInstallZipUrlForAsync(zipReq, untrustedId, "https://public-a.example/pkg.zip")
+                bridge.pluginInstallZipUrlForAsync(zipReq, untrustedToken, "https://public-a.example/pkg.zip")
                 val zipDenied = emitter.awaitRpc(zipReq)
                 assertTrue(zipDenied.optBoolean("denied", false))
                 assertEquals("plugin.manage", zipDenied.optString("permission"))
             }
             assertEquals("第三方越权请求严禁穿透至网络层", 0, networkExecCount.get())
 
-            // 3. 显式声明 `net.access` 的第三方插件及内置插件正常获授访问，吊销 `net.access` 后（含旧版无参入口）立即阻断
-            bridge.pluginWrite(
+            // 3. 显式声明 `net.access` 的第三方插件及内置插件凭真实句柄正常获授访问，吊销 `net.access` 后立即阻断
+            bridge.pluginWriteFor(
+                settingsToken,
                 "thirdparty-weather",
                 "manifest.json",
                 """{"id":"thirdparty-weather","name":"合规天气","version":"1.0.0","permissions":["net.access"]}"""
             )
-            bridge.httpFetchForAsync("ok_tp_http", "thirdparty-weather", "https://public-a.example/weather", "GET", "{}", "")
+            val weatherToken = bridge.issueHostPluginContext("thirdparty-weather")
+            bridge.httpFetchForAsync("ok_tp_http", weatherToken, "https://public-a.example/weather", "GET", "{}", "")
             assertTrue(emitter.awaitRpc("ok_tp_http").optBoolean("ok", false))
 
-            bridge.llmChatForAsync("ok_voice_chat", "core-ai-voice", """{"messages":[]}""")
+            bridge.llmChatForAsync("ok_voice_chat", voiceToken, """{"messages":[]}""")
             assertTrue(emitter.awaitRpc("ok_voice_chat").optBoolean("ok", false))
 
-            bridge.fetchLlmModelsForAsync("ok_settings_models", "core-settings-studio", """{"base":"https://public-a.example"}""")
+            bridge.fetchLlmModelsForAsync("ok_settings_models", settingsToken, """{"base":"https://public-a.example"}""")
             val modelsOk = emitter.awaitRpc("ok_settings_models")
             assertTrue(modelsOk.optBoolean("ok", false))
             assertEquals(JSONArray().put("deepseek-chat").toString(), modelsOk.optJSONArray("models")?.toString())
 
             // 非管理插件企图篡改自身权限 -> 必须被 plugin.manage 拦截
             val illegalGrant = JSONObject(
-                bridge.setPluginPermission("core-ai-voice", "thirdparty-clock", "net.access", "allow")
+                bridge.setPluginPermission(voiceToken, "thirdparty-clock", "net.access", "allow")
             )
             assertTrue(illegalGrant.optBoolean("denied", false))
             assertEquals("plugin.manage", illegalGrant.optString("permission"))
 
-            // 由 core-settings-studio 吊销 core-ai-voice 与 __dashboard__ 的 net.access 权限后，有参及旧无参入口全部立即阻断
-            assertTrue(JSONObject(bridge.setPluginPermission("core-settings-studio", "core-ai-voice", "net.access", "deny")).optBoolean("ok"))
-            assertTrue(JSONObject(bridge.setPluginPermission("core-settings-studio", "__dashboard__", "net.access", "deny")).optBoolean("ok"))
+            // 由真实绑定的 core-settings-studio 吊销 core-ai-voice 与 __dashboard__ 的 net.access 权限后，有参及旧无参入口全部立即阻断
+            assertTrue(JSONObject(bridge.setPluginPermission(settingsToken, "core-ai-voice", "net.access", "deny")).optBoolean("ok"))
+            assertTrue(JSONObject(bridge.setPluginPermission(settingsToken, "__dashboard__", "net.access", "deny")).optBoolean("ok"))
 
             val countBeforeRevoked = networkExecCount.get()
-            bridge.llmChatForAsync("revoked_voice_chat", "core-ai-voice", """{"messages":[]}""")
+            bridge.llmChatForAsync("revoked_voice_chat", voiceToken, """{"messages":[]}""")
             assertTrue(emitter.awaitRpc("revoked_voice_chat").optBoolean("denied", false))
+
+            bridge.llmChatForAsync("revoked_dash_chat", dashboardToken, """{"messages":[]}""")
+            assertTrue(emitter.awaitRpc("revoked_dash_chat").optBoolean("denied", false))
 
             bridge.llmChatAsync("revoked_legacy_chat", """{"messages":[]}""")
             assertTrue(emitter.awaitRpc("revoked_legacy_chat").optBoolean("denied", false))

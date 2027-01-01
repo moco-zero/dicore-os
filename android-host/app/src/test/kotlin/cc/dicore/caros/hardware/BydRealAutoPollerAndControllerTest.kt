@@ -228,34 +228,39 @@ class BydRealAutoPollerAndControllerTest {
         )
         rawBridge.initialize()
         val bridge = CarOSNativeBridge(context, rawBridge, { null }, NoopEmitter)
+        val seatPluginToken = bridge.issueHostPluginContext("core-quick-seats")
 
-        // 1. 空调温度与主驾座椅通风真车写入
-        val acRes = JSONObject(bridge.bydAction("ac_temp", """{"value":21}"""))
+        // 0. 未绑定宿主句柄直传明文 "__dashboard__" 或无参调用必须被伪造 caller 防线硬拦截
+        assertTrue(JSONObject(bridge.bydAction("ac_temp", """{"value":21}""")).optBoolean("forgedCaller", false))
+        assertTrue(JSONObject(bridge.bydWriteFor("__dashboard__", "setting", "SET_DR_SOC_TARGET_SET", 40)).optBoolean("forgedCaller", false))
+
+        // 1. 空调温度与主驾座椅通风真车写入（使用宿主真实绑定的插件上下文句柄）
+        val acRes = JSONObject(bridge.bydActionFor(seatPluginToken, "ac_temp", """{"value":21}"""))
         assertTrue(acRes.getBoolean("ok"))
         assertFalse(acRes.getBoolean("simulated"))
         assertTrue(fakeAuto.writes.contains(Triple(1000, FakeBydFeatureIds.AC_TEMP_MAIN_SET, 21)))
 
-        val seatRes = JSONObject(bridge.bydAction("driver_seat_vent", """{"enabled":true,"level":3}"""))
+        val seatRes = JSONObject(bridge.bydActionFor(seatPluginToken, "driver_seat_vent", """{"enabled":true,"level":3}"""))
         assertTrue(seatRes.getBoolean("ok"))
         assertTrue(fakeAuto.writes.contains(Triple(1023, FakeBydFeatureIds.SET_DRIVER_SEAT_VENTILATING_STATE_SET, 4)))
 
         // 2. 日间行车灯 auto.setInt 返回 -1 时自动回退 BYDAutoLightDevice.setDayTimeLightState(1)
-        val drlRes = JSONObject(bridge.bydAction("drl", """{"enabled":true}"""))
+        val drlRes = JSONObject(bridge.bydActionFor(seatPluginToken, "drl", """{"enabled":true}"""))
         assertTrue(drlRes.getBoolean("ok"))
         assertEquals("BYDAutoLightDevice", drlRes.optString("channel"))
         assertEquals(1, FakeBydAutoLightDevice.lastDayTimeLightArg)
 
         // 3. bydReadFor / bydWriteFor 真车读写与底盘危险特征硬拦截
-        val readRes = JSONObject(bridge.bydReadFor("__dashboard__", "ac", "AC_TEMP_MAIN", "int"))
+        val readRes = JSONObject(bridge.bydReadFor(seatPluginToken, "ac", "AC_TEMP_MAIN", "int"))
         assertTrue(readRes.getBoolean("ok"))
         assertEquals(22, readRes.getInt("value"))
         assertEquals("auto", readRes.getString("source"))
 
-        val writeRes = JSONObject(bridge.bydWriteFor("__dashboard__", "setting", "SET_DR_SOC_TARGET_SET", 40))
+        val writeRes = JSONObject(bridge.bydWriteFor(seatPluginToken, "setting", "SET_DR_SOC_TARGET_SET", 40))
         assertTrue(writeRes.getBoolean("ok"))
         assertTrue(fakeAuto.writes.contains(Triple(1023, FakeBydFeatureIds.SET_DR_SOC_TARGET_SET, 40)))
 
-        val blockedChassis = JSONObject(bridge.bydWriteFor("__dashboard__", "adas", "0x90010001", 1))
+        val blockedChassis = JSONObject(bridge.bydWriteFor(seatPluginToken, "adas", "0x90010001", 1))
         assertFalse("底盘制动危险特征码必须被 100% 拦截", blockedChassis.getBoolean("ok"))
     }
 }

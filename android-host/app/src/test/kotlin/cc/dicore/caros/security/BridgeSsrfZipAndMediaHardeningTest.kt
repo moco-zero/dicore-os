@@ -121,11 +121,12 @@ class BridgeSsrfZipAndMediaHardeningTest {
         assertFalse("超 512KB 单文件 ZIP 炸弹必须被立即中止", bombRes.optBoolean("ok", true))
         assertTrue(bombRes.optString("error").contains("512KB"))
 
-        // 3. 验证 CarOSNativeBridge.bydWriteArrayFor 逐项走底盘禁写特征码硬防火墙
+        // 3. 验证 CarOSNativeBridge.bydWriteArrayFor 必须先通过宿主上下文绑定再逐项走底盘禁写特征码硬防火墙
         val emitter = CapturingRpcEmitter()
         val bridge = CarOSNativeBridge(context, rawBridge, { null }, emitter)
+        val dashToken = bridge.issueHostPluginContext("__dashboard__")
         val firewallRes = JSONObject(
-            bridge.bydWriteArrayFor("__dashboard__", "auto", """["0x90010001"]""", """[1]""")
+            bridge.bydWriteArrayFor(dashToken, "auto", """["0x90010001"]""", """[1]""")
         )
         assertFalse("批量写包含底盘制动扭矩禁写特征码时必须被硬拦截", firewallRes.optBoolean("ok", true))
         assertTrue(firewallRes.optString("error").contains("安全防火墙"))
@@ -233,8 +234,12 @@ class BridgeSsrfZipAndMediaHardeningTest {
         val bridge = CarOSNativeBridge(context, rawBridge, { null }, emitter)
 
         try {
+            val dashboardToken = bridge.issueHostPluginContext("__dashboard__")
+            val settingsToken = bridge.issueHostPluginContext("core-settings-studio")
+            val widgetToken = bridge.issueHostPluginContext("thirdparty-widget")
+
             // 1. 验证 `__dashboard__` 显式受信主体仅获授最小四域，绝不默认持有 sys.control / sys.shell / plugin.manage
-            val status = JSONObject(bridge.privilegeStatus("__dashboard__"))
+            val status = JSONObject(bridge.privilegeStatus(dashboardToken))
             assertTrue(status.optBoolean("ok", false))
             val grantedSet = buildSet {
                 val arr = status.optJSONArray("granted")
@@ -246,28 +251,29 @@ class BridgeSsrfZipAndMediaHardeningTest {
 
             assertFalse(JSONObject(RustCoreBridge.checkPluginDomain("__dashboard__", "sys.control")).optBoolean("ok", true))
             assertFalse(JSONObject(RustCoreBridge.checkPluginDomain("__dashboard__", "sys.shell")).optBoolean("ok", true))
-            assertTrue(JSONObject(bridge.privilegeMatrix("__dashboard__")).optBoolean("denied", false))
+            assertTrue(JSONObject(bridge.privilegeMatrix(dashboardToken)).optBoolean("denied", false))
 
-            // 2. 验证 `__dashboard__` 普通车控写入与批量写入放行，底盘危险 FID 仍被安全防火墙拦截
-            val normalWrite = JSONObject(bridge.bydWriteFor("__dashboard__", "setting", "SET_DR_SOC_TARGET_SET", 40))
+            // 2. 验证宿主签发的 `__dashboard__` 句柄普通车控写入放行、底盘危险 FID 硬拦截，而明文伪造 "__dashboard__" 一律拦截
+            assertTrue(JSONObject(bridge.bydWriteFor("__dashboard__", "setting", "SET_DR_SOC_TARGET_SET", 40)).optBoolean("forgedCaller", false))
+            val normalWrite = JSONObject(bridge.bydWriteFor(dashboardToken, "setting", "SET_DR_SOC_TARGET_SET", 40))
             assertTrue(normalWrite.optBoolean("ok", false))
-            val batchNormal = JSONObject(bridge.bydWriteArrayFor("__dashboard__", "setting", """["SET_DR_SOC_TARGET_SET"]""", """[45]"""))
+            val batchNormal = JSONObject(bridge.bydWriteArrayFor(dashboardToken, "setting", """["SET_DR_SOC_TARGET_SET"]""", """[45]"""))
             assertTrue(batchNormal.optBoolean("ok", false))
-            val blockedChassis = JSONObject(bridge.bydWriteFor("__dashboard__", "adas", "0x90010001", 1))
+            val blockedChassis = JSONObject(bridge.bydWriteFor(dashboardToken, "adas", "0x90010001", 1))
             assertFalse(blockedChassis.optBoolean("ok", true))
             assertTrue(blockedChassis.optString("error").contains("安全防火墙"))
 
-            // 3. 验证空主体 `""` 与未声明 `byd.write` 的第三方插件均被网关拒绝（无空串旁路）
+            // 3. 验证空主体 `""` 与未声明 `byd.write` 的第三方插件均被拦截
             assertTrue(JSONObject(bridge.bydActionFor("", "ac_temp", """{"value":20}""")).optBoolean("denied", false))
             assertTrue(JSONObject(bridge.bydWriteFor("", "setting", "SET_DR_SOC_TARGET_SET", 40)).optBoolean("denied", false))
-            assertTrue(JSONObject(bridge.bydWriteFor("thirdparty-widget", "setting", "SET_DR_SOC_TARGET_SET", 40)).optBoolean("denied", false))
+            assertTrue(JSONObject(bridge.bydWriteFor(widgetToken, "setting", "SET_DR_SOC_TARGET_SET", 40)).optBoolean("denied", false))
 
-            // 4. 验证通过网关吊销 `__dashboard__` 的 `byd.write` 后，快捷车控与特征写入立即被拒（证明零字符串旁路）
-            val revokeRes = JSONObject(bridge.setPluginPermission("core-settings-studio", "__dashboard__", "byd.write", "deny"))
+            // 4. 验证通过网关吊销 `__dashboard__` 的 `byd.write` 后，即使持有合法 dashboardToken 亦立即被拒（证明零字符串旁路）
+            val revokeRes = JSONObject(bridge.setPluginPermission(settingsToken, "__dashboard__", "byd.write", "deny"))
             assertTrue(revokeRes.optBoolean("ok", false))
             assertFalse(revokeRes.optBoolean("granted", true))
-            assertTrue(JSONObject(bridge.bydAction("ac_temp", """{"value":22}""")).optBoolean("denied", false))
-            assertTrue(JSONObject(bridge.bydWriteFor("__dashboard__", "setting", "SET_DR_SOC_TARGET_SET", 50)).optBoolean("denied", false))
+            assertTrue(JSONObject(bridge.bydActionFor(dashboardToken, "ac_temp", """{"value":22}""")).optBoolean("denied", false))
+            assertTrue(JSONObject(bridge.bydWriteFor(dashboardToken, "setting", "SET_DR_SOC_TARGET_SET", 50)).optBoolean("denied", false))
         } finally {
             bridge.shutdown()
         }

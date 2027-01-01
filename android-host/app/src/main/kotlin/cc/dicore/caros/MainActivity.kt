@@ -150,19 +150,21 @@ class MainActivity : Activity(), HostEventEmitter {
             }
         }
 
-        layer1DashboardWeb = CarDashboardWebView(
-            context = this,
-            touchController = touchController,
-            isMapDisplayingProvider = { layer0PipHost.isDisplayingMap() },
-            onDashboardPageReady = { pushInitialDashboardSnapshots() }
-        )
-
         carOsBridge = CarOSNativeBridge(
             context = applicationContext,
             bydRawBridge = bydRawBridge,
             pipHostProvider = { layer0PipHost },
             emitter = this
         )
+
+        layer1DashboardWeb = CarDashboardWebView(
+            context = this,
+            touchController = touchController,
+            isMapDisplayingProvider = { layer0PipHost.isDisplayingMap() },
+            onDashboardPageReady = { pushInitialDashboardSnapshots() }
+        ).apply {
+            onPageSessionReset = { carOsBridge.resetRuntimeSession() }
+        }
         layer1DashboardWeb.addJavascriptInterface(carOsBridge, "CarOSNative")
 
         studioWindow = StudioWindow(
