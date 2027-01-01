@@ -407,3 +407,104 @@ fn test_l1_local_adb_enforces_strict_loopback_boundary_on_parse_probe_and_exec()
         );
     }
 }
+
+#[test]
+fn test_l1_enroll_cancel_eof_returns_enroll_rejected_and_verify_auth_zero_popup() {
+    use crate::client::verify_local_adb_auth;
+
+    // 1. 模拟实车弹出 USB/无线调试授权框后用户点击“取消”：adbd 收到 AUTH_RSAPUBLICKEY 后直接关闭 TCP 连接（EOF），
+    //    必须精准返回 PermissionDenied("adb.enroll_rejected")，绝不能返回 IoFailure
+    let listener_eof = TcpListener::bind("127.0.0.1:0").expect("绑定回环端口应成功");
+    let addr_eof = listener_eof.local_addr().expect("读取地址应成功");
+    let server_eof = thread::spawn(move || {
+        let (mut sock, _) = listener_eof.accept().expect("接收连接应成功");
+        let _ = AdbPacket::read_from(&mut sock).expect("读取 CNXN 应成功");
+        AdbPacket::new(CMD_AUTH, AUTH_TYPE_TOKEN, 0, vec![0x41; 20])
+            .write_to(&mut sock)
+            .expect("下发首次 AUTH(1) 应成功");
+        let sig_pkt = AdbPacket::read_from(&mut sock).expect("读取 AUTH(2) 签名应成功");
+        assert_eq!(sig_pkt.command, CMD_AUTH);
+        assert_eq!(sig_pkt.arg0, AUTH_TYPE_SIGNATURE);
+
+        // 密钥未授信，二次下发 AUTH(1) 请求公钥
+        AdbPacket::new(CMD_AUTH, AUTH_TYPE_TOKEN, 0, vec![0x42; 20])
+            .write_to(&mut sock)
+            .expect("下发二次 AUTH(1) 应成功");
+        let pub_pkt = AdbPacket::read_from(&mut sock).expect("读取 AUTH(3) 公钥应成功");
+        assert_eq!(pub_pkt.command, CMD_AUTH);
+        assert_eq!(pub_pkt.arg0, AUTH_TYPE_RSAPUBLICKEY);
+
+        // 模拟用户在车机屏幕上点“取消/拒绝” -> adbd 直接 drop 关闭连接产生 EOF
+        drop(sock);
+    });
+
+    let cancel_err = LocalAdbClient::new(addr_eof)
+        .exec_shell("id", 3_000, &EnrollCapableMockSigner)
+        .expect_err("用户点击取消导致 adbd EOF 必须判定为失败");
+    assert_eq!(cancel_err.error_code(), "PERMISSION_DENIED");
+    assert!(
+        cancel_err.to_string().contains("adb.enroll_rejected"),
+        "配对取消 EOF 必须映射为 adb.enroll_rejected，实际: {cancel_err}"
+    );
+    server_eof.join().expect("Mock adbd EOF 线程应正常退出");
+
+    // 2. verify_local_adb_auth 负向：密钥未授信时，即便传入具备 enroll_public_key 的签名器，也严禁发送 AUTH(3) 弹窗，直接返回 adb.key_not_trusted
+    let listener_untrusted = TcpListener::bind("127.0.0.1:0").expect("绑定回环端口应成功");
+    let addr_untrusted = listener_untrusted.local_addr().expect("读取地址应成功");
+    let server_untrusted = thread::spawn(move || {
+        let (mut sock, _) = listener_untrusted.accept().expect("接收连接应成功");
+        let _ = AdbPacket::read_from(&mut sock).expect("读取 CNXN 应成功");
+        AdbPacket::new(CMD_AUTH, AUTH_TYPE_TOKEN, 0, vec![0x51; 20])
+            .write_to(&mut sock)
+            .expect("下发首次 AUTH(1) 应成功");
+        let _ = AdbPacket::read_from(&mut sock).expect("读取 AUTH(2) 签名应成功");
+        AdbPacket::new(CMD_AUTH, AUTH_TYPE_TOKEN, 0, vec![0x52; 20])
+            .write_to(&mut sock)
+            .expect("下发二次 AUTH(1) 应成功");
+        // 客户端不得发送 AUTH_RSAPUBLICKEY，而应直接断开连接
+        assert!(
+            AdbPacket::read_from(&mut sock).is_err(),
+            "verify_local_adb_auth 严禁发送 AUTH_RSAPUBLICKEY 触发弹窗"
+        );
+    });
+
+    let probe_err =
+        verify_local_adb_auth(&addr_untrusted.to_string(), 1_200, &EnrollCapableMockSigner)
+            .expect_err("未授信密钥应被零弹窗探针识别为未信任");
+    assert_eq!(probe_err.error_code(), "PERMISSION_DENIED");
+    assert!(probe_err.to_string().contains("adb.key_not_trusted"));
+    server_untrusted
+        .join()
+        .expect("Mock adbd 未授信探针线程应正常退出");
+
+    // 3. verify_local_adb_auth 正向：密钥已授信时拿到 CMD_CNXN 即刻关闭，绝不发送 CMD_OPEN("shell:...")
+    let listener_ok = TcpListener::bind("127.0.0.1:0").expect("绑定回环端口应成功");
+    let addr_ok = listener_ok.local_addr().expect("读取地址应成功");
+    let server_ok = thread::spawn(move || {
+        let (mut sock, _) = listener_ok.accept().expect("接收连接应成功");
+        let _ = AdbPacket::read_from(&mut sock).expect("读取 CNXN 应成功");
+        AdbPacket::new(CMD_AUTH, AUTH_TYPE_TOKEN, 0, vec![0x61; 20])
+            .write_to(&mut sock)
+            .expect("下发 AUTH(1) 应成功");
+        let sig_pkt = AdbPacket::read_from(&mut sock).expect("读取 AUTH(2) 应成功");
+        assert_eq!(sig_pkt.command, CMD_AUTH);
+        assert_eq!(sig_pkt.arg0, AUTH_TYPE_SIGNATURE);
+        AdbPacket::new(
+            CMD_CNXN,
+            ADB_PROTOCOL_VERSION,
+            ADB_MAX_PAYLOAD,
+            b"device::\0".to_vec(),
+        )
+        .write_to(&mut sock)
+        .expect("回复已授信 CNXN 应成功");
+        // 探针收到 CNXN 后必须立即关闭连接，不得下发 CMD_OPEN
+        assert!(
+            AdbPacket::read_from(&mut sock).is_err(),
+            "verify_local_adb_auth 确认授信后不得拉起任何 shell 子进程"
+        );
+    });
+
+    verify_local_adb_auth(&addr_ok.to_string(), 1_200, &MockKeySigner)
+        .expect("已授信密钥通过 verify_local_adb_auth 应返回 Ok");
+    server_ok.join().expect("Mock adbd 正向探针线程应正常退出");
+}

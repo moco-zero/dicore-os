@@ -4,7 +4,8 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use dicore_adb::{
     build_default_dicore_authorize_script, build_toggle_wireless_adb_script,
-    parse_loopback_adb_addr, probe_local_adb_port, AdbTokenSigner, LocalAdbClient,
+    parse_loopback_adb_addr, probe_local_adb_port, verify_local_adb_auth, AdbTokenSigner,
+    LocalAdbClient,
 };
 use jni::objects::{JClass, JObject, JString};
 use jni::sys::{jboolean, jint, jstring, JNI_FALSE, JNI_TRUE};
@@ -34,6 +35,50 @@ pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeProbeLocalA
         JNI_TRUE
     } else {
         JNI_FALSE
+    }
+}
+
+/// 零弹窗、不启动 `shell:` 子进程的本机回环 ADB `CMD_AUTH` 真实授信探针 JNI 出口。
+#[no_mangle]
+pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeVerifyLocalAdbAuth<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    addr: JString<'local>,
+    timeout_ms: jint,
+    signer: JObject<'local>,
+) -> jstring {
+    let out = run_guarded_direct_json(|| {
+        let raw_addr = read_jstring(&mut env, &addr)?;
+        let jni_signer = JniKeyStoreAdbSigner::new(&mut env, &signer, false);
+        Ok(verify_local_adb_with_signer(
+            &raw_addr,
+            timeout_ms,
+            &jni_signer,
+        ))
+    });
+    into_jstring(&env, &out)
+}
+
+/// 执行零弹窗、零子进程本机回环 ADB 认证握手核验并返回结构化 JSON。
+pub fn verify_local_adb_with_signer(
+    raw_addr: &str,
+    timeout_ms: i32,
+    signer: &dyn AdbTokenSigner,
+) -> Value {
+    let timeout = u64::try_from(timeout_ms.clamp(300, 5_000)).unwrap_or(1_200);
+    match verify_local_adb_auth(raw_addr, timeout, signer) {
+        Ok(()) => json!({
+            "ok": true,
+            "mode": "local_adb",
+            "verified": true,
+        }),
+        Err(err) => json!({
+            "ok": false,
+            "mode": "local_adb",
+            "verified": false,
+            "error_code": err.error_code(),
+            "error": err.to_string(),
+        }),
     }
 }
 

@@ -35,16 +35,22 @@ class SystemMediaDelegate(
     private val adbIdentityChecker: () -> Boolean = { AndroidKeyStoreAdbSigner.hasExistingIdentity() },
     private val localAdbExecutor: (cmd: String, timeoutMs: Int, allowEnroll: Boolean) -> String = { cmd, timeoutMs, allowEnroll ->
         RustCoreBridge.execLocalAdb(cmd, timeoutMs, allowEnroll = allowEnroll)
-    }
+    },
+    private val localAdbAuthVerifier: () -> String = { RustCoreBridge.verifyLocalAdbAuth() }
 ) {
 
-    /**
-     * 记录最近一次本机 `127.0.0.1:5555` `CMD_AUTH` 握手是否遭遇鉴权拒绝
-     * （`adb.key_not_trusted` / `adb.enroll_rejected` / `adb.keystore_*`）。
-     * 鉴权拒绝置 `true` 以消除 `ro.adb.secure=1` 端口监听但未授权时的 `uid2000Ready` 假阳；鉴权通过执行后置 `false`。
-     */
+    /** 本机 `127.0.0.1:5555` `CMD_AUTH` 显式三态授信缓存（严禁在未经真实握手前默认乐观假定已授信）。 */
+    internal enum class AdbAuthVerificationState {
+        /** 尚未完成 `CMD_AUTH -> CMD_CNXN` 握手核验（如进程冷启动、车机或 `adbd` 重启后首次探测）。 */
+        UNKNOWN,
+        /** 已通过零弹窗 `verifyLocalAdbAuth` 或真实特权命令执行确认当前 KeyStore 密钥获 `adbd` 信任。 */
+        VERIFIED,
+        /** 最近一次握手或配对被 `adbd` 拒绝（含密钥未信任、用户点击取消产生 EOF、KeyStore 签名失败）。 */
+        REJECTED
+    }
+
     @Volatile
-    private var lastAdbAuthRejected: Boolean = false
+    private var adbAuthState: AdbAuthVerificationState = AdbAuthVerificationState.UNKNOWN
 
     companion object {
         @Volatile
@@ -169,25 +175,49 @@ class SystemMediaDelegate(
 
     /**
      * 严格拆分本机无线 ADB 端口可达态 (`localAdbReady`) 与 `UID 2000` 特权 Shell 已授信就绪态 (`uid2000Ready`)：
-     * - `localAdbReady`：`127.0.0.1:5555` TCP 端口监听可达；
-     * - `uid2000Ready`：端口可达 **且** `AndroidKeyStore` 已存在 RSA 密钥身份 **且** 最近一次 `execLocalAdb` 未发生鉴权拒绝。
+     * 1. `localAdbProber()` 为 `false` 时立即将 [adbAuthState] 重置回 `UNKNOWN`（防 `adbd`/车机重启后沿用旧授信缓存）；
+     * 2. 废除对 `hasExistingIdentity()` 的默认乐观信任：当端口可达且 KeyStore 已有密钥、但 [adbAuthState] 处于 `UNKNOWN` 时，
+     *    执行一次零弹窗、零子进程的 [localAdbAuthVerifier] 真实握手确认拿到 `CMD_CNXN` 后才置 `VERIFIED`；
+     * 3. 仅当 [adbAuthState] 为 `VERIFIED` 时 `uid2000Ready` 方为 `true`，彻底根治冷启动未授信与配对取消 EOF 假阳。
      */
     private fun resolveAdbPrivilegeReadiness(): Pair<Boolean, Boolean> {
         val localAdbReady = localAdbProber()
-        val uid2000Ready = localAdbReady && adbIdentityChecker() && !lastAdbAuthRejected
-        return localAdbReady to uid2000Ready
+        if (!localAdbReady) {
+            adbAuthState = AdbAuthVerificationState.UNKNOWN
+            return false to false
+        }
+        if (!adbIdentityChecker()) {
+            if (adbAuthState == AdbAuthVerificationState.VERIFIED) {
+                adbAuthState = AdbAuthVerificationState.UNKNOWN
+            }
+            return true to false
+        }
+        if (adbAuthState == AdbAuthVerificationState.UNKNOWN) {
+            val verifyObj = runCatching { JSONObject(localAdbAuthVerifier()) }.getOrNull()
+            when {
+                verifyObj != null &&
+                    verifyObj.optBoolean("ok", false) &&
+                    verifyObj.optBoolean("verified", false) -> {
+                    adbAuthState = AdbAuthVerificationState.VERIFIED
+                }
+                verifyObj != null && isAdbAuthRejection(verifyObj) -> {
+                    adbAuthState = AdbAuthVerificationState.REJECTED
+                }
+            }
+        }
+        return true to (adbAuthState == AdbAuthVerificationState.VERIFIED)
     }
 
-    /** 根据最近一次本机 ADB 执行结果刷新 `CMD_AUTH` 鉴权通过/拒绝状态。 */
+    /** 根据最近一次本机 ADB 执行结果推进 [adbAuthState] 显式三态转移。 */
     internal fun recordAdbExecAuthOutcome(adbResult: JSONObject) {
         if (isAdbAuthRejection(adbResult)) {
-            lastAdbAuthRejected = true
+            adbAuthState = AdbAuthVerificationState.REJECTED
             return
         }
         val errorCode = adbResult.optString("error_code", "")
         val exitCode = adbResult.optInt("exitCode", -1)
         if (adbResult.optBoolean("ok", false) || (errorCode.isEmpty() && exitCode >= 0)) {
-            lastAdbAuthRejected = false
+            adbAuthState = AdbAuthVerificationState.VERIFIED
         }
     }
 

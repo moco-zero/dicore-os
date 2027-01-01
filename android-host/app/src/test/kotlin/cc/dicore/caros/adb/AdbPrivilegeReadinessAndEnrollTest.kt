@@ -88,11 +88,116 @@ class AdbPrivilegeReadinessAndEnrollTest {
     }
 
     @Test
+    fun testColdStartWithUntrustedKeyInKeyStoreAndPairingCancelEofNeverReportFalsePositive() {
+        val rawBridge = BydRawBridge(context, autoServiceProvider = { Any() }).apply { initialize() }
+        val emitter = CapturingEmitter()
+
+        var portOpen = true
+        var hasIdentity = true
+        var adbdTrustsKey = false
+        var verifyCallCount = 0
+
+        val coldStartDelegate = SystemMediaDelegate(
+            context = context,
+            bydRawBridge = rawBridge,
+            pipHostProvider = { null },
+            emitter = emitter,
+            localAdbProber = { portOpen },
+            adbIdentityChecker = { hasIdentity },
+            localAdbAuthVerifier = {
+                verifyCallCount++
+                if (adbdTrustsKey) {
+                    """{"ok":true,"mode":"local_adb","verified":true}"""
+                } else {
+                    """{"ok":false,"mode":"local_adb","verified":false,"error_code":"PERMISSION_DENIED","error":"权限拒绝: 插件 'local_adb' 缺少所需能力域 'adb.key_not_trusted'"}"""
+                }
+            }
+        )
+
+        // 1. 冷启动或车机重启后：KeyStore 虽已有旧密钥 (hasIdentity=true) 且 5555 端口开放，但 adbd 未信任该密钥 -> 绝不乐观假阳
+        val firstStatus = JSONObject(coldStartDelegate.getSystemStatusJson())
+        assertTrue(firstStatus.getBoolean("localAdbReady"))
+        assertFalse("冷启动未授信密钥严禁乐观误报 uid2000Ready=true", firstStatus.getBoolean("uid2000Ready"))
+        assertEquals("App", firstStatus.getString("privilegeChannel"))
+        assertEquals(1, verifyCallCount)
+
+        // 2. REJECTED 状态已缓存，连续轮询状态页不会高频重复发起 TCP 握手
+        val secondStatus = JSONObject(coldStartDelegate.getSystemStatusJson())
+        assertFalse(secondStatus.getBoolean("uid2000Ready"))
+        assertEquals(1, verifyCallCount)
+
+        // 3. 当 adbd 重启（端口短暂离线 portOpen=false 再恢复 portOpen=true）时，状态机重置回 UNKNOWN 并重新完成零弹窗握手核验
+        portOpen = false
+        val offlineStatus = JSONObject(coldStartDelegate.getSystemStatusJson())
+        assertFalse(offlineStatus.getBoolean("localAdbReady"))
+        assertFalse(offlineStatus.getBoolean("uid2000Ready"))
+
+        portOpen = true
+        adbdTrustsKey = true
+        val recoveredStatus = JSONObject(coldStartDelegate.getSystemStatusJson())
+        assertTrue(recoveredStatus.getBoolean("localAdbReady"))
+        assertTrue("adbd 恢复且零弹窗握手返回 CMD_CNXN 后 uid2000Ready 应置为 true", recoveredStatus.getBoolean("uid2000Ready"))
+        assertEquals("LocalADB", recoveredStatus.getString("privilegeChannel"))
+        assertEquals(2, verifyCallCount)
+
+        // 4. 首次配对弹窗用户点击“取消/拒绝”导致 adbd EOF：即使 signDigestInfo 已将 hasIdentity 置为 true，
+        //    无论是归一层返回 adb.enroll_rejected 还是底层异常返回 IO_FAILURE，status.uid2000Ready 一律保持 false
+        var freshHasIdentity = false
+        var simulateRawEofIoFailure = false
+        val cancelDelegate = SystemMediaDelegate(
+            context = context,
+            bydRawBridge = rawBridge,
+            pipHostProvider = { null },
+            emitter = emitter,
+            localAdbProber = { true },
+            adbIdentityChecker = { freshHasIdentity },
+            localAdbExecutor = { _, _, allowEnroll ->
+                if (allowEnroll) freshHasIdentity = true // 模拟交互配对阶段已生成 KeyStore 密钥
+                if (simulateRawEofIoFailure) {
+                    """{"ok":false,"mode":"local_adb","exitCode":-1,"error_code":"IO_FAILURE","error":"unexpected EOF from adbd"}"""
+                } else {
+                    """{"ok":false,"mode":"local_adb","exitCode":-1,"error_code":"PERMISSION_DENIED","error":"权限拒绝: 插件 'local_adb' 缺少所需能力域 'adb.enroll_rejected'"}"""
+                }
+            },
+            localAdbAuthVerifier = {
+                """{"ok":false,"mode":"local_adb","verified":false,"error_code":"PERMISSION_DENIED","error":"adb.key_not_trusted"}"""
+            }
+        )
+
+        cancelDelegate.oneClickAuthorize("req_cancel_normalized")
+        val cancelData1 = emitter.events.last().second.getJSONObject("data")
+        assertTrue(freshHasIdentity)
+        assertFalse("弹窗点取消 (adb.enroll_rejected) 后 uid2000Ready 严禁反向翻转为 true", cancelData1.getJSONObject("status").getBoolean("uid2000Ready"))
+
+        freshHasIdentity = false
+        simulateRawEofIoFailure = true
+        val rawEofDelegate = SystemMediaDelegate(
+            context = context,
+            bydRawBridge = rawBridge,
+            pipHostProvider = { null },
+            emitter = emitter,
+            localAdbProber = { true },
+            adbIdentityChecker = { freshHasIdentity },
+            localAdbExecutor = { _, _, allowEnroll ->
+                if (allowEnroll) freshHasIdentity = true
+                """{"ok":false,"mode":"local_adb","exitCode":-1,"error_code":"IO_FAILURE","error":"unexpected EOF"}"""
+            },
+            localAdbAuthVerifier = {
+                """{"ok":false,"mode":"local_adb","verified":false,"error_code":"PERMISSION_DENIED","error":"adb.key_not_trusted"}"""
+            }
+        )
+        rawEofDelegate.oneClickAuthorize("req_cancel_raw_io")
+        val cancelData2 = emitter.events.last().second.getJSONObject("data")
+        assertFalse("纵使异常返回 IO_FAILURE，未经握手确认的密钥也严禁误报 uid2000Ready=true", cancelData2.getJSONObject("status").getBoolean("uid2000Ready"))
+    }
+
+    @Test
     fun testAdbAuthRejectionsFlipUid2000FalseAndAuthenticatedExecRestoresTrue() {
         val rawBridge = BydRawBridge(context, autoServiceProvider = { Any() }).apply { initialize() }
         val emitter = CapturingEmitter()
 
         var hasIdentity = true
+        var adbdTrusted = true
         var nextExecJson = """{"ok":true,"mode":"local_adb","exitCode":0,"output":"AUTH_DONE"}"""
         val recordedCalls = mutableListOf<Triple<String, Int, Boolean>>()
 
@@ -106,16 +211,24 @@ class AdbPrivilegeReadinessAndEnrollTest {
             localAdbExecutor = { cmd, timeoutMs, allowEnroll ->
                 recordedCalls.add(Triple(cmd, timeoutMs, allowEnroll))
                 nextExecJson
+            },
+            localAdbAuthVerifier = {
+                if (adbdTrusted) {
+                    """{"ok":true,"mode":"local_adb","verified":true}"""
+                } else {
+                    """{"ok":false,"mode":"local_adb","verified":false,"error_code":"PERMISSION_DENIED","error":"adb.key_not_trusted"}"""
+                }
             }
         )
 
-        // 1. 端口可达 + 已持有持久化 KeyStore 身份 + 无鉴权拒绝记录 -> uid2000Ready 为 true
+        // 1. 端口可达 + 已持有持久化 KeyStore 身份 + 零弹窗握手核验通过 -> uid2000Ready 为 true
         val initial = JSONObject(delegate.getSystemStatusJson())
         assertTrue(initial.getBoolean("localAdbReady"))
         assertTrue(initial.getBoolean("uid2000Ready"))
         assertEquals("LocalADB", initial.getString("privilegeChannel"))
 
         // 2. 使用具备 sys.shell 权限的 core-settings-studio 模拟后台静默执行遭遇 ro.adb.secure=1 密钥未授信 (adb.key_not_trusted)
+        adbdTrusted = false
         nextExecJson = JSONObject()
             .put("ok", false)
             .put("mode", "local_adb")
@@ -169,6 +282,7 @@ class AdbPrivilegeReadinessAndEnrollTest {
 
         // 5. 用户重新点击授权并在车机确认信任 -> 握手与脚本执行成功，uid2000Ready 立即恢复为 true
         hasIdentity = true
+        adbdTrusted = true
         nextExecJson = JSONObject()
             .put("ok", true)
             .put("mode", "local_adb")
@@ -215,6 +329,13 @@ class AdbPrivilegeReadinessAndEnrollTest {
                     """{"ok":true,"mode":"local_adb","exitCode":0,"output":"ADB_ON"}"""
                 } else {
                     """{"ok":false,"mode":"local_adb","exitCode":-1,"error_code":"PERMISSION_DENIED","error":"adb.key_not_trusted"}"""
+                }
+            },
+            localAdbAuthVerifier = {
+                if (hasIdentity) {
+                    """{"ok":true,"mode":"local_adb","verified":true}"""
+                } else {
+                    """{"ok":false,"mode":"local_adb","verified":false,"error_code":"PERMISSION_DENIED","error":"adb.keystore_identity"}"""
                 }
             }
         )

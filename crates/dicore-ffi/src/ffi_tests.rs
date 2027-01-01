@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use crate::guard::{
     run_guarded_direct_json, run_guarded_raw_string, trigger_controlled_panic_json, FfiEnvelope,
 };
-use crate::jni_adb::exec_local_adb_with_signer;
+use crate::jni_adb::{exec_local_adb_with_signer, verify_local_adb_with_signer};
 use crate::jni_bus::{
     apply_sim_debug_op, check_byd_read_in_runtime, check_byd_write_in_runtime,
     execute_byd_action_in_runtime,
@@ -470,4 +470,60 @@ fn test_l2_jni_adb_rejects_non_loopback_socket_addrs_without_touching_network_or
         0,
         "非回环目标被拦截时严禁触发任何一次 KeyStore 签名回调"
     );
+}
+
+#[test]
+fn test_l2_ffi_verify_local_adb_auth_json_contract_and_loopback_guard() {
+    // 1. 非回环地址调用 verify_local_adb_with_signer 必须立即返回 PERMISSION_DENIED 且 verified=false
+    let bad = verify_local_adb_with_signer("192.168.1.20:5555", 1_000, &FfiMockRsaSigner);
+    assert_eq!(bad.get("ok"), Some(&json!(false)));
+    assert_eq!(bad.get("verified"), Some(&json!(false)));
+    assert_eq!(bad.get("error_code"), Some(&json!("PERMISSION_DENIED")));
+
+    // 2. 本机回环已授信握手 -> verified=true；未授信握手 -> verified=false + adb.key_not_trusted
+    let listener = TcpListener::bind("127.0.0.1:0").expect("绑定临时端口应成功");
+    let addr = listener.local_addr().expect("读取地址应成功");
+    let h = thread::spawn(move || {
+        // 第一次连接：授信通过返回 CNXN
+        let (mut s1, _) = listener.accept().expect("连接 1");
+        let _ = AdbPacket::read_from(&mut s1).expect("读 CNXN 1");
+        AdbPacket::new(CMD_AUTH, 1, 0, vec![0x88; 20])
+            .write_to(&mut s1)
+            .expect("写 AUTH 1");
+        let _ = AdbPacket::read_from(&mut s1).expect("读 AUTH(2) 1");
+        AdbPacket::new(
+            CMD_CNXN,
+            ADB_PROTOCOL_VERSION,
+            ADB_MAX_PAYLOAD,
+            b"device::\0".to_vec(),
+        )
+        .write_to(&mut s1)
+        .expect("写 CNXN 1");
+
+        // 第二次连接：未授信二次下发 AUTH(1)
+        let (mut s2, _) = listener.accept().expect("连接 2");
+        let _ = AdbPacket::read_from(&mut s2).expect("读 CNXN 2");
+        AdbPacket::new(CMD_AUTH, 1, 0, vec![0x99; 20])
+            .write_to(&mut s2)
+            .expect("写 AUTH 2a");
+        let _ = AdbPacket::read_from(&mut s2).expect("读 AUTH(2) 2");
+        AdbPacket::new(CMD_AUTH, 1, 0, vec![0x9A; 20])
+            .write_to(&mut s2)
+            .expect("写 AUTH 2b");
+    });
+
+    let ok_res = verify_local_adb_with_signer(&addr.to_string(), 1_200, &FfiMockRsaSigner);
+    assert_eq!(ok_res.get("ok"), Some(&json!(true)));
+    assert_eq!(ok_res.get("verified"), Some(&json!(true)));
+
+    let untrusted_res = verify_local_adb_with_signer(&addr.to_string(), 1_200, &FfiMockRsaSigner);
+    assert_eq!(untrusted_res.get("ok"), Some(&json!(false)));
+    assert_eq!(untrusted_res.get("verified"), Some(&json!(false)));
+    assert!(untrusted_res
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .contains("adb.key_not_trusted"));
+
+    h.join().expect("线程退出");
 }

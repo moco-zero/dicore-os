@@ -1,6 +1,6 @@
 //! 对齐原版 `LocalAdbShell.java` 的本机 `127.0.0.1:5555` ADB 握手与 Shell 命令执行器。
 
-use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
 use dicore_protocol::DiCoreError;
@@ -105,6 +105,33 @@ pub fn probe_local_adb_port(addr_str: &str, timeout_ms: u64) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(timeout_ms.clamp(50, 3_000))).is_ok()
 }
 
+/// 零弹窗、不拉起 `shell:` 子进程的本机回环 ADB `CMD_AUTH` 真实授信探针。
+///
+/// 仅执行 `CMD_CNXN -> (可选 CMD_AUTH(1) -> CMD_AUTH(2)) -> CMD_CNXN` 握手并在确认后立即关闭 TCP 连接，
+/// 严禁发送 `AUTH_RSAPUBLICKEY`（零车机配对弹窗）与 `CMD_OPEN`（零 Shell 进程开销），
+/// 用于消除 App 冷启动、车机重启或配对取消后的 `uid2000Ready` 假阳。
+pub fn verify_local_adb_auth(
+    addr_str: &str,
+    timeout_ms: u64,
+    signer: &dyn AdbTokenSigner,
+) -> Result<(), DiCoreError> {
+    let addr = parse_loopback_adb_addr(addr_str)?;
+    LocalAdbClient::new(addr).verify_auth(timeout_ms, signer)
+}
+
+/// 屏蔽 `enroll_public_key` 的只读签名包装器，确保状态探针在任何签名器实现下均不可能触发配对弹窗。
+struct VerifyOnlySigner<'a>(&'a dyn AdbTokenSigner);
+
+impl AdbTokenSigner for VerifyOnlySigner<'_> {
+    fn sign_digest_info(&self, digest_info: &[u8; 35]) -> Result<Vec<u8>, DiCoreError> {
+        self.0.sign_digest_info(digest_info)
+    }
+
+    fn enroll_public_key(&self) -> Option<Vec<u8>> {
+        None
+    }
+}
+
 /// 纯 Rust 本机 ADB TCP 客户端。
 #[derive(Debug, Clone)]
 pub struct LocalAdbClient {
@@ -127,31 +154,35 @@ impl LocalAdbClient {
         Ok(Self::new(addr))
     }
 
-    /// 执行一条本机 ADB Shell 命令并解析真实退出码（强制校验回环地址，超时钳位 `2000..=25000 ms`）。
-    pub fn exec_shell(
+    /// 零弹窗、零 `shell:` 子进程核验当前密钥是否已获本机 `adbd` 真实授信（拿到 `CMD_CNXN` 即刻关闭连接）。
+    pub fn verify_auth(
         &self,
-        command: &str,
         timeout_ms: u64,
         signer: &dyn AdbTokenSigner,
-    ) -> Result<AdbExecResult, DiCoreError> {
-        let loopback_addr = ensure_loopback_adb_addr(self.target_addr)?;
-        let cmd_trimmed = command.trim();
-        if cmd_trimmed.is_empty() {
-            return Err(DiCoreError::InvalidPayload {
-                reason: "ADB Shell 命令不能为空".to_string(),
-            });
-        }
+    ) -> Result<(), DiCoreError> {
+        let rw_timeout = Duration::from_millis(timeout_ms.clamp(300, 5_000));
+        let verify_signer = VerifyOnlySigner(signer);
+        let stream = self.connect_and_authenticate(rw_timeout, &verify_signer, false)?;
+        let _ = stream.shutdown(Shutdown::Both);
+        Ok(())
+    }
 
-        let safe_timeout = Duration::from_millis(timeout_ms.clamp(2_000, 25_000));
-        let mut stream =
-            TcpStream::connect_timeout(&loopback_addr, self.connect_timeout).map_err(|e| {
-                DiCoreError::IoFailure {
-                    reason: format!("连接本机 adbd ({loopback_addr}) 失败: {e}"),
-                }
-            })?;
+    fn connect_and_authenticate(
+        &self,
+        handshake_timeout: Duration,
+        signer: &dyn AdbTokenSigner,
+        allow_enroll: bool,
+    ) -> Result<TcpStream, DiCoreError> {
+        let loopback_addr = ensure_loopback_adb_addr(self.target_addr)?;
+        let conn_timeout = self.connect_timeout.min(handshake_timeout);
+        let mut stream = TcpStream::connect_timeout(&loopback_addr, conn_timeout).map_err(|e| {
+            DiCoreError::IoFailure {
+                reason: format!("连接本机 adbd ({loopback_addr}) 失败: {e}"),
+            }
+        })?;
         let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(3_000)));
-        let _ = stream.set_write_timeout(Some(Duration::from_millis(3_000)));
+        let _ = stream.set_read_timeout(Some(handshake_timeout));
+        let _ = stream.set_write_timeout(Some(handshake_timeout));
 
         // 1. 发送 CNXN 握手并处理可选的 AUTH(1) 挑战
         AdbPacket::new(
@@ -170,16 +201,32 @@ impl LocalAdbClient {
 
             let second_reply = AdbPacket::read_from(&mut stream)?;
             if second_reply.command == CMD_AUTH && second_reply.arg0 == AUTH_TYPE_TOKEN {
-                if let Some(pubkey) = signer.enroll_public_key() {
+                let pubkey_opt = if allow_enroll {
+                    signer.enroll_public_key()
+                } else {
+                    None
+                };
+                if let Some(pubkey) = pubkey_opt {
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
-                    AdbPacket::new(CMD_AUTH, AUTH_TYPE_RSAPUBLICKEY, 0, pubkey)
-                        .write_to(&mut stream)?;
-                    let enrolled = AdbPacket::read_from(&mut stream)?;
-                    if enrolled.command != CMD_CNXN {
+                    if AdbPacket::new(CMD_AUTH, AUTH_TYPE_RSAPUBLICKEY, 0, pubkey)
+                        .write_to(&mut stream)
+                        .is_err()
+                    {
                         return Err(DiCoreError::PermissionDenied {
                             plugin_id: "local_adb".to_string(),
                             required_domain: "adb.enroll_rejected".to_string(),
                         });
+                    }
+                    // 实车用户在授权框点击“取消/拒绝”或 120s 超时未确认时，AOSP adbd 会直接关闭 TCP 连接（EOF）
+                    // 或使读超时失败，必须统一归一为 adb.enroll_rejected，严禁泄漏为普通 IoFailure 导致假阳
+                    match AdbPacket::read_from(&mut stream) {
+                        Ok(enrolled) if enrolled.command == CMD_CNXN => {}
+                        Ok(_) | Err(_) => {
+                            return Err(DiCoreError::PermissionDenied {
+                                plugin_id: "local_adb".to_string(),
+                                required_domain: "adb.enroll_rejected".to_string(),
+                            });
+                        }
                     }
                 } else {
                     return Err(DiCoreError::PermissionDenied {
@@ -197,6 +244,27 @@ impl LocalAdbClient {
                 reason: format!("ADB 握手预期 CNXN，实际收到 {:#010x}", first_reply.command),
             });
         }
+        Ok(stream)
+    }
+
+    /// 执行一条本机 ADB Shell 命令并解析真实退出码（强制校验回环地址，超时钳位 `2000..=25000 ms`）。
+    pub fn exec_shell(
+        &self,
+        command: &str,
+        timeout_ms: u64,
+        signer: &dyn AdbTokenSigner,
+    ) -> Result<AdbExecResult, DiCoreError> {
+        let _ = ensure_loopback_adb_addr(self.target_addr)?;
+        let cmd_trimmed = command.trim();
+        if cmd_trimmed.is_empty() {
+            return Err(DiCoreError::InvalidPayload {
+                reason: "ADB Shell 命令不能为空".to_string(),
+            });
+        }
+
+        let safe_timeout = Duration::from_millis(timeout_ms.clamp(2_000, 25_000));
+        let mut stream =
+            self.connect_and_authenticate(Duration::from_millis(3_000), signer, true)?;
 
         // 2. 发送 OPEN("shell:...") 打开流通道（local_id = 1）
         let _ = stream.set_read_timeout(Some(safe_timeout));

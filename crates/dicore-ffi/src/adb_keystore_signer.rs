@@ -9,6 +9,7 @@ use std::cell::RefCell;
 use dicore_adb::AdbTokenSigner;
 use dicore_protocol::DiCoreError;
 use jni::objects::{JByteArray, JObject, JValue};
+use jni::sys::{JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 
 /// 绑定当前 JNI 调用栈 `AdbChallengeSigner` 实例的本机 ADB 挑战签名器。
@@ -62,11 +63,17 @@ impl AdbTokenSigner for JniKeyStoreAdbSigner<'_, '_> {
             });
         };
         let arg_obj = JObject::from(j_digest);
+        let auto_create = if self.allow_enroll {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        };
+        // 仅在交互配对入口 (allow_enroll == true) 允许 KeyStore 按需生成新密钥；后台静默调用严禁自动建钥
         let call_res = env.call_method(
             self.signer_obj,
             "signDigestInfo",
-            "([B)[B",
-            &[JValue::Object(&arg_obj)],
+            "([BZ)[B",
+            &[JValue::Object(&arg_obj), JValue::Bool(auto_create)],
         );
 
         let Ok(ret_val) = call_res else {

@@ -40,6 +40,7 @@ class AndroidKeyStoreAdbSignerTest {
     @After
     fun tearDown() {
         AndroidKeyStoreAdbSigner.testKeyPairOverride = null
+        AndroidKeyStoreAdbSigner.testKeyPairGeneratorHook = null
     }
 
     @Test
@@ -121,5 +122,32 @@ class AndroidKeyStoreAdbSignerTest {
         assertTrue(authScript.contains("exit \"\$rc\""))
         assertTrue(RustCoreBridge.getToggleWirelessAdbScript(true).contains("exit \"\$rc\""))
         assertTrue(RustCoreBridge.getToggleWirelessAdbScript(false).contains("exit \"\$rc\""))
+    }
+
+    @Test
+    fun testAllowAutoCreateFalseNeverSilentlyGeneratesKeyPairWhileInteractiveTrueCreatesIdentity() {
+        AndroidKeyStoreAdbSigner.testKeyPairOverride = null
+        var keyGenInvocations = 0
+        AndroidKeyStoreAdbSigner.testKeyPairGeneratorHook = {
+            keyGenInvocations++
+            KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair()
+        }
+
+        val token20 = MessageDigest.getInstance("SHA-1").digest("silent-probe".toByteArray(Charsets.UTF_8))
+        val digestInfo35 = ASN1_SHA1_PREFIX + token20
+
+        // 1. 初始无密钥，且后台静默调用 (allowAutoCreate = false 及默认单参重载) 严禁触发自动建钥
+        assertFalse(AndroidKeyStoreAdbSigner.hasExistingIdentity())
+        assertNull(AndroidKeyStoreAdbSigner.signDigestInfo(digestInfo35, allowAutoCreate = false))
+        assertNull(AndroidKeyStoreAdbSigner.signDigestInfo(digestInfo35))
+        assertEquals("后台 allowEnroll=false 路径严禁静默生成 KeyStore 密钥对", 0, keyGenInvocations)
+        assertFalse(AndroidKeyStoreAdbSigner.hasExistingIdentity())
+
+        // 2. 用户主动点击交互配对入口 (allowAutoCreate = true) 方可按需生成 RSA-2048 密钥对并完成签名
+        val sig = AndroidKeyStoreAdbSigner.signDigestInfo(digestInfo35, allowAutoCreate = true)
+        assertNotNull(sig)
+        assertEquals(256, sig!!.size)
+        assertEquals(1, keyGenInvocations)
+        assertTrue(AndroidKeyStoreAdbSigner.hasExistingIdentity())
     }
 }

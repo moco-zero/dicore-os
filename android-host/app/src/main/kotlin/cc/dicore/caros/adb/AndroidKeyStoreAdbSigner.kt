@@ -44,9 +44,13 @@ object AndroidKeyStoreAdbSigner : AdbChallengeSigner {
     @Volatile
     internal var testKeyPairOverride: KeyPair? = null
 
-    override fun signDigestInfo(digestInfo: ByteArray): ByteArray? {
+    /** 仅供 L3 无头 JVM 单测验证 `allowAutoCreate = false` 不静默建钥、`allowAutoCreate = true` 按需建钥契约。 */
+    @Volatile
+    internal var testKeyPairGeneratorHook: (() -> KeyPair?)? = null
+
+    override fun signDigestInfo(digestInfo: ByteArray, allowAutoCreate: Boolean): ByteArray? {
         if (digestInfo.size != SHA1_DIGEST_INFO_BYTES) return null
-        val keyPair = resolveOrGenerateIdentity(autoCreate = true) ?: return null
+        val keyPair = resolveOrGenerateIdentity(autoCreate = allowAutoCreate) ?: return null
         return runCatching {
             val sig = Signature.getInstance("NONEwithRSA")
             sig.initSign(keyPair.private)
@@ -68,6 +72,14 @@ object AndroidKeyStoreAdbSigner : AdbChallengeSigner {
         testKeyPairOverride?.let { return it }
         synchronized(keyLock) {
             testKeyPairOverride?.let { return it }
+            testKeyPairGeneratorHook?.let { generator ->
+                if (!autoCreate) return null
+                val created = generator()
+                if (created != null) {
+                    testKeyPairOverride = created
+                }
+                return created
+            }
             return try {
                 val ks = KeyStore.getInstance(ANDROID_KEYSTORE_PROVIDER).apply { load(null) }
                 loadAliasFromStore(ks, PRIMARY_KEY_ALIAS)?.let { return it }

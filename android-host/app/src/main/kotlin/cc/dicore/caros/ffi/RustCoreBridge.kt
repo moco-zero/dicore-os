@@ -473,6 +473,16 @@ object RustCoreBridge {
     fun probeLocalAdb(addr: String = "127.0.0.1:5555", timeoutMs: Int = 350): Boolean =
         if (isNativeLoaded) nativeProbeLocalAdb(addr, timeoutMs) else false
 
+    fun verifyLocalAdbAuth(
+        addr: String = "127.0.0.1:5555",
+        timeoutMs: Int = 1200,
+        signer: AdbChallengeSigner = AndroidKeyStoreAdbSigner
+    ): String = if (isNativeLoaded) {
+        nativeVerifyLocalAdbAuth(addr, timeoutMs, signer)
+    } else {
+        """{"ok":false,"mode":"local_adb","verified":false,"error":"native library not loaded"}"""
+    }
+
     fun execLocalAdb(
         command: String,
         timeoutMs: Int = 10000,
@@ -565,6 +575,11 @@ object RustCoreBridge {
     @JvmStatic private external fun nativeStudioCredentials(): String
 
     @JvmStatic private external fun nativeProbeLocalAdb(addr: String, timeoutMs: Int): Boolean
+    @JvmStatic private external fun nativeVerifyLocalAdbAuth(
+        addr: String,
+        timeoutMs: Int,
+        signer: AdbChallengeSigner
+    ): String
     @JvmStatic private external fun nativeExecLocalAdb(
         addr: String,
         command: String,
