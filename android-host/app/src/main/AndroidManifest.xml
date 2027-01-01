@@ -105,7 +105,7 @@
         android:requestLegacyExternalStorage="true"
         android:supportsRtl="true"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
-        android:usesCleartextTraffic="true">
+        android:usesCleartextTraffic="false">
 
         <!-- 双层 WebView 桌面主容器：主清单仅保留 LAUNCHER 普通启动入口，确保比亚迪车机免拦截直装 -->
         <activity

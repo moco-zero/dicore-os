@@ -10,7 +10,24 @@ use dicore_protocol::{ControlCommand, DiCoreError};
 use serde_json::{json, Value};
 
 use crate::capability::{required_domain_for_command, CapabilityDomain, ALL_CAPABILITY_DOMAINS};
-use crate::manifest::{is_bundled_core_plugin, PluginManifest, BUILTIN_CORE_PLUGIN_IDS};
+use crate::manifest::{
+    is_bundled_core_plugin, is_trusted_dashboard_subject, PluginManifest, BUILTIN_CORE_PLUGIN_IDS,
+};
+
+/// 判定桌面宿主显式受信主体（`__dashboard__`）默认获授的最小能力集合。
+///
+/// 架构契约：仅授予车况读取（`byd.read`）、受底盘禁写防火墙约束的常规车控写入/快捷动作（`byd.write`）、
+/// 原车只读数据查询（`car.provider`）与受 SSRF 防火墙保护的网络访问（`net.access`）；
+/// 严禁默认授予 `sys.control`、`sys.shell` 与 `plugin.manage` 高危权限域。
+pub const fn is_trusted_dashboard_domain(domain: CapabilityDomain) -> bool {
+    matches!(
+        domain,
+        CapabilityDomain::BydRead
+            | CapabilityDomain::BydWrite
+            | CapabilityDomain::CarProvider
+            | CapabilityDomain::NetAccess
+    )
+}
 
 #[derive(Debug, Clone)]
 struct RegisteredPlugin {
@@ -136,14 +153,16 @@ impl CapabilityGateway {
         plugin_id: &str,
         command: &ControlCommand,
     ) -> Result<CapabilityDomain, DiCoreError> {
+        let id = plugin_id.trim();
         let required = required_domain_for_command(command);
-        let override_mode = self.get_override_mode(plugin_id, required);
+        let override_mode = self.get_override_mode(id, required);
         let has_domain = match override_mode {
             "allow" => true,
             "deny" => false,
+            _ if is_trusted_dashboard_subject(id) => is_trusted_dashboard_domain(required),
             _ => self
                 .plugins
-                .get(plugin_id)
+                .get(id)
                 .map(|entry| entry.granted_domains.contains(&required))
                 .unwrap_or(false),
         };
@@ -192,20 +211,22 @@ impl CapabilityGateway {
             };
         }
 
-        if id.is_empty() || id == "__dashboard__" {
+        if is_trusted_dashboard_subject(id) {
+            return is_trusted_dashboard_domain(domain);
+        }
+
+        if id.is_empty() {
             return matches!(
                 domain,
-                CapabilityDomain::BydRead
-                    | CapabilityDomain::CarProvider
-                    | CapabilityDomain::NetAccess
+                CapabilityDomain::BydRead | CapabilityDomain::CarProvider
             );
         }
 
         match domain {
-            CapabilityDomain::BydRead
-            | CapabilityDomain::CarProvider
-            | CapabilityDomain::NetAccess => true,
-            CapabilityDomain::BydWrite | CapabilityDomain::SysControl => declared,
+            CapabilityDomain::BydRead | CapabilityDomain::CarProvider => true,
+            CapabilityDomain::BydWrite
+            | CapabilityDomain::SysControl
+            | CapabilityDomain::NetAccess => declared,
             CapabilityDomain::SysShell | CapabilityDomain::PluginManage => false,
         }
     }

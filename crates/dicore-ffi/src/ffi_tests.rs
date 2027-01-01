@@ -2,14 +2,24 @@
 
 use std::env;
 use std::fs;
+use std::net::TcpListener;
+use std::thread;
 
+use dicore_adb::{
+    AdbPacket, AdbTokenSigner, NoAuthSigner, ADB_MAX_PAYLOAD, ADB_PROTOCOL_VERSION, CMD_AUTH,
+    CMD_CLSE, CMD_CNXN, CMD_OKAY, CMD_OPEN, CMD_WRTE,
+};
 use dicore_protocol::{ControlCommand, DiCoreError, MediaTrackState};
 use serde_json::{json, Value};
 
 use crate::guard::{
     run_guarded_direct_json, run_guarded_raw_string, trigger_controlled_panic_json, FfiEnvelope,
 };
-use crate::jni_bus::{apply_sim_debug_op, execute_byd_action_in_runtime};
+use crate::jni_adb::exec_local_adb_with_signer;
+use crate::jni_bus::{
+    apply_sim_debug_op, check_byd_read_in_runtime, check_byd_write_in_runtime,
+    execute_byd_action_in_runtime,
+};
 use crate::runtime::{DiCoreRuntime, KernelInitOptions, PluginCommandEnvelope};
 
 #[test]
@@ -215,4 +225,163 @@ fn test_l2_parked_idle_telemetry_short_circuit_and_runtime_perm_cache_refresh() 
     assert_eq!(rt.poll_telemetry_delta(false).unwrap_or(None), None);
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_l2_dashboard_trusted_subject_goes_through_gateway_without_string_bypass() {
+    let mut rt = DiCoreRuntime::new();
+    let _ = rt.init_with_options(KernelInitOptions::default());
+
+    // 1. `__dashboard__` 作为网关显式受信主体，普通车控动作、特征读取与安全特征写入均正常放行
+    let act_ok = execute_byd_action_in_runtime(
+        &mut rt,
+        "__dashboard__",
+        "ac_temp",
+        &json!({"value": 21}),
+        false,
+    )
+    .expect("dashboard 快捷车控应返回 JSON");
+    assert_eq!(act_ok.get("ok"), Some(&json!(true)));
+
+    let read_ok = check_byd_read_in_runtime(&mut rt, "__dashboard__", "ac", "AC_TEMP_MAIN");
+    assert_eq!(read_ok.get("ok"), Some(&json!(true)));
+
+    let write_ok = check_byd_write_in_runtime(
+        &mut rt,
+        "__dashboard__",
+        "setting",
+        "SET_DR_SOC_TARGET_SET",
+        40,
+    );
+    assert_eq!(write_ok.get("ok"), Some(&json!(true)));
+
+    // 2. 底盘禁写特征码对 `__dashboard__` 依然 100% 触发硬件安全防火墙拦截
+    let blocked_chassis =
+        check_byd_write_in_runtime(&mut rt, "__dashboard__", "adas", "0x90010001", 1);
+    assert_eq!(blocked_chassis.get("ok"), Some(&json!(false)));
+    assert!(blocked_chassis
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .contains("安全防火墙"));
+
+    // 3. 空主体 `""` 不再享有字符串旁路，尝试执行车控动作或特征写入必须被网关拒绝
+    let empty_act =
+        execute_byd_action_in_runtime(&mut rt, "", "ac_temp", &json!({"value": 20}), false)
+            .expect("空主体越权调用应返回拒绝 JSON");
+    assert_eq!(empty_act.get("ok"), Some(&json!(false)));
+    assert_eq!(empty_act.get("denied"), Some(&json!(true)));
+
+    let empty_write =
+        check_byd_write_in_runtime(&mut rt, "   ", "setting", "SET_DR_SOC_TARGET_SET", 40);
+    assert_eq!(empty_write.get("ok"), Some(&json!(false)));
+    assert_eq!(empty_write.get("denied"), Some(&json!(true)));
+
+    // 4. 在 CapabilityGateway 中显式吊销 `__dashboard__` 的 `byd.write` 后，车控动作与特征写入立即被拒（证明零字符串旁路）
+    assert!(rt
+        .gateway
+        .set_override("__dashboard__", "byd.write", "deny", false, &[])
+        .is_ok());
+    let revoked_act = execute_byd_action_in_runtime(
+        &mut rt,
+        "__dashboard__",
+        "ac_temp",
+        &json!({"value": 23}),
+        false,
+    )
+    .expect("吊销后调用应返回拒绝 JSON");
+    assert_eq!(revoked_act.get("denied"), Some(&json!(true)));
+
+    let revoked_write = check_byd_write_in_runtime(
+        &mut rt,
+        "__dashboard__",
+        "setting",
+        "SET_DR_SOC_TARGET_SET",
+        50,
+    );
+    assert_eq!(revoked_write.get("denied"), Some(&json!(true)));
+}
+
+struct FfiMockRsaSigner;
+
+impl AdbTokenSigner for FfiMockRsaSigner {
+    fn sign_digest_info(&self, digest_info: &[u8; 35]) -> Result<Vec<u8>, DiCoreError> {
+        let mut out = b"FFI_KEYSTORE_RSA:".to_vec();
+        out.extend_from_slice(&digest_info[15..]);
+        Ok(out)
+    }
+}
+
+#[test]
+fn test_l2_ffi_adb_signer_handshake_and_failure_code_json_contract() {
+    // 1. ro.adb.secure=1 认证失败时必须返回含 exitCode=-1 与 error_code 的结构化失败 JSON
+    let listener1 = TcpListener::bind("127.0.0.1:0").expect("绑定临时端口应成功");
+    let addr1 = listener1.local_addr().expect("获取地址应成功");
+    let h1 = thread::spawn(move || {
+        let (mut sock, _) = listener1.accept().expect("接收连接应成功");
+        let _ = AdbPacket::read_from(&mut sock).expect("读 CNXN");
+        AdbPacket::new(CMD_AUTH, 1, 0, vec![0x33; 20])
+            .write_to(&mut sock)
+            .expect("写 AUTH");
+    });
+    let denied_json = exec_local_adb_with_signer(&addr1.to_string(), "id", 3_000, &NoAuthSigner);
+    assert_eq!(denied_json.get("ok"), Some(&json!(false)));
+    assert_eq!(denied_json.get("exitCode"), Some(&json!(-1)));
+    assert_eq!(
+        denied_json.get("error_code"),
+        Some(&json!("PERMISSION_DENIED"))
+    );
+    h1.join().expect("线程 1 退出");
+
+    // 2. 注入有效签名器完成 CMD_AUTH，且子命令非零退出码（如 126）被完整透传至 JSON
+    let listener2 = TcpListener::bind("127.0.0.1:0").expect("绑定临时端口应成功");
+    let addr2 = listener2.local_addr().expect("获取地址应成功");
+    let h2 = thread::spawn(move || {
+        let (mut sock, _) = listener2.accept().expect("接收连接应成功");
+        let _ = AdbPacket::read_from(&mut sock).expect("读 CNXN");
+        AdbPacket::new(CMD_AUTH, 1, 0, vec![0x77; 20])
+            .write_to(&mut sock)
+            .expect("写 AUTH");
+        let auth_sig = AdbPacket::read_from(&mut sock).expect("读 AUTH(2)");
+        assert_eq!(auth_sig.command, CMD_AUTH);
+        assert_eq!(auth_sig.arg0, 2);
+        assert!(auth_sig.payload.starts_with(b"FFI_KEYSTORE_RSA:"));
+
+        AdbPacket::new(
+            CMD_CNXN,
+            ADB_PROTOCOL_VERSION,
+            ADB_MAX_PAYLOAD,
+            b"device::\0".to_vec(),
+        )
+        .write_to(&mut sock)
+        .expect("写 CNXN");
+        let open = AdbPacket::read_from(&mut sock).expect("读 OPEN");
+        assert_eq!(open.command, CMD_OPEN);
+        AdbPacket::new(CMD_OKAY, 11, open.arg0, Vec::new())
+            .write_to(&mut sock)
+            .expect("写 OKAY");
+        AdbPacket::new(
+            CMD_WRTE,
+            11,
+            open.arg0,
+            b"AUTH_FAILED:126\n__CAROS_RC_126\n".to_vec(),
+        )
+        .write_to(&mut sock)
+        .expect("写 WRTE");
+        let _ = AdbPacket::read_from(&mut sock);
+        AdbPacket::new(CMD_CLSE, 11, open.arg0, Vec::new())
+            .write_to(&mut sock)
+            .expect("写 CLSE");
+    });
+
+    let fail_res =
+        exec_local_adb_with_signer(&addr2.to_string(), "pm grant ...", 3_000, &FfiMockRsaSigner);
+    assert_eq!(fail_res.get("ok"), Some(&json!(false)));
+    assert_eq!(fail_res.get("exitCode"), Some(&json!(126)));
+    assert!(fail_res
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .contains("exitCode=126"));
+    h2.join().expect("线程 2 退出");
 }

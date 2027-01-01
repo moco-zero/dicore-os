@@ -4,6 +4,7 @@
 
 #![deny(clippy::unwrap_used)]
 
+pub mod adb_keystore_signer;
 pub mod guard;
 pub mod jni_adb;
 pub mod jni_api;

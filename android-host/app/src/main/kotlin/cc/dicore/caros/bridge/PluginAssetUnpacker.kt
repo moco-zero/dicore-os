@@ -8,8 +8,6 @@ import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.zip.ZipInputStream
 
 /**
@@ -144,33 +142,40 @@ object PluginAssetUnpacker {
     }
 
     /**
-     * 从 HTTPS ZIP 地址下载并有界安全安装第三方插件（单文件上限 `512 KB`、整包累计上限 `4 MB`、防目录穿越，安装后默认置 `enabled = false`）。
+     * 从公网 HTTPS ZIP 地址下载并有界安全安装第三方插件（单文件上限 `512 KB`、整包累计上限 `4 MB`、
+     * 内置防 DNS 重绑定与受控 HTTPS 重定向校验，安装后默认置 `enabled = false`）。
      */
-    fun installZipFromUrl(urlStr: String): JSONObject {
+    fun installZipFromUrl(
+        urlStr: String,
+        transport: SafePublicHttpsTransport = SafePublicHttpsTransport()
+    ): JSONObject {
         val trimmed = urlStr.trim()
         if (!trimmed.startsWith("https://", ignoreCase = true)) {
             return JSONObject().put("ok", false).put("error", "插件 ZIP 安装仅允许安全的 https:// 地址")
         }
-        val ssrfErr = NetworkAiDelegate.validateSafePublicHttpUrl(trimmed)
-        if (ssrfErr != null) {
-            return JSONObject().put("ok", false).put("error", ssrfErr)
-        }
-        val conn = (URL(trimmed).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 15_000
-            readTimeout = 30_000
-            instanceFollowRedirects = false
-            requestMethod = "GET"
-        }
-        return try {
-            val status = conn.responseCode
-            if (status !in 200..299) {
-                return JSONObject().put("ok", false).put("error", "ZIP 插件下载失败 (HTTP $status)")
+        val outcome = transport.executeWithStream(
+            request = SafePublicHttpsTransport.SafeHttpRequest(
+                url = trimmed,
+                method = "GET",
+                connectTimeoutMs = 15_000,
+                readTimeoutMs = 30_000,
+                maxRedirects = SafePublicHttpsTransport.DEFAULT_MAX_REDIRECTS,
+                allowCrossOriginRedirect = true
+            )
+        ) { _, status, stream ->
+            if (status !in 200..299 || stream == null) {
+                JSONObject().put("ok", false).put("error", "ZIP 插件下载失败 (HTTP $status)")
+            } else {
+                installZipFromStream(stream)
             }
-            conn.inputStream.use { stream -> installZipFromStream(stream) }
-        } catch (t: Throwable) {
-            JSONObject().put("ok", false).put("error", t.message ?: "ZIP 插件下载安装失败")
-        } finally {
-            conn.disconnect()
+        }
+        return when (outcome) {
+            is SafePublicHttpsTransport.SafeStreamOutcome.Blocked ->
+                JSONObject().put("ok", false).put("error", outcome.reason)
+            is SafePublicHttpsTransport.SafeStreamOutcome.TransportError ->
+                JSONObject().put("ok", false).put("error", outcome.message)
+            is SafePublicHttpsTransport.SafeStreamOutcome.Success ->
+                outcome.payload
         }
     }
 

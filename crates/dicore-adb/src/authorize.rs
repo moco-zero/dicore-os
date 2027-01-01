@@ -21,39 +21,46 @@ pub fn build_one_click_authorize_script(
     let acc_comp = format!("{pkg}/{accessibility_service_cls}");
     let nl_comp = format!("{pkg}/{notification_listener_cls}");
     format!(
-        "pm grant {pkg} android.permission.RECORD_AUDIO 2>/dev/null; \
-         pm grant {pkg} android.permission.ACCESS_FINE_LOCATION 2>/dev/null; \
-         pm grant {pkg} android.permission.ACCESS_COARSE_LOCATION 2>/dev/null; \
-         pm grant {pkg} android.permission.WRITE_EXTERNAL_STORAGE 2>/dev/null; \
-         pm grant {pkg} android.permission.READ_EXTERNAL_STORAGE 2>/dev/null; \
-         appops set {pkg} SYSTEM_ALERT_WINDOW allow 2>/dev/null; \
-         appops set {pkg} WRITE_SETTINGS allow 2>/dev/null; \
-         cur_acc=$(settings get secure enabled_accessibility_services); \
+        "rc=0; \
+         pm grant {pkg} android.permission.RECORD_AUDIO || rc=$?; \
+         pm grant {pkg} android.permission.ACCESS_FINE_LOCATION || rc=$?; \
+         pm grant {pkg} android.permission.ACCESS_COARSE_LOCATION || rc=$?; \
+         pm grant {pkg} android.permission.WRITE_EXTERNAL_STORAGE || rc=$?; \
+         pm grant {pkg} android.permission.READ_EXTERNAL_STORAGE || rc=$?; \
+         appops set {pkg} SYSTEM_ALERT_WINDOW allow || rc=$?; \
+         appops set {pkg} WRITE_SETTINGS allow || rc=$?; \
+         cur_acc=$(settings get secure enabled_accessibility_services) || rc=$?; \
          case \"$cur_acc\" in *\"{acc_comp}\"*) ;; *) \
            if [ -z \"$cur_acc\" ] || [ \"$cur_acc\" = \"null\" ]; then \
-             settings put secure enabled_accessibility_services \"{acc_comp}\"; \
+             settings put secure enabled_accessibility_services \"{acc_comp}\" || rc=$?; \
            else \
-             settings put secure enabled_accessibility_services \"$cur_acc:{acc_comp}\"; \
+             settings put secure enabled_accessibility_services \"$cur_acc:{acc_comp}\" || rc=$?; \
            fi ;; esac; \
-         settings put secure accessibility_enabled 1; \
-         cmd notification allow_listener \"{nl_comp}\" 2>/dev/null; \
-         cur_nl=$(settings get secure enabled_notification_listeners); \
+         settings put secure accessibility_enabled 1 || rc=$?; \
+         cmd notification allow_listener \"{nl_comp}\" 2>/dev/null || true; \
+         cur_nl=$(settings get secure enabled_notification_listeners) || rc=$?; \
          case \"$cur_nl\" in *\"{nl_comp}\"*) ;; *) \
            if [ -z \"$cur_nl\" ] || [ \"$cur_nl\" = \"null\" ]; then \
-             settings put secure enabled_notification_listeners \"{nl_comp}\"; \
+             settings put secure enabled_notification_listeners \"{nl_comp}\" || rc=$?; \
            else \
-             settings put secure enabled_notification_listeners \"$cur_nl:{nl_comp}\"; \
+             settings put secure enabled_notification_listeners \"$cur_nl:{nl_comp}\" || rc=$?; \
            fi ;; esac; \
-         echo AUTH_DONE"
+         if [ \"$rc\" -eq 0 ]; then echo AUTH_DONE; else echo \"AUTH_FAILED:$rc\" >&2; exit \"$rc\"; fi"
     )
 }
 
 /// 生成开启或关闭车机本机 `5555` 端口无线 ADB 守护进程（STR 自愈 / 特权保活）的 Shell 命令。
+///
+/// 严格透传 `settings` / `setprop` 真实退出码，仅在配置写入成功后再后台异步重启 `adbd` 并输出状态标记。
 pub fn build_toggle_wireless_adb_script(enable: bool) -> &'static str {
     if enable {
-        "settings put global adb_enabled 1; setprop service.adb.tcp.port 5555; stop adbd; start adbd; echo ADB_ON"
+        "rc=0; settings put global adb_enabled 1 || rc=$?; setprop service.adb.tcp.port 5555 || rc=$?; \
+         if [ \"$rc\" -eq 0 ]; then (stop adbd; start adbd) >/dev/null 2>&1 & echo ADB_ON; \
+         else echo \"ADB_TOGGLE_FAILED:$rc\" >&2; exit \"$rc\"; fi"
     } else {
-        "setprop service.adb.tcp.port -1; stop adbd; start adbd; echo ADB_OFF"
+        "rc=0; setprop service.adb.tcp.port -1 || rc=$?; \
+         if [ \"$rc\" -eq 0 ]; then (stop adbd; start adbd) >/dev/null 2>&1 & echo ADB_OFF; \
+         else echo \"ADB_TOGGLE_FAILED:$rc\" >&2; exit \"$rc\"; fi"
     }
 }
 

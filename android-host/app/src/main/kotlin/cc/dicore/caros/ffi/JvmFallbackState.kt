@@ -14,6 +14,21 @@ import java.util.concurrent.ConcurrentHashMap
  */
 internal object JvmFallbackState {
 
+    /** 桌面顶层宿主显式受信主体固定标识（与 Rust `TRUSTED_DASHBOARD_SUBJECT_ID` 严格一致）。 */
+    const val TRUSTED_DASHBOARD_SUBJECT_ID: String = "__dashboard__"
+
+    private val ALL_CAPABILITY_DOMAINS = listOf(
+        "byd.read",
+        "byd.write",
+        "car.provider",
+        "sys.control",
+        "sys.shell",
+        "net.access",
+        "plugin.manage"
+    )
+    private val TRUSTED_DASHBOARD_DOMAINS = setOf("byd.read", "byd.write", "car.provider", "net.access")
+    private val DEFAULT_READONLY_DOMAINS = setOf("byd.read", "car.provider")
+
     @Volatile
     var telemetryActive: Boolean = true
 
@@ -109,6 +124,7 @@ internal object JvmFallbackState {
 
         simTelemetry = buildDefaultTelemetry()
         simTelemetry.put("bydSdk", !useMockSource)
+        permOverrides.clear()
         reflectedFids.clear()
         sessionBaseTotalKm = null
         lastPushedSemanticSig = null
@@ -583,17 +599,118 @@ internal object JvmFallbackState {
         return JSONObject().put("ok", true).put("id", id).toString()
     }
 
-    fun checkDomain(pluginId: String, domain: String): String {
-        val key = "$pluginId::$domain"
-        val ov = permOverrides[key]
-        val granted = when (ov) {
-            "allow" -> true
-            "deny" -> false
-            else -> if (pluginId == "core-settings-studio") true
-            else if (pluginId.startsWith("core-")) domain != "sys.shell" && domain != "plugin.manage"
-            else domain in setOf("byd.read", "car.provider", "net.access")
+    private fun declaredPermissionsOf(id: String): Set<String> {
+        if (id.isEmpty() || id == TRUSTED_DASHBOARD_SUBJECT_ID) return emptySet()
+        val manifestFile = File(File(pluginsDir(), id), "manifest.json")
+        if (!manifestFile.isFile) return emptySet()
+        return runCatching {
+            val arr = JSONObject(manifestFile.readText(Charsets.UTF_8)).optJSONArray("permissions") ?: return emptySet()
+            buildSet {
+                for (i in 0 until arr.length()) {
+                    val p = arr.optString(i, "").trim().lowercase()
+                    if (p.isNotEmpty()) add(p)
+                }
+            }
+        }.getOrDefault(emptySet())
+    }
+
+    private fun isDomainGrantedInternal(pluginId: String, domain: String): Boolean {
+        val id = pluginId.trim()
+        val normDomain = domain.trim().lowercase()
+        if (normDomain !in ALL_CAPABILITY_DOMAINS) return false
+        when (permOverrides["$id::$normDomain"]) {
+            "allow" -> return true
+            "deny" -> return false
         }
-        return if (granted) """{"ok":true,"granted":true}"""
-        else JSONObject().put("ok", false).put("denied", true).put("pluginId", pluginId).put("permission", domain).put("error", "权限拒绝: $domain").toString()
+        if (id == "core-settings-studio") return true
+        if (id in cc.dicore.caros.bridge.PluginAssetUnpacker.CORE_BUILTIN_IDS) {
+            return normDomain != "sys.shell" && normDomain != "plugin.manage"
+        }
+        if (id == TRUSTED_DASHBOARD_SUBJECT_ID) {
+            return normDomain in TRUSTED_DASHBOARD_DOMAINS
+        }
+        if (id.isEmpty()) {
+            return normDomain in DEFAULT_READONLY_DOMAINS
+        }
+        return when (normDomain) {
+            in DEFAULT_READONLY_DOMAINS -> true
+            "byd.write", "sys.control", "net.access" -> normDomain in declaredPermissionsOf(id)
+            else -> false
+        }
+    }
+
+    fun checkDomain(pluginId: String, domain: String): String {
+        val id = pluginId.trim()
+        val normDomain = domain.trim().lowercase()
+        return if (isDomainGrantedInternal(id, normDomain)) {
+            """{"ok":true,"granted":true}"""
+        } else {
+            JSONObject()
+                .put("ok", false)
+                .put("denied", true)
+                .put("pluginId", id)
+                .put("permission", normDomain)
+                .put("error", "插件 [$id] 未获授 ($normDomain) 权限")
+                .toString()
+        }
+    }
+
+    fun privilegeStatus(pluginId: String, privilegeCoreJson: String = "{}"): String {
+        val id = pluginId.trim()
+        val declared = declaredPermissionsOf(id).toList()
+        val granted = ALL_CAPABILITY_DOMAINS.filter { isDomainGrantedInternal(id, it) }
+        val privCore = runCatching { JSONObject(privilegeCoreJson) }.getOrNull() ?: JSONObject()
+        return JSONObject()
+            .put("ok", true)
+            .put("id", id)
+            .put("pluginId", id)
+            .put("builtin", id.startsWith("core-"))
+            .put("declared", JSONArray(declared))
+            .put("granted", JSONArray(granted))
+            .put("privilegeCore", privCore)
+            .toString()
+    }
+
+    fun privilegeMatrix(callerPluginId: String, privilegeCoreJson: String = "{}"): String {
+        val chk = JSONObject(checkDomain(callerPluginId, "plugin.manage"))
+        if (!chk.optBoolean("ok", false)) return chk.toString()
+        val privCore = runCatching { JSONObject(privilegeCoreJson) }.getOrNull() ?: JSONObject()
+        return JSONObject()
+            .put("ok", true)
+            .put("privilegeCore", privCore)
+            .put("schema", JSONArray())
+            .put("plugins", JSONArray(pluginsListJson()))
+            .toString()
+    }
+
+    @Synchronized
+    fun setPluginPermission(
+        callerPluginId: String,
+        targetPluginId: String,
+        perm: String,
+        mode: String
+    ): String {
+        val chk = JSONObject(checkDomain(callerPluginId, "plugin.manage"))
+        if (!chk.optBoolean("ok", false)) return chk.toString()
+        val target = targetPluginId.trim()
+        val normPerm = perm.trim().lowercase()
+        if (normPerm !in ALL_CAPABILITY_DOMAINS) {
+            return JSONObject().put("ok", false).put("error", "未知权限域: $perm").toString()
+        }
+        val normMode = when (mode.trim().lowercase()) {
+            "allow" -> "allow"
+            "deny" -> "deny"
+            "default", "" -> "default"
+            else -> return JSONObject().put("ok", false).put("error", "不支持的权限覆盖模式: $mode").toString()
+        }
+        val key = "$target::$normPerm"
+        if (normMode == "default") permOverrides.remove(key) else permOverrides[key] = normMode
+        return JSONObject()
+            .put("ok", true)
+            .put("id", target)
+            .put("permission", normPerm)
+            .put("mode", normMode)
+            .put("granted", isDomainGrantedInternal(target, normPerm))
+            .toString()
     }
 }

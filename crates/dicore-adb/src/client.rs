@@ -18,6 +18,8 @@ pub const DEFAULT_LOCAL_ADB_ADDR: &str = "127.0.0.1:5555";
 const RC_MARKER_PREFIX: &str = "__CAROS_RC_";
 /// 单次 Shell 执行允许捕获的最大标准输出字节数（32 KB）。
 const MAX_OUTPUT_BYTES: usize = 32_000;
+/// 输出超 32 KB 截断时用于保留末尾退出码标记的滑动窗口大小（字节）。
+const RC_TAIL_WINDOW_BYTES: usize = 128;
 
 /// 本机 ADB Shell 命令执行结果。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,6 +171,8 @@ impl LocalAdbClient {
 
         let mut remote_id: u32 = 0;
         let mut raw_buf: Vec<u8> = Vec::new();
+        let mut tail_buf: Vec<u8> = Vec::with_capacity(RC_TAIL_WINDOW_BYTES);
+        let mut output_truncated = false;
         let deadline = Instant::now() + safe_timeout;
 
         loop {
@@ -201,7 +205,13 @@ impl LocalAdbClient {
                         let space = MAX_OUTPUT_BYTES - raw_buf.len();
                         let take = space.min(pkt.payload.len());
                         raw_buf.extend_from_slice(&pkt.payload[..take]);
+                        if take < pkt.payload.len() {
+                            output_truncated = true;
+                        }
+                    } else if !pkt.payload.is_empty() {
+                        output_truncated = true;
                     }
+                    append_rolling_tail(&mut tail_buf, &pkt.payload);
                     AdbPacket::new(CMD_OKAY, local_id, remote_id, Vec::new())
                         .write_to(&mut stream)?;
                 }
@@ -215,7 +225,13 @@ impl LocalAdbClient {
         }
 
         let text = String::from_utf8_lossy(&raw_buf);
-        let (clean_out, exit_code) = extract_exit_code_marker(&text);
+        let (clean_out, exit_code) = if output_truncated {
+            let tail_text = String::from_utf8_lossy(&tail_buf);
+            let (_, rc) = extract_exit_code_marker(&tail_text);
+            (text.trim_end_matches(&['\r', '\n'][..]).to_string(), rc)
+        } else {
+            extract_exit_code_marker(&text)
+        };
         Ok(AdbExecResult {
             ok: exit_code == 0,
             mode: "local_adb".to_string(),
@@ -225,6 +241,23 @@ impl LocalAdbClient {
     }
 }
 
+fn append_rolling_tail(tail_buf: &mut Vec<u8>, chunk: &[u8]) {
+    if chunk.is_empty() {
+        return;
+    }
+    if chunk.len() >= RC_TAIL_WINDOW_BYTES {
+        tail_buf.clear();
+        tail_buf.extend_from_slice(&chunk[chunk.len() - RC_TAIL_WINDOW_BYTES..]);
+        return;
+    }
+    let total = tail_buf.len() + chunk.len();
+    if total > RC_TAIL_WINDOW_BYTES {
+        let drop_len = total - RC_TAIL_WINDOW_BYTES;
+        tail_buf.drain(..drop_len);
+    }
+    tail_buf.extend_from_slice(chunk);
+}
+
 fn extract_exit_code_marker(raw: &str) -> (String, i32) {
     if let Some(pos) = raw.rfind(RC_MARKER_PREFIX) {
         let after = &raw[pos + RC_MARKER_PREFIX.len()..];
@@ -232,10 +265,11 @@ fn extract_exit_code_marker(raw: &str) -> (String, i32) {
             .chars()
             .take_while(|c| c.is_ascii_digit() || *c == '-')
             .collect();
-        let rc = digits.parse::<i32>().unwrap_or(0);
+        let rc = digits.parse::<i32>().unwrap_or(-1);
         let output = raw[..pos].trim_end_matches(&['\r', '\n'][..]).to_string();
         (output, rc)
     } else {
-        (raw.trim_end_matches(&['\r', '\n'][..]).to_string(), 0)
+        // 未捕获到退出码边界标记（如流中途异常断开或进程被强杀），严禁伪装为 0 成功退出码
+        (raw.trim_end_matches(&['\r', '\n'][..]).to_string(), -1)
     }
 }

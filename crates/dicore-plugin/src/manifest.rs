@@ -93,6 +93,14 @@ pub const BUILTIN_CORE_PLUGIN_IDS: [&str; 14] = [
     "core-wiper-linkage",
 ];
 
+/// 桌面顶层宿主显式受信主体固定标识（仅用于宿主自身页面及受控桥接，非可安装插件）。
+pub const TRUSTED_DASHBOARD_SUBJECT_ID: &str = "__dashboard__";
+
+/// 判断指定主体标识是否为桌面宿主显式受信主体（`__dashboard__`）。
+pub fn is_trusted_dashboard_subject(id: &str) -> bool {
+    id.trim() == TRUSTED_DASHBOARD_SUBJECT_ID
+}
+
 /// 判断指定插件 ID 是否属于随 APK 打包的 14 个核心内置插件。
 pub fn is_bundled_core_plugin(id: &str) -> bool {
     BUILTIN_CORE_PLUGIN_IDS.contains(&id.trim())

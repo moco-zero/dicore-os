@@ -10,8 +10,8 @@ use crate::authorize::{
 };
 use crate::client::{probe_local_adb_port, AdbTokenSigner, LocalAdbClient, NoAuthSigner};
 use crate::protocol::{
-    AdbPacket, ADB_MAX_PAYLOAD, ADB_PROTOCOL_VERSION, AUTH_TYPE_SIGNATURE, AUTH_TYPE_TOKEN,
-    CMD_AUTH, CMD_CLSE, CMD_CNXN, CMD_OKAY, CMD_OPEN, CMD_WRTE,
+    AdbPacket, ADB_MAX_PAYLOAD, ADB_PROTOCOL_VERSION, AUTH_TYPE_RSAPUBLICKEY, AUTH_TYPE_SIGNATURE,
+    AUTH_TYPE_TOKEN, CMD_AUTH, CMD_CLSE, CMD_CNXN, CMD_OKAY, CMD_OPEN, CMD_WRTE,
 };
 
 struct MockKeySigner;
@@ -156,16 +156,208 @@ fn test_l1_local_adb_auth_token_challenge_and_nonzero_exit() {
 }
 
 #[test]
-fn test_l1_authorize_and_wireless_adb_scripts() {
+fn test_l1_authorize_and_wireless_adb_scripts_propagate_real_failure_code() {
     let script = build_default_dicore_authorize_script();
     assert!(script.contains(DICORE_PACKAGE_NAME));
     assert!(!script.contains("com.xiaodi.caros"));
     assert!(script.contains("CarAccessibilityService"));
     assert!(script.contains("MediaNotificationService"));
-    assert!(script.ends_with("echo AUTH_DONE"));
+    assert!(
+        script.starts_with("rc=0;"),
+        "自授权脚本必须初始化退出码跟踪变量 rc=0"
+    );
+    assert!(
+        !script.ends_with("; echo AUTH_DONE"),
+        "严禁在末尾无条件执行 echo AUTH_DONE 掩盖失败退出码"
+    );
+    assert!(script.contains("|| rc=$?;"));
+    assert!(script.contains("exit \"$rc\""));
 
-    assert!(build_toggle_wireless_adb_script(true).contains("5555"));
-    assert!(build_toggle_wireless_adb_script(true).contains("ADB_ON"));
-    assert!(build_toggle_wireless_adb_script(false).contains("-1"));
-    assert!(build_toggle_wireless_adb_script(false).contains("ADB_OFF"));
+    let toggle_on = build_toggle_wireless_adb_script(true);
+    assert!(toggle_on.contains("5555"));
+    assert!(toggle_on.contains("ADB_ON"));
+    assert!(toggle_on.contains("exit \"$rc\""));
+
+    let toggle_off = build_toggle_wireless_adb_script(false);
+    assert!(toggle_off.contains("-1"));
+    assert!(toggle_off.contains("ADB_OFF"));
+    assert!(toggle_off.contains("exit \"$rc\""));
+}
+
+struct EnrollCapableMockSigner;
+
+impl AdbTokenSigner for EnrollCapableMockSigner {
+    fn sign_digest_info(&self, digest_info: &[u8; 35]) -> Result<Vec<u8>, DiCoreError> {
+        let mut sig = b"UNTRUSTED_KEY_SIG:".to_vec();
+        sig.extend_from_slice(&digest_info[15..]);
+        Ok(sig)
+    }
+
+    fn enroll_public_key(&self) -> Option<Vec<u8>> {
+        Some(b"MOCK_BASE64_PUBKEY dicore@caros\0".to_vec())
+    }
+}
+
+#[test]
+fn test_l1_ro_adb_secure_noauth_rejected_and_pubkey_enroll_propagates_nonzero_rc() {
+    // 1. ro.adb.secure=1 下 NoAuthSigner 收到 CMD_AUTH 必须显式返回 PermissionDenied，绝不静默成功
+    let listener1 = TcpListener::bind("127.0.0.1:0").expect("绑定回环端口应成功");
+    let addr1 = listener1.local_addr().expect("读取地址应成功");
+    let server1 = thread::spawn(move || {
+        let (mut sock, _) = listener1.accept().expect("接收连接应成功");
+        let _ = AdbPacket::read_from(&mut sock).expect("读取 CNXN 应成功");
+        AdbPacket::new(CMD_AUTH, AUTH_TYPE_TOKEN, 0, vec![0xAA; 20])
+            .write_to(&mut sock)
+            .expect("下发 AUTH Token 应成功");
+    });
+    let err = LocalAdbClient::new(addr1)
+        .exec_shell("id", 3_000, &NoAuthSigner)
+        .expect_err("ro.adb.secure=1 下 NoAuthSigner 必须失败");
+    assert_eq!(err.error_code(), "PERMISSION_DENIED");
+    server1.join().expect("Mock adbd 1 应正常退出");
+
+    // 2. 首次配对：签名未信任 -> 下发第二次 AUTH(1) -> 客户端发送 AUTH(3) 公钥 -> 通过后执行失败命令透传 255
+    let listener2 = TcpListener::bind("127.0.0.1:0").expect("绑定回环端口应成功");
+    let addr2 = listener2.local_addr().expect("读取地址应成功");
+    let server2 = thread::spawn(move || {
+        let (mut sock, _) = listener2.accept().expect("接收连接应成功");
+        let _ = AdbPacket::read_from(&mut sock).expect("读取 CNXN 应成功");
+        AdbPacket::new(CMD_AUTH, AUTH_TYPE_TOKEN, 0, vec![0x11; 20])
+            .write_to(&mut sock)
+            .expect("下发首次 AUTH(1) 应成功");
+        let sig_pkt = AdbPacket::read_from(&mut sock).expect("读取 AUTH(2) 应成功");
+        assert_eq!(sig_pkt.command, CMD_AUTH);
+        assert_eq!(sig_pkt.arg0, AUTH_TYPE_SIGNATURE);
+
+        // 模拟密钥尚未录入 adb_keys，二次下发 AUTH(1) 请求公钥
+        AdbPacket::new(CMD_AUTH, AUTH_TYPE_TOKEN, 0, vec![0x22; 20])
+            .write_to(&mut sock)
+            .expect("下发二次 AUTH(1) 应成功");
+        let pub_pkt = AdbPacket::read_from(&mut sock).expect("读取 AUTH(3) 公钥应成功");
+        assert_eq!(pub_pkt.command, CMD_AUTH);
+        assert_eq!(pub_pkt.arg0, AUTH_TYPE_RSAPUBLICKEY);
+        assert!(pub_pkt.payload.ends_with(b" dicore@caros\0"));
+
+        AdbPacket::new(
+            CMD_CNXN,
+            ADB_PROTOCOL_VERSION,
+            ADB_MAX_PAYLOAD,
+            b"device::\0".to_vec(),
+        )
+        .write_to(&mut sock)
+        .expect("信任公钥后回复 CNXN 应成功");
+
+        let open = AdbPacket::read_from(&mut sock).expect("读取 OPEN 应成功");
+        AdbPacket::new(CMD_OKAY, 9, open.arg0, Vec::new())
+            .write_to(&mut sock)
+            .expect("回复 OKAY 应成功");
+        AdbPacket::new(
+            CMD_WRTE,
+            9,
+            open.arg0,
+            b"SecurityException: Neither user 10188 nor current process has WRITE_SECURE_SETTINGS\nAUTH_FAILED:255\n__CAROS_RC_255\n".to_vec(),
+        )
+        .write_to(&mut sock)
+        .expect("回复授权失败输出应成功");
+        let _ = AdbPacket::read_from(&mut sock);
+        AdbPacket::new(CMD_CLSE, 9, open.arg0, Vec::new())
+            .write_to(&mut sock)
+            .expect("回复 CLSE 应成功");
+    });
+
+    let res = LocalAdbClient::new(addr2)
+        .exec_shell(
+            &build_default_dicore_authorize_script(),
+            5_000,
+            &EnrollCapableMockSigner,
+        )
+        .expect("配对握手与命令执行应返回结构化结果");
+    assert!(!res.ok);
+    assert_eq!(res.exit_code, 255);
+    assert!(res.output.contains("AUTH_FAILED:255"));
+    server2.join().expect("Mock adbd 2 应正常退出");
+}
+
+#[test]
+fn test_l1_truncated_32kb_output_preserves_rc_and_missing_marker_returns_minus_one() {
+    // 1. 输出超过 32KB 截断上限时，末尾滑动窗口仍须准确提取非零退出码
+    let listener1 = TcpListener::bind("127.0.0.1:0").expect("绑定回环端口应成功");
+    let addr1 = listener1.local_addr().expect("读取地址应成功");
+    let server1 = thread::spawn(move || {
+        let (mut sock, _) = listener1.accept().expect("接收连接应成功");
+        let _ = AdbPacket::read_from(&mut sock).expect("读取 CNXN 应成功");
+        AdbPacket::new(
+            CMD_CNXN,
+            ADB_PROTOCOL_VERSION,
+            ADB_MAX_PAYLOAD,
+            b"device::\0".to_vec(),
+        )
+        .write_to(&mut sock)
+        .expect("回复 CNXN 应成功");
+        let open = AdbPacket::read_from(&mut sock).expect("读取 OPEN 应成功");
+        AdbPacket::new(CMD_OKAY, 3, open.arg0, Vec::new())
+            .write_to(&mut sock)
+            .expect("回复 OKAY 应成功");
+
+        for _ in 0..10 {
+            AdbPacket::new(CMD_WRTE, 3, open.arg0, vec![b'X'; 4_000])
+                .write_to(&mut sock)
+                .expect("发送大块输出应成功");
+            let _ = AdbPacket::read_from(&mut sock);
+        }
+        AdbPacket::new(CMD_WRTE, 3, open.arg0, b"\n__CAROS_RC_17\n".to_vec())
+            .write_to(&mut sock)
+            .expect("发送退出码标记应成功");
+        let _ = AdbPacket::read_from(&mut sock);
+        AdbPacket::new(CMD_CLSE, 3, open.arg0, Vec::new())
+            .write_to(&mut sock)
+            .expect("回复 CLSE 应成功");
+    });
+
+    let res1 = LocalAdbClient::new(addr1)
+        .exec_shell("big_fail_cmd", 5_000, &NoAuthSigner)
+        .expect("超长输出命令应返回结构化结果");
+    assert!(!res1.ok);
+    assert_eq!(res1.exit_code, 17);
+    assert_eq!(res1.output.len(), 32_000);
+    server1.join().expect("Mock adbd 大输出线程应正常退出");
+
+    // 2. 流中途断开缺失 __CAROS_RC_ 标记时，严禁伪装为 exit_code=0
+    let listener2 = TcpListener::bind("127.0.0.1:0").expect("绑定回环端口应成功");
+    let addr2 = listener2.local_addr().expect("读取地址应成功");
+    let server2 = thread::spawn(move || {
+        let (mut sock, _) = listener2.accept().expect("接收连接应成功");
+        let _ = AdbPacket::read_from(&mut sock).expect("读取 CNXN 应成功");
+        AdbPacket::new(
+            CMD_CNXN,
+            ADB_PROTOCOL_VERSION,
+            ADB_MAX_PAYLOAD,
+            b"device::\0".to_vec(),
+        )
+        .write_to(&mut sock)
+        .expect("回复 CNXN 应成功");
+        let open = AdbPacket::read_from(&mut sock).expect("读取 OPEN 应成功");
+        AdbPacket::new(CMD_OKAY, 5, open.arg0, Vec::new())
+            .write_to(&mut sock)
+            .expect("回复 OKAY 应成功");
+        AdbPacket::new(
+            CMD_WRTE,
+            5,
+            open.arg0,
+            b"partial output before crash".to_vec(),
+        )
+        .write_to(&mut sock)
+        .expect("发送半截输出应成功");
+        let _ = AdbPacket::read_from(&mut sock);
+        AdbPacket::new(CMD_CLSE, 5, open.arg0, Vec::new())
+            .write_to(&mut sock)
+            .expect("提前关闭流应成功");
+    });
+
+    let res2 = LocalAdbClient::new(addr2)
+        .exec_shell("aborted_cmd", 5_000, &NoAuthSigner)
+        .expect("缺失标记的流关闭应返回非零退出码");
+    assert!(!res2.ok);
+    assert_eq!(res2.exit_code, -1);
+    server2.join().expect("Mock adbd 提前断开线程应正常退出");
 }

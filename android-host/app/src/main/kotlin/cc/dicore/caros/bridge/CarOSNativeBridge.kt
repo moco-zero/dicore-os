@@ -26,7 +26,8 @@ class CarOSNativeBridge(
     private val context: Context,
     private val bydRawBridge: BydRawBridge,
     private val pipHostProvider: () -> PipDisplayHost?,
-    private val emitter: HostEventEmitter
+    private val emitter: HostEventEmitter,
+    val networkDelegate: NetworkAiDelegate = NetworkAiDelegate(emitter)
 ) {
 
     private val ioThreadSeq = AtomicInteger(1)
@@ -48,10 +49,27 @@ class CarOSNativeBridge(
         allowCoreThreadTimeOut(true)
     }
 
-    val networkDelegate = NetworkAiDelegate(emitter)
     val systemDelegate = SystemMediaDelegate(context, bydRawBridge, pipHostProvider, emitter)
     val bydDelegate = BydBridgeDelegate(bydRawBridge, emitter) { task -> submitIo(task) }
     val sysProviderDelegate = SysProviderDelegate(context, emitter)
+
+    /** 在宿主桥接入口统一强制核验插件能力域，未获授权时立即回调标准 `denied` RPC 结果并阻断执行。 */
+    private fun enforceAsyncDomainOrReject(
+        reqId: String,
+        pluginId: String,
+        requiredDomain: String
+    ): Boolean {
+        val chk = runCatching {
+            JSONObject(RustCoreBridge.checkPluginDomain(pluginId, requiredDomain))
+        }.getOrElse {
+            JSONObject().put("ok", false).put("denied", true).put("error", "权限网关校验异常")
+        }
+        if (!chk.optBoolean("ok", false)) {
+            emitter.dispatchEventToJs("rpc.result", chk.put("reqId", reqId).toString())
+            return false
+        }
+        return true
+    }
 
     /** 释放桥接后台 I/O 线程池（由 `MainActivity.onDestroy()` 统一调用）。 */
     fun shutdown() {
@@ -159,8 +177,17 @@ class CarOSNativeBridge(
 
     @JavascriptInterface
     fun fetchLlmModelsAsync(reqId: String?, payloadJson: String?) {
+        fetchLlmModelsForAsync(reqId, "__dashboard__", payloadJson)
+    }
+
+    @JavascriptInterface
+    fun fetchLlmModelsForAsync(reqId: String?, pluginId: String?, payloadJson: String?) {
         val id = reqId.orEmpty()
-        submitIo { networkDelegate.fetchLlmModels(id, payloadJson.orEmpty()) }
+        val pid = pluginId.orEmpty()
+        submitIo {
+            if (!enforceAsyncDomainOrReject(id, pid, "net.access")) return@submitIo
+            networkDelegate.fetchLlmModels(id, payloadJson.orEmpty())
+        }
     }
 
     // ==================== 3. 比亚迪车况遥测、特征检索与快捷车控 ====================
@@ -265,9 +292,17 @@ class CarOSNativeBridge(
 
     @JavascriptInterface
     fun pluginInstallZipUrlAsync(reqId: String?, url: String?) {
+        pluginInstallZipUrlForAsync(reqId, "__dashboard__", url)
+    }
+
+    @JavascriptInterface
+    fun pluginInstallZipUrlForAsync(reqId: String?, pluginId: String?, url: String?) {
         val rid = reqId.orEmpty()
+        val pid = pluginId.orEmpty()
         submitIo {
-            val res = PluginAssetUnpacker.installZipFromUrl(url.orEmpty())
+            if (!enforceAsyncDomainOrReject(rid, pid, "plugin.manage")) return@submitIo
+            if (!enforceAsyncDomainOrReject(rid, pid, "net.access")) return@submitIo
+            val res = PluginAssetUnpacker.installZipFromUrl(url.orEmpty(), networkDelegate.transport)
             val ok = res.optBoolean("ok", false)
             emitter.dispatchRpcResult(rid, ok = ok, data = if (ok) res else null, error = res.optString("error", "").ifEmpty { null })
         }
@@ -501,20 +536,52 @@ class CarOSNativeBridge(
 
     @JavascriptInterface
     fun llmChatAsync(reqId: String?, bodyJson: String?) {
+        llmChatForAsync(reqId, "__dashboard__", bodyJson)
+    }
+
+    @JavascriptInterface
+    fun llmChatForAsync(reqId: String?, pluginId: String?, bodyJson: String?) {
         val rid = reqId.orEmpty()
-        submitIo { networkDelegate.llmChat(rid, bodyJson.orEmpty()) }
+        val pid = pluginId.orEmpty()
+        submitIo {
+            if (!enforceAsyncDomainOrReject(rid, pid, "net.access")) return@submitIo
+            networkDelegate.llmChat(rid, bodyJson.orEmpty())
+        }
     }
 
     @JavascriptInterface
     fun webSearchAsync(reqId: String?, query: String?) {
+        webSearchForAsync(reqId, "__dashboard__", query)
+    }
+
+    @JavascriptInterface
+    fun webSearchForAsync(reqId: String?, pluginId: String?, query: String?) {
         val rid = reqId.orEmpty()
-        submitIo { networkDelegate.webSearch(rid, query.orEmpty()) }
+        val pid = pluginId.orEmpty()
+        submitIo {
+            if (!enforceAsyncDomainOrReject(rid, pid, "net.access")) return@submitIo
+            networkDelegate.webSearch(rid, query.orEmpty())
+        }
     }
 
     @JavascriptInterface
     fun httpFetchAsync(reqId: String?, url: String?, method: String?, headers: String?, body: String?) {
+        httpFetchForAsync(reqId, "__dashboard__", url, method, headers, body)
+    }
+
+    @JavascriptInterface
+    fun httpFetchForAsync(
+        reqId: String?,
+        pluginId: String?,
+        url: String?,
+        method: String?,
+        headers: String?,
+        body: String?
+    ) {
         val rid = reqId.orEmpty()
+        val pid = pluginId.orEmpty()
         submitIo {
+            if (!enforceAsyncDomainOrReject(rid, pid, "net.access")) return@submitIo
             networkDelegate.httpFetch(rid, url.orEmpty(), method.orEmpty(), headers.orEmpty(), body.orEmpty())
         }
     }

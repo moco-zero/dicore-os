@@ -357,8 +357,14 @@
         native.saveAiApiSettingsAsync(id, JSON.stringify(payload || {}));
       }),
       fetchLlmModels: (payload) => makeRpc((id) => {
-        if (!native || typeof native.fetchLlmModelsAsync !== 'function') throw new Error('当前宿主不支持线上模型检测');
-        native.fetchLlmModelsAsync(id, JSON.stringify(payload || {}));
+        const caller = currentId || '__dashboard__';
+        if (native && typeof native.fetchLlmModelsForAsync === 'function') {
+          native.fetchLlmModelsForAsync(id, caller, JSON.stringify(payload || {}));
+        } else if (native && typeof native.fetchLlmModelsAsync === 'function') {
+          native.fetchLlmModelsAsync(id, JSON.stringify(payload || {}));
+        } else {
+          throw new Error('当前宿主不支持线上模型检测');
+        }
       })
     },
     kv: {
@@ -422,9 +428,22 @@
       stopTts: () => native && native.speechStopTts(),
       chime: (open) => native && native.speechChime(!!open)
     },
-    llmChat: (bodyObj) => makeRpc((id) => native.llmChatAsync(id, JSON.stringify(bodyObj))),
-    webSearch: (q) => makeRpc((id) => native.webSearchAsync(id, q || '')),
-    httpFetch: (url, method, headers, body) => makeRpc((id) => native.httpFetchAsync(id, url, method || 'GET', JSON.stringify(headers || {}), body || '')),
+    llmChat: (bodyObj) => makeRpc((id) => {
+      const caller = currentId || '__dashboard__';
+      if (native && native.llmChatForAsync) native.llmChatForAsync(id, caller, JSON.stringify(bodyObj || {}));
+      else native.llmChatAsync(id, JSON.stringify(bodyObj));
+    }),
+    webSearch: (q) => makeRpc((id) => {
+      const caller = currentId || '__dashboard__';
+      if (native && native.webSearchForAsync) native.webSearchForAsync(id, caller, q || '');
+      else native.webSearchAsync(id, q || '');
+    }),
+    httpFetch: (url, method, headers, body) => makeRpc((id) => {
+      const caller = currentId || '__dashboard__';
+      const m = method || 'GET', h = JSON.stringify(headers || {}), b = body || '';
+      if (native && native.httpFetchForAsync) native.httpFetchForAsync(id, caller, url, m, h, b);
+      else native.httpFetchAsync(id, url, m, h, b);
+    }),
     shellExec: (cmd, useShizuku) => makeRpc((id) => native.shellExecAsync(id, cmd, !!useShizuku)),
     listApps: (kw) => {
       const key = String(kw || '');
@@ -522,8 +541,28 @@
       exec: (cmd, timeoutMs) => makeRpc((reqId) => native.shellExecForAsync(reqId, pluginId, String(cmd || ''), true, Number(timeoutMs || 15000)))
     });
   }
+  function createScopedConfig(pluginId) {
+    return Object.assign({}, CarOS.config, {
+      fetchLlmModels: (payload) => makeRpc((reqId) => {
+        if (native && typeof native.fetchLlmModelsForAsync === 'function') {
+          native.fetchLlmModelsForAsync(reqId, pluginId, JSON.stringify(payload || {}));
+        } else if (native && typeof native.fetchLlmModelsAsync === 'function') {
+          native.fetchLlmModelsAsync(reqId, JSON.stringify(payload || {}));
+        } else {
+          throw new Error('当前宿主不支持线上模型检测');
+        }
+      })
+    });
+  }
   function createScopedPlugins(pluginId, priv) {
     return Object.assign({}, CarOS.plugins, {
+      installZipUrl: (url) => makeRpc((reqId) => {
+        if (native && typeof native.pluginInstallZipUrlForAsync === 'function') {
+          native.pluginInstallZipUrlForAsync(reqId, pluginId, String(url || ''));
+        } else {
+          native.pluginInstallZipUrlAsync(reqId, String(url || ''));
+        }
+      }),
       permissions: (targetId) => safeJsonParse(native && native.privilegeStatus ? native.privilegeStatus(String(targetId || pluginId)) : '{}', { ok: false }),
       matrix: priv.matrix,
       setPermission: priv.setPermission
@@ -533,16 +572,32 @@
     const pid = String(pluginId || '__dashboard__');
     const scopedPriv = createScopedPrivilege(pid);
     const scopedByd = createScopedByd(pid);
+    const scopedConfig = createScopedConfig(pid);
     const scopedPlugins = createScopedPlugins(pid, scopedPriv);
+    const scopedLlmChat = (bodyObj) => makeRpc((reqId) => {
+      if (native && native.llmChatForAsync) native.llmChatForAsync(reqId, pid, JSON.stringify(bodyObj || {}));
+      else native.llmChatAsync(reqId, JSON.stringify(bodyObj || {}));
+    });
+    const scopedWebSearch = (q) => makeRpc((reqId) => {
+      if (native && native.webSearchForAsync) native.webSearchForAsync(reqId, pid, String(q || ''));
+      else native.webSearchAsync(reqId, String(q || ''));
+    });
+    const scopedHttpFetch = (url, method, headers, body) => makeRpc((reqId) => {
+      const m = method || 'GET';
+      const h = JSON.stringify(headers || {});
+      const b = body || '';
+      if (native && native.httpFetchForAsync) native.httpFetchForAsync(reqId, pid, String(url || ''), m, h, b);
+      else native.httpFetchAsync(reqId, String(url || ''), m, h, b);
+    });
     const scopedShell = (cmd, useShizuku, timeoutMs) => makeRpc((reqId) => {
       if (native && native.shellExecForAsync) native.shellExecForAsync(reqId, pid, String(cmd || ''), !!useShizuku, Number(timeoutMs || 15000));
       else native.shellExecAsync(reqId, String(cmd || ''), false);
     });
     return Object.assign(api, {emit, applyTheme:applyThemeFromConfig, syncMapHole,
       getCard1Rect:CarOS.getCard1Rect, getTopBarRect:CarOS.getTopBarRect, theme:CarOS.theme,
-      system:CarOS.system, config:CarOS.config, kv:CarOS.kv, byd:scopedByd, privilege:scopedPriv,
-      music:CarOS.music, pip:CarOS.pip, speech:CarOS.speech, llmChat:CarOS.llmChat,
-      webSearch:CarOS.webSearch, httpFetch:CarOS.httpFetch, shellExec:scopedShell,
+      system:CarOS.system, config:scopedConfig, kv:CarOS.kv, byd:scopedByd, privilege:scopedPriv,
+      music:CarOS.music, pip:CarOS.pip, speech:CarOS.speech, llmChat:scopedLlmChat,
+      webSearch:scopedWebSearch, httpFetch:scopedHttpFetch, shellExec:scopedShell,
       listApps:CarOS.listApps, launchApp:CarOS.launchApp, getLocation:CarOS.getLocation,
       plugins:scopedPlugins, studio:CarOS.studio, getAiTools:CarOS.getAiTools, invokeAiTool:CarOS.invokeAiTool});
   }

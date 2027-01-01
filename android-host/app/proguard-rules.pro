@@ -15,6 +15,11 @@
     *;
 }
 
+# 保留本机 ADB AndroidKeyStore RSA 挑战签名桥接接口与实现（由 Rust JNI 反射调用 signDigestInfo / getEnrollPublicKey）
+-keep class cc.dicore.caros.adb.** {
+    *;
+}
+
 # 保留 Rust JNI 唯一绑定门面类及其所有 native 静态方法签名
 -keep class cc.dicore.caros.ffi.RustCoreBridge {
     *;

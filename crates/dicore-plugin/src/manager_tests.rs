@@ -3,6 +3,7 @@
 use std::env;
 use std::fs;
 
+use dicore_protocol::{BydFeatureId, ControlCommand, DiCoreError, FORBIDDEN_FEATURE_BRAKE_TORQUE};
 use serde_json::json;
 
 use crate::backup::MAX_BACKUPS_PER_PLUGIN;
@@ -10,7 +11,7 @@ use crate::capability::CapabilityDomain;
 use crate::diagnostics::StudioDiagnostics;
 use crate::gateway::CapabilityGateway;
 use crate::manager::PluginManager;
-use crate::manifest::BUILTIN_CORE_PLUGIN_IDS;
+use crate::manifest::{BUILTIN_CORE_PLUGIN_IDS, TRUSTED_DASHBOARD_SUBJECT_ID};
 
 #[test]
 fn test_l1_14_builtin_plugins_default_permissions_and_third_party_isolation() {
@@ -53,6 +54,21 @@ fn test_l1_14_builtin_plugins_default_permissions_and_third_party_isolation() {
     ];
     assert!(gw.is_domain_granted("user-weather", false, &[], CapabilityDomain::BydRead));
     assert!(!gw.is_domain_granted("user-weather", false, &[], CapabilityDomain::BydWrite));
+    assert!(
+        !gw.is_domain_granted("user-weather", false, &[], CapabilityDomain::NetAccess),
+        "未声明 net.access 的第三方插件严禁默认获授联网与大模型访问权"
+    );
+    assert!(gw.is_domain_granted(
+        "user-weather",
+        false,
+        &["net.access".to_string()],
+        CapabilityDomain::NetAccess
+    ));
+    assert!(
+        !gw.is_domain_granted("", false, &[], CapabilityDomain::NetAccess)
+            && !gw.is_domain_granted("   ", false, &[], CapabilityDomain::NetAccess),
+        "空主体匿名调用严禁获授 net.access 能力域"
+    );
     assert!(gw.is_domain_granted(
         "user-weather",
         false,
@@ -269,4 +285,97 @@ fn test_l1_plugin_permissions_memory_cache_and_invalidation_consistency() {
     assert_eq!(mgr.cached_permissions_count(), 0);
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_l1_trusted_dashboard_subject_minimal_capability_and_empty_caller_isolation() {
+    let mut gw = CapabilityGateway::with_builtin_cards();
+
+    // 1. 桌面显式受信主体 `__dashboard__` 默认仅获授最小必要四域，绝不默认持有 sys.control / sys.shell / plugin.manage
+    for allowed in [
+        CapabilityDomain::BydRead,
+        CapabilityDomain::BydWrite,
+        CapabilityDomain::CarProvider,
+        CapabilityDomain::NetAccess,
+    ] {
+        assert!(
+            gw.is_domain_granted(TRUSTED_DASHBOARD_SUBJECT_ID, false, &[], allowed),
+            "__dashboard__ 必须获授 {}",
+            allowed.as_str()
+        );
+    }
+    for denied in [
+        CapabilityDomain::SysControl,
+        CapabilityDomain::SysShell,
+        CapabilityDomain::PluginManage,
+    ] {
+        assert!(
+            !gw.is_domain_granted(TRUSTED_DASHBOARD_SUBJECT_ID, false, &[], denied),
+            "__dashboard__ 绝不能默认持有高危域 {}",
+            denied.as_str()
+        );
+    }
+
+    // 2. describe_plugin_json 与 authorize 契约完全一致，且底盘禁写防火墙依然 100% 硬拦截
+    let desc = gw.describe_plugin_json(TRUSTED_DASHBOARD_SUBJECT_ID, false, &[], &json!({}));
+    assert_eq!(
+        desc.get("granted"),
+        Some(&json!([
+            "byd.read",
+            "byd.write",
+            "car.provider",
+            "net.access"
+        ]))
+    );
+    assert_eq!(
+        gw.authorize(
+            TRUSTED_DASHBOARD_SUBJECT_ID,
+            &ControlCommand::WriteBydFeature {
+                feature_code: BydFeatureId::AcFanLevel.code(),
+                target_value: 2,
+            }
+        ),
+        Ok(CapabilityDomain::BydWrite)
+    );
+    assert!(matches!(
+        gw.authorize(
+            TRUSTED_DASHBOARD_SUBJECT_ID,
+            &ControlCommand::WriteBydFeature {
+                feature_code: FORBIDDEN_FEATURE_BRAKE_TORQUE,
+                target_value: 1,
+            }
+        ),
+        Err(DiCoreError::UnsafeFeatureBlocked { .. })
+    ));
+    assert!(matches!(
+        gw.authorize(
+            TRUSTED_DASHBOARD_SUBJECT_ID,
+            &ControlCommand::RunPrivilegedDiag {
+                subcommand: "adb.ping".to_string(),
+            }
+        ),
+        Err(DiCoreError::PermissionDenied { .. })
+    ));
+
+    // 3. 空主体 `""` 严格只读，绝不能获得 `byd.write`
+    assert!(gw.is_domain_granted("", false, &[], CapabilityDomain::BydRead));
+    assert!(!gw.is_domain_granted("", false, &[], CapabilityDomain::BydWrite));
+    assert!(!gw.is_domain_granted("   ", false, &[], CapabilityDomain::BydWrite));
+
+    // 4. 在网关层对 `__dashboard__` 显式配置 deny 覆盖后，可立即吊销其 `byd.write`
+    assert!(gw
+        .set_override(
+            TRUSTED_DASHBOARD_SUBJECT_ID,
+            "byd.write",
+            "deny",
+            false,
+            &[]
+        )
+        .is_ok());
+    assert!(!gw.is_domain_granted(
+        TRUSTED_DASHBOARD_SUBJECT_ID,
+        false,
+        &[],
+        CapabilityDomain::BydWrite
+    ));
 }

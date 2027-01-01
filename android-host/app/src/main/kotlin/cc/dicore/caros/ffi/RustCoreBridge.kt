@@ -1,5 +1,7 @@
 package cc.dicore.caros.ffi
 
+import cc.dicore.caros.adb.AdbChallengeSigner
+import cc.dicore.caros.adb.AndroidKeyStoreAdbSigner
 import org.json.JSONObject
 
 /**
@@ -144,10 +146,9 @@ object RustCoreBridge {
         if (isNativeLoaded) {
             return nativeExecuteBydActionFor(pluginId, action, paramsJson, isRealCar)
         }
-        if (pluginId.isNotBlank() && pluginId != "__dashboard__") {
-            val chk = JSONObject(JvmFallbackState.checkDomain(pluginId, "byd.write"))
-            if (!chk.optBoolean("ok", false)) return chk.toString()
-        }
+        val caller = pluginId.trim()
+        val chk = JSONObject(JvmFallbackState.checkDomain(caller, "byd.write"))
+        if (!chk.optBoolean("ok", false)) return chk.toString()
         val params = runCatching { JSONObject(paramsJson) }.getOrNull() ?: JSONObject()
         when (action) {
             "ac_temp" -> JvmFallbackState.applySimOp("set", "acTemp", params.optInt("value", 24).toString())
@@ -171,10 +172,8 @@ object RustCoreBridge {
             return nativeBydReadFor(pluginId, device, fidOrKey)
         }
         val caller = pluginId.trim()
-        if (caller.isNotEmpty() && caller != "__dashboard__") {
-            val chk = JSONObject(JvmFallbackState.checkDomain(caller, "byd.read"))
-            if (!chk.optBoolean("ok", false)) return chk.toString()
-        }
+        val chk = JSONObject(JvmFallbackState.checkDomain(caller, "byd.read"))
+        if (!chk.optBoolean("ok", false)) return chk.toString()
         val fid = JvmFallbackState.resolveFid(fidOrKey)
             ?: return JSONObject()
                 .put("device", device)
@@ -200,10 +199,8 @@ object RustCoreBridge {
             return nativeBydWriteFor(pluginId, device, fidOrKey, value)
         }
         val caller = pluginId.trim()
-        if (caller.isNotEmpty() && caller != "__dashboard__") {
-            val chk = JSONObject(JvmFallbackState.checkDomain(caller, "byd.write"))
-            if (!chk.optBoolean("ok", false)) return chk.toString()
-        }
+        val chk = JSONObject(JvmFallbackState.checkDomain(caller, "byd.write"))
+        if (!chk.optBoolean("ok", false)) return chk.toString()
         val fid = JvmFallbackState.resolveFid(fidOrKey)
             ?: return JSONObject()
                 .put("device", device)
@@ -379,15 +376,14 @@ object RustCoreBridge {
         if (isNativeLoaded) {
             nativePrivilegeStatus(pluginId, privilegeCoreJson)
         } else {
-            JSONObject().put("ok", true).put("id", pluginId).put("pluginId", pluginId)
-                .put("builtin", pluginId.startsWith("core-")).toString()
+            JvmFallbackState.privilegeStatus(pluginId, privilegeCoreJson)
         }
 
     fun privilegeMatrix(callerPluginId: String, privilegeCoreJson: String = "{}"): String =
         if (isNativeLoaded) {
             nativePrivilegeMatrix(callerPluginId, privilegeCoreJson)
         } else {
-            """{"ok":true,"schema":[],"plugins":[]}"""
+            JvmFallbackState.privilegeMatrix(callerPluginId, privilegeCoreJson)
         }
 
     fun setPluginPermission(
@@ -398,7 +394,7 @@ object RustCoreBridge {
     ): String = if (isNativeLoaded) {
         nativeSetPluginPermission(callerPluginId, targetPluginId, perm, mode)
     } else {
-        """{"ok":true,"id":"$targetPluginId","permission":"$perm","mode":"$mode","granted":true}"""
+        JvmFallbackState.setPluginPermission(callerPluginId, targetPluginId, perm, mode)
     }
 
     fun reportPluginDiagnostics(
@@ -477,22 +473,37 @@ object RustCoreBridge {
     fun probeLocalAdb(addr: String = "127.0.0.1:5555", timeoutMs: Int = 350): Boolean =
         if (isNativeLoaded) nativeProbeLocalAdb(addr, timeoutMs) else false
 
-    fun execLocalAdb(command: String, timeoutMs: Int = 10000, addr: String = "127.0.0.1:5555"): String =
-        if (isNativeLoaded) nativeExecLocalAdb(addr, command, timeoutMs)
-        else """{"ok":false,"mode":"local_adb","exitCode":-1,"output":"native library not loaded"}"""
+    fun execLocalAdb(
+        command: String,
+        timeoutMs: Int = 10000,
+        addr: String = "127.0.0.1:5555",
+        allowEnroll: Boolean = false,
+        signer: AdbChallengeSigner = AndroidKeyStoreAdbSigner
+    ): String = if (isNativeLoaded) {
+        nativeExecLocalAdb(addr, command, timeoutMs, allowEnroll, signer)
+    } else {
+        """{"ok":false,"mode":"local_adb","exitCode":-1,"error":"native library not loaded","output":""}"""
+    }
 
     fun getOneClickAuthorizeScript(): String = if (isNativeLoaded) {
         nativeGetOneClickAuthorizeScript()
     } else {
-        "pm grant cc.dicore.caros android.permission.RECORD_AUDIO 2>/dev/null; echo AUTH_DONE"
+        "rc=0; pm grant cc.dicore.caros android.permission.RECORD_AUDIO || rc=\$?; " +
+            "appops set cc.dicore.caros SYSTEM_ALERT_WINDOW allow || rc=\$?; " +
+            "settings put secure accessibility_enabled 1 || rc=\$?; " +
+            "if [ \"\$rc\" -eq 0 ]; then echo AUTH_DONE; else echo \"AUTH_FAILED:\$rc\" >&2; exit \"\$rc\"; fi"
     }
 
     fun getToggleWirelessAdbScript(enable: Boolean): String = if (isNativeLoaded) {
         nativeGetToggleWirelessAdbScript(enable)
     } else if (enable) {
-        "setprop service.adb.tcp.port 5555; stop adbd; start adbd; echo ADB_ON"
+        "rc=0; settings put global adb_enabled 1 || rc=\$?; setprop service.adb.tcp.port 5555 || rc=\$?; " +
+            "if [ \"\$rc\" -eq 0 ]; then (stop adbd; start adbd) >/dev/null 2>&1 & echo ADB_ON; " +
+            "else echo \"ADB_TOGGLE_FAILED:\$rc\" >&2; exit \"\$rc\"; fi"
     } else {
-        "setprop service.adb.tcp.port -1; stop adbd; start adbd; echo ADB_OFF"
+        "rc=0; setprop service.adb.tcp.port -1 || rc=\$?; " +
+            "if [ \"\$rc\" -eq 0 ]; then (stop adbd; start adbd) >/dev/null 2>&1 & echo ADB_OFF; " +
+            "else echo \"ADB_TOGGLE_FAILED:\$rc\" >&2; exit \"\$rc\"; fi"
     }
 
     // ==================== JNI Native 外部符号声明 ====================
@@ -554,7 +565,13 @@ object RustCoreBridge {
     @JvmStatic private external fun nativeStudioCredentials(): String
 
     @JvmStatic private external fun nativeProbeLocalAdb(addr: String, timeoutMs: Int): Boolean
-    @JvmStatic private external fun nativeExecLocalAdb(addr: String, command: String, timeoutMs: Int): String
+    @JvmStatic private external fun nativeExecLocalAdb(
+        addr: String,
+        command: String,
+        timeoutMs: Int,
+        allowEnroll: Boolean,
+        signer: AdbChallengeSigner
+    ): String
     @JvmStatic private external fun nativeGetOneClickAuthorizeScript(): String
     @JvmStatic private external fun nativeGetToggleWirelessAdbScript(enable: Boolean): String
 }

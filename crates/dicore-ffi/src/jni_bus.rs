@@ -357,16 +357,15 @@ pub(crate) fn execute_byd_action_in_runtime(
     params: &Value,
     is_real_car: bool,
 ) -> Result<Value, DiCoreError> {
+    // 彻底消除字符串旁路：桌面受信主体（`__dashboard__`）、空主体与所有插件一律统一经 CapabilityGateway 鉴权
     let trimmed = caller.trim();
-    if !trimmed.is_empty() && trimmed != "__dashboard__" {
-        let declared = declared_perms_of(rt, trimmed);
-        let builtin = is_bundled_core_plugin(trimmed);
-        if !rt
-            .gateway
-            .is_domain_granted(trimmed, builtin, &declared, CapabilityDomain::BydWrite)
-        {
-            return Ok(rt.gateway.denied_json(trimmed, CapabilityDomain::BydWrite));
-        }
+    let declared = declared_perms_of(rt, trimmed);
+    let builtin = is_bundled_core_plugin(trimmed);
+    if !rt
+        .gateway
+        .is_domain_granted(trimmed, builtin, &declared, CapabilityDomain::BydWrite)
+    {
+        return Ok(rt.gateway.denied_json(trimmed, CapabilityDomain::BydWrite));
     }
     let result = execute_quick_action(&mut rt.sim_car, action, params, is_real_car);
     serde_json::to_value(result).map_err(|e| DiCoreError::InvalidPayload {
@@ -407,16 +406,15 @@ pub(crate) fn check_byd_read_in_runtime(
     dev: &str,
     fk: &str,
 ) -> Value {
+    // 统一走 CapabilityGateway 执行 `byd.read` 能力域校验，禁止依赖字符串旁路
     let trimmed = caller.trim();
-    if !trimmed.is_empty() && trimmed != "__dashboard__" {
-        let declared = declared_perms_of(rt, trimmed);
-        let builtin = is_bundled_core_plugin(trimmed);
-        if !rt
-            .gateway
-            .is_domain_granted(trimmed, builtin, &declared, CapabilityDomain::BydRead)
-        {
-            return rt.gateway.denied_json(trimmed, CapabilityDomain::BydRead);
-        }
+    let declared = declared_perms_of(rt, trimmed);
+    let builtin = is_bundled_core_plugin(trimmed);
+    if !rt
+        .gateway
+        .is_domain_granted(trimmed, builtin, &declared, CapabilityDomain::BydRead)
+    {
+        return rt.gateway.denied_json(trimmed, CapabilityDomain::BydRead);
     }
     let Some(fid) = rt.feature_index.resolve_id(fk) else {
         return json!({
@@ -447,16 +445,15 @@ pub(crate) fn check_byd_write_in_runtime(
     fk: &str,
     value: i32,
 ) -> Value {
+    // 统一走 CapabilityGateway 执行 `byd.write` 能力域校验，禁止依赖字符串旁路
     let trimmed = caller.trim();
-    if !trimmed.is_empty() && trimmed != "__dashboard__" {
-        let declared = declared_perms_of(rt, trimmed);
-        let builtin = is_bundled_core_plugin(trimmed);
-        if !rt
-            .gateway
-            .is_domain_granted(trimmed, builtin, &declared, CapabilityDomain::BydWrite)
-        {
-            return rt.gateway.denied_json(trimmed, CapabilityDomain::BydWrite);
-        }
+    let declared = declared_perms_of(rt, trimmed);
+    let builtin = is_bundled_core_plugin(trimmed);
+    if !rt
+        .gateway
+        .is_domain_granted(trimmed, builtin, &declared, CapabilityDomain::BydWrite)
+    {
+        return rt.gateway.denied_json(trimmed, CapabilityDomain::BydWrite);
     }
     let Some(fid) = rt.feature_index.resolve_id(fk) else {
         return json!({

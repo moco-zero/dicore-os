@@ -328,6 +328,16 @@ def audit_single_apk(
 
     # 3. aapt2 xmltree + AXML 二进制字符串池 + 原始字节流三重 AndroidManifest.xml 校验
     xmltree = dump_manifest_xmltree(aapt2, apk_path)
+    cleartext_match = re.search(r"usesCleartextTraffic[^\n]*=(.+)", xmltree)
+    if not cleartext_match:
+        raise RuntimeError(
+            f"[{apk_name}] AndroidManifest.xml 必须显式声明 android:usesCleartextTraffic=\"false\""
+        )
+    cleartext_val = cleartext_match.group(1).strip().lower()
+    if "0xffffffff" in cleartext_val or cleartext_val.endswith("true"):
+        raise RuntimeError(
+            f"[严重违规] {apk_name} 仍开启明文 HTTP 流量 (usesCleartextTraffic={cleartext_val})！"
+        )
 
     so_metrics: dict[str, tuple[int, int]] = {}
     wallpaper_count = 0

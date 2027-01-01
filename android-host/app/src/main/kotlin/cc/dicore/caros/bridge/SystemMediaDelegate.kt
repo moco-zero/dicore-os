@@ -193,10 +193,10 @@ class SystemMediaDelegate(
             isBydDirect = isBydDirectProvider()
         )
 
-    /** 执行一键特权自授权并附带最新 `status` 回传前端。 */
+    /** 执行一键特权自授权（交互态允许首次密钥注册 `allowEnroll = true`）并附带最新 `status` 回传前端。 */
     fun oneClickAuthorize(reqId: String) {
         val script = RustCoreBridge.getOneClickAuthorizeScript()
-        val result = execShellInternal(script, usePrivileged = true, timeoutMs = 10_000)
+        val result = execShellInternal(script, usePrivileged = true, timeoutMs = 10_000, allowEnroll = true)
         runCatching { result.put("status", JSONObject(getSystemStatusJson())) }
         val ok = result.optBoolean("ok", false)
         emitter.dispatchRpcResult(reqId, ok = ok, data = result, error = result.optString("error", "").ifEmpty { null })
@@ -267,10 +267,17 @@ class SystemMediaDelegate(
         emitter.dispatchRpcResult(reqId, ok = res.optBoolean("ok", false), data = res, error = res.optString("error", "").ifEmpty { null })
     }
 
-    private fun execShellInternal(cmd: String, usePrivileged: Boolean, timeoutMs: Int): JSONObject {
+    private fun execShellInternal(
+        cmd: String,
+        usePrivileged: Boolean,
+        timeoutMs: Int,
+        allowEnroll: Boolean = false
+    ): JSONObject {
         if (cmd.isBlank()) return JSONObject().put("ok", false).put("error", "命令不能为空")
         if (usePrivileged && RustCoreBridge.probeLocalAdb()) {
-            val adbOut = runCatching { JSONObject(RustCoreBridge.execLocalAdb(cmd, timeoutMs)) }.getOrNull()
+            val adbOut = runCatching {
+                JSONObject(RustCoreBridge.execLocalAdb(cmd, timeoutMs, allowEnroll = allowEnroll))
+            }.getOrNull()
             if (adbOut != null && adbOut.has("exitCode")) return adbOut
         }
         return try {
