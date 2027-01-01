@@ -74,3 +74,120 @@ impl PluginManifest {
         Ok(manifest)
     }
 }
+
+/// 全部 14 个原版核心内置插件标准 ID 清单。
+pub const BUILTIN_CORE_PLUGIN_IDS: [&str; 14] = [
+    "core-ai-voice",
+    "core-energy-trip",
+    "core-music-card",
+    "core-quick-seats",
+    "core-settings-studio",
+    "core-soc-card",
+    "core-speed-rpm",
+    "core-steering-keys",
+    "core-time-weather",
+    "core-top-bar",
+    "core-trip-reports",
+    "core-tyre-compass",
+    "core-virtual-navbar",
+    "core-wiper-linkage",
+];
+
+/// 判断指定插件 ID 是否属于随 APK 打包的 14 个核心内置插件。
+pub fn is_bundled_core_plugin(id: &str) -> bool {
+    BUILTIN_CORE_PLUGIN_IDS.contains(&id.trim())
+}
+
+/// 严格清洗并校验插件目录/快照 ID（仅允许 `[A-Za-z0-9_-][A-Za-z0-9._-]*`，严禁路径穿越）。
+pub fn sanitize_plugin_id(raw: &str) -> Result<String, DiCoreError> {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 120 || s.contains("..") {
+        return Err(DiCoreError::InvalidPayload {
+            reason: format!("非法插件或快照标识: '{raw}'"),
+        });
+    }
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return Err(DiCoreError::InvalidPayload {
+            reason: "插件标识不能为空".to_string(),
+        });
+    };
+    if !(first.is_ascii_alphanumeric() || first == '_' || first == '-') {
+        return Err(DiCoreError::InvalidPayload {
+            reason: format!("插件标识首字符非法: '{s}'"),
+        });
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')) {
+        return Err(DiCoreError::InvalidPayload {
+            reason: format!("插件标识包含非法字符: '{s}'"),
+        });
+    }
+    Ok(s.to_string())
+}
+
+/// 校验插件内部单层平坦文件名（拒绝空字符串、`..`、`/`、`\`）。
+pub fn validate_flat_plugin_filename(raw: &str) -> Result<String, DiCoreError> {
+    let name = raw.trim();
+    if name.is_empty()
+        || name.len() > 120
+        || name == "."
+        || name.contains("..")
+        || name.contains('/')
+        || name.contains('\\')
+    {
+        return Err(DiCoreError::InvalidPayload {
+            reason: format!("非法插件文件名(禁止子目录或路径穿越): '{raw}'"),
+        });
+    }
+    Ok(name.to_string())
+}
+
+/// 1:1 对齐原版 `assets/builtin_plugins/*/manifest.json` 的运行时清单模型。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeManifest {
+    /// 插件目录同名唯一 ID（如 `"core-music-card"`）。
+    pub id: String,
+    /// 插件展示名称。
+    #[serde(default)]
+    pub name: String,
+    /// 插件版本号（默认 `"1.0.0"`）。
+    #[serde(default = "default_runtime_version")]
+    pub version: String,
+    /// 挂载槽位（如 `"top-bar"`, `"right-music"`, `"bottom-1"`, `"overlay"`, `"background"`）。
+    #[serde(default = "default_runtime_slot")]
+    pub slot: String,
+    /// 是否启用挂载。
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// 是否标记为内置插件。
+    #[serde(default)]
+    pub builtin: bool,
+    /// 入口 JS 文件名（默认 `"plugin.js"`）。
+    #[serde(default = "default_entry_js")]
+    pub entry: String,
+    /// 可选 CSS 样式文件名。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub style: Option<String>,
+    /// 插件功能简介。
+    #[serde(default)]
+    pub description: String,
+    /// 第三方插件可选声明申请的能力域数组。
+    #[serde(default)]
+    pub permissions: Vec<String>,
+}
+
+fn default_runtime_version() -> String {
+    "1.0.0".to_string()
+}
+
+fn default_runtime_slot() -> String {
+    "extra-cards".to_string()
+}
+
+fn default_entry_js() -> String {
+    "plugin.js".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}

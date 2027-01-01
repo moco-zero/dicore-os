@@ -1,15 +1,29 @@
-//! `dicore-plugin`：7 域细粒度插件能力权限网关（Capability Broker）门面。
+//! `dicore-plugin`：7 域细粒度插件能力权限网关、热重载插件文件/快照回滚管理器与挂载诊断门面。
 //!
-//! 本文件严格遵循极简门面（Facade-Only）原则，仅包含子模块声明与对外公共类型重导出。
+//! 严格遵循极简门面（Facade-Only）架构规范：本文件仅做子模块声明与对外重导出，严禁编写业务逻辑或单元测试。
 
 #![deny(clippy::unwrap_used)]
-#![cfg_attr(not(test), deny(clippy::expect_used))]
 
+pub mod backup;
 pub mod capability;
+pub mod diagnostics;
 pub mod gateway;
+pub mod manager;
 pub mod manifest;
 
+pub use backup::{
+    count_snapshots, create_backup_snapshot, list_flat_files, list_snapshots_json,
+    rollback_snapshot, write_text_atomic, MAX_BACKUPS_PER_PLUGIN,
+};
 pub use capability::{required_domain_for_command, CapabilityDomain, ALL_CAPABILITY_DOMAINS};
+pub use diagnostics::{
+    ConsoleLogEntry, PluginErrorEntry, PluginMountRecord, StudioDiagnostics, MAX_CONSOLE_ENTRIES,
+    MAX_ERROR_ENTRIES,
+};
 pub use dicore_protocol::DICORE_PROTOCOL_VERSION;
 pub use gateway::CapabilityGateway;
-pub use manifest::PluginManifest;
+pub use manager::PluginManager;
+pub use manifest::{
+    is_bundled_core_plugin, sanitize_plugin_id, validate_flat_plugin_filename, PluginManifest,
+    RuntimeManifest, BUILTIN_CORE_PLUGIN_IDS,
+};
