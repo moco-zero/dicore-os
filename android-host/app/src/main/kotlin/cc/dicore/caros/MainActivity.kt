@@ -20,6 +20,7 @@ import cc.dicore.caros.ffi.RustCoreBridge
 import cc.dicore.caros.hardware.BridgeOperatingMode
 import cc.dicore.caros.hardware.BydRawBridge
 import cc.dicore.caros.pip.PipDisplayHost
+import cc.dicore.caros.service.CarAccessibilityService
 import cc.dicore.caros.service.MediaNotificationService
 import cc.dicore.caros.ui.CarDashboardWebView
 import cc.dicore.caros.ui.StudioWindow
@@ -208,6 +209,7 @@ class MainActivity : Activity(), HostEventEmitter {
     override fun onResume() {
         super.onResume()
         activeRef = WeakReference(this)
+        CarAccessibilityService.notifyHostResumed(packageName)
         applyImmersiveSystemUi()
         dispatchEventToJs("host.resumed", "{}")
         dispatchEventToJs("music.state", MediaNotificationService.latestMusicStateJson())
@@ -238,7 +240,8 @@ class MainActivity : Activity(), HostEventEmitter {
         super.onNewIntent(intent)
         setIntent(intent)
         val cats = intent?.categories.orEmpty()
-        if (Intent.CATEGORY_HOME in cats || "android.intent.category.HOME_ONLY" in cats) {
+        val fromIntercept = intent?.getBooleanExtra(CarAccessibilityService.EXTRA_FROM_HOME_INTERCEPT, false) == true
+        if (Intent.CATEGORY_HOME in cats || "android.intent.category.HOME_ONLY" in cats || fromIntercept) {
             if (studioWindow.isVisibleWindow()) studioWindow.hideStudio()
             dispatchEventToJs("nav.home", "{}")
         }
@@ -332,7 +335,9 @@ class MainActivity : Activity(), HostEventEmitter {
                 "home" -> dispatchEventToJs("nav.home", "{}")
                 "orientation" -> applyConfiguredOrientation()
                 "recent", "recents" -> {
-                    // 交由无障碍全局动作或系统手势处理
+                    if (!CarAccessibilityService.performRecents()) {
+                        showToast("请先开启「迪核无障碍服务」以呼出系统最近任务")
+                    }
                 }
             }
         }

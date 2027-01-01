@@ -65,7 +65,6 @@ internal object JvmFallbackState {
         kvMap["ui.virtual_navbar"] = "1"
         kvMap["ui.anim_on"] = "true"
         kvMap["nav.auto_pip"] = "true"
-        kvMap["nav.intercept_oem_home"] = "true"
         kvMap["car.energy_type"] = "hev"
         kvMap["car.ev_capacity"] = "18.3"
         kvMap["car.fuel_capacity"] = "48"

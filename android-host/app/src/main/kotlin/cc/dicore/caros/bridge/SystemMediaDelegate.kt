@@ -8,6 +8,7 @@ import android.media.AudioManager
 import android.os.Build
 import android.provider.Settings
 import android.view.KeyEvent
+import cc.dicore.caros.BuildConfig
 import cc.dicore.caros.ffi.RustCoreBridge
 import cc.dicore.caros.hardware.BridgeOperatingMode
 import cc.dicore.caros.hardware.BydRawBridge
@@ -27,7 +28,8 @@ class SystemMediaDelegate(
     private val context: Context,
     private val bydRawBridge: BydRawBridge,
     private val pipHostProvider: () -> PipDisplayHost?,
-    private val emitter: HostEventEmitter
+    private val emitter: HostEventEmitter,
+    private val isBydDirectProvider: () -> Boolean = { BuildConfig.BYD_DIRECT_INSTALL }
 ) {
 
     companion object {
@@ -38,6 +40,18 @@ class SystemMediaDelegate(
         private var logCollectPath: String = "/sdcard/Download/dicore_caros_log.txt"
 
         private fun isLogCollectingNow(): Boolean = logCollectProcess?.isAlive == true
+
+        /** 检查当前迪核无障碍服务是否已在系统设置中开启或处于活跃绑定态。 */
+        fun isAccessibilityServiceEnabled(context: Context): Boolean {
+            val pkg = context.packageName
+            val accServices = runCatching {
+                Settings.Secure.getString(context.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
+            }.getOrNull()
+            if (accServices != null) {
+                return accServices.contains("$pkg/") || accServices.contains(pkg)
+            }
+            return CarAccessibilityService.isConnected()
+        }
     }
 
     /**
@@ -45,10 +59,7 @@ class SystemMediaDelegate(
      */
     fun getSystemStatusJson(): String {
         val pkg = context.packageName
-        val accServices = runCatching {
-            Settings.Secure.getString(context.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
-        }.getOrNull().orEmpty()
-        val accEnabled = accServices.contains("$pkg/") || accServices.contains(pkg)
+        val accEnabled = isAccessibilityServiceEnabled(context)
 
         val nlServices = runCatching {
             Settings.Secure.getString(context.contentResolver, "enabled_notification_listeners")
@@ -63,7 +74,13 @@ class SystemMediaDelegate(
             runCatching { Settings.System.canWrite(context) }.getOrDefault(false)
         } else true
 
-        val (isDefaultHome, curHomePkg) = resolveCurrentDefaultLauncher(pkg)
+        val (sysDefaultHome, curHomePkg) = resolveCurrentDefaultLauncher(pkg)
+        // bydDirect 直装模式下无需 CATEGORY_HOME，基于「无障碍已开启 + nav.intercept_oem_home == true」零改前端映射默认桌面状态
+        val isDefaultHome = if (isBydDirectProvider()) {
+            accEnabled && RustCoreBridge.getKv("nav.intercept_oem_home", "false").equals("true", ignoreCase = true)
+        } else {
+            sysDefaultHome
+        }
         val adbGlobalFlag = runCatching {
             Settings.Global.getInt(context.contentResolver, Settings.Global.ADB_ENABLED, 0)
         }.getOrDefault(0)
@@ -169,7 +186,12 @@ class SystemMediaDelegate(
 
     /** 打开 16+ 项系统设置或车机原生页面（对应 `CarOSNative.openSystemPage(page)`）。 */
     fun openSystemPage(page: String): Boolean =
-        SystemPageRouter.openSystemPage(context, page, emitter)
+        SystemPageRouter.openSystemPage(
+            context = context,
+            rawPage = page,
+            emitter = emitter,
+            isBydDirect = isBydDirectProvider()
+        )
 
     /** 执行一键特权自授权并附带最新 `status` 回传前端。 */
     fun oneClickAuthorize(reqId: String) {

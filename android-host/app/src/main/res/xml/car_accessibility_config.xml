@@ -1,10 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 方控按键无障碍服务最小权限配置（仅监听硬件按键事件，不读取屏幕隐私文本） -->
+<!--
+  比亚迪车机方控实体按键捕获与原车主页键无障碍秒级接管配置：
+  仅监听窗口顶层切换事件（typeWindowStateChanged）与物理按键事件（flagRequestFilterKeyEvents），
+  严禁开启 canRetrieveWindowContent，确保 100% 零读屏、零屏幕隐私文本采集。
+-->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
-    android:accessibilityEventTypes="typeAllMask"
+    android:accessibilityEventTypes="typeWindowStateChanged"
     android:accessibilityFeedbackType="feedbackGeneric"
-    android:accessibilityFlags="flagRequestFilterKeyEvents"
+    android:accessibilityFlags="flagDefault|flagRequestFilterKeyEvents"
     android:canRequestFilterKeyEvents="true"
     android:canRetrieveWindowContent="false"
     android:description="@string/accessibility_desc"
-    android:notificationTimeout="50" />
+    android:notificationTimeout="80" />

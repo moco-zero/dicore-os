@@ -19,7 +19,6 @@ const BUILTIN_KV_DEFAULTS: &[(&str, &str)] = &[
     ("ui.compact_controls", "false"),
     ("launcher.boot", "false"),
     ("nav.auto_pip", "true"),
-    ("nav.intercept_oem_home", "true"),
     ("car.energy_type", "hev"),
     ("car.ev_capacity", "18.3"),
     ("car.fuel_capacity", "48"),

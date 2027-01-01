@@ -9,7 +9,10 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.widget.Toast
+import cc.dicore.caros.BuildConfig
 import cc.dicore.caros.MainActivity
+import cc.dicore.caros.ffi.RustCoreBridge
 import cc.dicore.caros.service.CarAccessibilityService
 
 /**
@@ -33,18 +36,34 @@ object SystemPageRouter {
 
     /**
      * 按页面代号路由打开系统设置、比亚迪原生车机设置、RoleManager 默认桌面弹窗或原车 OEM 桌面。
+     *
+     * 在 `bydDirect` 比亚迪车机免拦截直装模式下，`default_home` 与 `reset_home` 自动切换无障碍原车主页键接管开关，
+     * 并推送 `"host.resumed"` 事件使前端设置页零改动实时刷新「已设为默认桌面 / 未设为默认桌面」徽标。
      */
     fun openSystemPage(
         context: Context,
         rawPage: String,
         emitter: HostEventEmitter? = null,
-        activeActivityProvider: () -> Activity? = { MainActivity.getActiveActivity() }
+        activeActivityProvider: () -> Activity? = { MainActivity.getActiveActivity() },
+        isBydDirect: Boolean = BuildConfig.BYD_DIRECT_INSTALL
     ): Boolean {
         val page = rawPage.trim().lowercase()
         return try {
             when (page) {
-                "default_home" -> openDefaultHomeRoleOrSettings(context, activeActivityProvider())
-                "reset_home" -> launchSafeOrStart(context, Intent(Settings.ACTION_HOME_SETTINGS))
+                "default_home" -> {
+                    if (isBydDirect) {
+                        handleBydDirectSetDefaultHome(context, emitter)
+                    } else {
+                        openDefaultHomeRoleOrSettings(context, activeActivityProvider())
+                    }
+                }
+                "reset_home" -> {
+                    if (isBydDirect) {
+                        handleBydDirectResetDefaultHome(context, emitter)
+                    } else {
+                        launchSafeOrStart(context, Intent(Settings.ACTION_HOME_SETTINGS))
+                    }
+                }
                 "vehicle_read_access" -> {
                     emitter?.showToast("可在「车机权限与工具」开启无线 ADB 或一键授权以激活 UID 2000 全量读写")
                     true
@@ -108,6 +127,48 @@ object SystemPageRouter {
             }
         } catch (_: Throwable) {
             launchSafeOrStart(context, Intent(Settings.ACTION_SETTINGS))
+        }
+    }
+
+    private fun handleBydDirectSetDefaultHome(context: Context, emitter: HostEventEmitter?): Boolean {
+        RustCoreBridge.setKv("nav.intercept_oem_home", "true")
+        val accEnabled = SystemMediaDelegate.isAccessibilityServiceEnabled(context)
+        return if (accEnabled) {
+            notifyToast(context, emitter, "已开启车机主页键无障碍秒级接管")
+            dispatchHostResumedRefresh(emitter)
+            true
+        } else {
+            val opened = if (openBydAccessibilityDirect(context)) {
+                true
+            } else {
+                launchSafeOrStart(context, Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            }
+            notifyToast(context, emitter, "直装版：请开启「迪核无障碍服务」以接管原车主页键")
+            dispatchHostResumedRefresh(emitter)
+            opened || true
+        }
+    }
+
+    private fun handleBydDirectResetDefaultHome(context: Context, emitter: HostEventEmitter?): Boolean {
+        RustCoreBridge.setKv("nav.intercept_oem_home", "false")
+        notifyToast(context, emitter, "已关闭原车主页键接管")
+        dispatchHostResumedRefresh(emitter)
+        return true
+    }
+
+    private fun notifyToast(context: Context, emitter: HostEventEmitter?, message: String) {
+        if (emitter != null) {
+            emitter.showToast(message)
+        } else {
+            runCatching { Toast.makeText(context, message, Toast.LENGTH_SHORT).show() }
+        }
+    }
+
+    private fun dispatchHostResumedRefresh(emitter: HostEventEmitter?) {
+        val activeMain = MainActivity.getActiveActivity()
+        MainActivity.dispatchGlobalEvent("host.resumed", "{}")
+        if (emitter != null && emitter !== activeMain) {
+            emitter.dispatchEventToJs("host.resumed", "{}")
         }
     }
 
