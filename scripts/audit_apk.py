@@ -157,7 +157,7 @@ def main() -> int:
     src_apk = apks[0]
     dist_dir = repo_root / "dist"
     dist_dir.mkdir(parents=True, exist_ok=True)
-    target_apk_name = "cc.dicore.caros-v0.2.0-universal-release.apk"
+    target_apk_name = "cc.dicore.caros-v0.2.1-universal-release.apk"
     target_apk = dist_dir / target_apk_name
     shutil.copy2(src_apk, target_apk)
 
@@ -252,7 +252,7 @@ def main() -> int:
 
     report_md = "\n".join(
         [
-            "## DiCore (迪核 CarOS v2.0) L4 APK 产物静态审计报告",
+            "## DiCore (迪核 CarOS v2.0 / Release v0.2.1) L4 APK 产物静态审计报告",
             "",
             "| 审计维度 | 实测结果 | 红线门禁 | 状态 |",
             "| :--- | :--- | :--- | :--- |",

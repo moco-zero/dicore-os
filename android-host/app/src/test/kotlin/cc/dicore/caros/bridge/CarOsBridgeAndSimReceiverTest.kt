@@ -2,19 +2,31 @@ package cc.dicore.caros.bridge
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.content.pm.ApplicationInfo
+import android.content.pm.ResolveInfo
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
+import android.provider.Settings
+import android.util.Base64
 import cc.dicore.caros.debug.SimDebugReceiver
+import cc.dicore.caros.ffi.RustCoreBridge
 import cc.dicore.caros.hardware.BydRawBridge
 import cc.dicore.caros.ui.HoleRect
+import cc.dicore.caros.ui.StudioWindow
 import cc.dicore.caros.ui.TouchPassThroughController
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 
 /**
@@ -174,5 +186,168 @@ class CarOsBridgeAndSimReceiverTest {
         val afterReset = JSONObject(bridge.bydTelemetry())
         assertEquals(0, afterReset.optInt("speed"))
         assertEquals("P", afterReset.optString("gear"))
+    }
+
+    @Test
+    fun testSystemStatusFlatTopLevelFieldsAndListApps64x64Base64Icon() {
+        val context: Context = RuntimeEnvironment.getApplication()
+        val rawBridge = BydRawBridge(context)
+        rawBridge.initialize()
+        val emitter = RecordingEmitter()
+        val bridge = CarOSNativeBridge(context, rawBridge, { null }, emitter)
+
+        // 1. 校验 getSystemStatus() 顶层扁平字段与 core-settings-studio 1:1 对齐
+        Settings.Secure.putString(
+            context.contentResolver,
+            "enabled_notification_listeners",
+            "${context.packageName}/cc.dicore.caros.service.MediaNotificationService"
+        )
+        val sys = JSONObject(bridge.getSystemStatus())
+        assertTrue("开启通知监听后顶层 notificationEnabled 必须为 true", sys.getBoolean("notificationEnabled"))
+        assertTrue(sys.has("notificationBound"))
+        assertTrue(sys.has("accessibilityEnabled"))
+        assertTrue(sys.has("overlayEnabled"))
+        assertTrue(sys.has("writeSettingsEnabled"))
+        assertTrue(sys.has("currentHomePkg"))
+        assertTrue(sys.has("logCollecting"))
+        assertTrue("localIp 必须非空", sys.optString("localIp", "").isNotBlank())
+        assertTrue(sys.has("shizukuConnected"))
+        assertTrue(sys.has("localAdbReady"))
+        assertTrue(sys.has("uid2000Ready"))
+        assertEquals("App", sys.optString("privilegeChannel"))
+        assertTrue(sys.getBoolean("bydGenericReadReady"))
+        assertTrue(sys.getBoolean("bydGenericWriteReady"))
+        assertTrue("同时保留嵌套 privilegeCore 兼容", sys.optJSONObject("privilegeCore") != null)
+
+        // 2. 校验 listApps("") 返回带真实 64x64 PNG Base64 Data URL 的 icon 字段
+        AppCatalogHelper.clearIconCache()
+        val pm = context.packageManager
+        val shadowPm = Shadows.shadowOf(pm)
+        val demoPkg = "com.kugou.android.auto"
+        val appInfo = ApplicationInfo().apply {
+            packageName = demoPkg
+            name = "酷狗音乐车机版"
+        }
+        val actInfo = ActivityInfo().apply {
+            packageName = demoPkg
+            name = "$demoPkg.MainActivity"
+            applicationInfo = appInfo
+        }
+        val resolveInfo = ResolveInfo().apply {
+            activityInfo = actInfo
+        }
+        val launchIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        @Suppress("DEPRECATION")
+        shadowPm.addResolveInfoForIntent(launchIntent, resolveInfo)
+        shadowPm.setUnbadgedApplicationIcon(demoPkg, ColorDrawable(Color.parseColor("#1677FF")))
+
+        val apps = JSONArray(bridge.listApps("kugou"))
+        assertTrue("listApps 必须能检索到已注册启动应用", apps.length() >= 1)
+        val firstApp = apps.getJSONObject(0)
+        assertEquals(demoPkg, firstApp.getString("pkg"))
+        val iconDataUrl = firstApp.getString("icon")
+        assertTrue(
+            "应用图标必须为 data:image/png;base64, Data URL",
+            iconDataUrl.startsWith("data:image/png;base64,")
+        )
+        val pngBytes = Base64.decode(iconDataUrl.removePrefix("data:image/png;base64,"), Base64.DEFAULT)
+        val decodedBmp = BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size)
+        assertEquals(64, decodedBmp.width)
+        assertEquals(64, decodedBmp.height)
+
+        // 3. 校验 openSystemPage 16 项路由无异常且 byd_home/oem_home 绝不自我回环拉起 cc.dicore.caros
+        val shadowApp = Shadows.shadowOf(RuntimeEnvironment.getApplication())
+        for (page in listOf(
+            "wifi", "date", "accessibility", "notification", "overlay",
+            "write_settings", "default_home", "reset_home", "adb_settings",
+            "running_services", "settings", "vehicle_read_access", "oem_home", "byd_home"
+        )) {
+            assertTrue("openSystemPage('$page') 应成功处理", bridge.openSystemPage(page))
+        }
+        val lastStarted = shadowApp.nextStartedActivity
+        if (lastStarted != null) {
+            assertNotEquals("原车桌面跳转严禁自我回环至 cc.dicore.caros", context.packageName, lastStarted.`package`)
+        }
+    }
+
+    @Test
+    fun testStudioExecuteOpReturnsTopLevelHotReloadContractDirectly() {
+        val context: Context = RuntimeEnvironment.getApplication()
+        val rawBridge = BydRawBridge(context)
+        rawBridge.initialize()
+        PluginAssetUnpacker.ensureAllBuiltinsExtracted(context)
+
+        var simulatedHotReloadResponse = """{"ok":true,"id":"core-music-card"}"""
+        var hotReloadCallCount = 0
+        val studio = StudioWindow(
+            context = context,
+            touchController = TouchPassThroughController(),
+            networkDelegateProvider = { null },
+            hotReloadInvoker = { _, cb ->
+                hotReloadCallCount++
+                cb(simulatedHotReloadResponse)
+            }
+        )
+
+        val originalJs = RustCoreBridge.pluginRead("core-music-card", "plugin.js")
+        assertTrue(originalJs.isNotBlank())
+
+        // 1. 模拟写入存在语法错误的脚本触发前端自动熔断回滚：顶层必须直接返回 ok=false & rolledBack=true！
+        simulatedHotReloadResponse =
+            """{"ok":false,"id":"core-music-card","rolledBack":true,"error":"SyntaxError: Unexpected token"}"""
+        val saveRollbackRes = studio.executeStudioOp(
+            JSONObject()
+                .put("op", "save")
+                .put("id", "core-music-card")
+                .put("file", "plugin.js")
+                .put("original", originalJs)
+                .put("content", "$originalJs\n// broken edit")
+                .toString()
+        )
+        assertFalse("热重载熔断回滚时顶层 ok 必须为 false", saveRollbackRes.getBoolean("ok"))
+        assertTrue("顶层必须直接暴露 rolledBack=true", saveRollbackRes.getBoolean("rolledBack"))
+        assertEquals("SyntaxError: Unexpected token", saveRollbackRes.getString("error"))
+        assertFalse("严禁嵌套在 hotReload 子字段隐藏顶层失败状态", saveRollbackRes.has("hotReload"))
+        assertEquals(1, hotReloadCallCount)
+
+        // 2. 模拟乐观锁版本冲突（original 已过期）：不得触发热重载且直接返回顶层 ok=false
+        val staleRes = studio.executeStudioOp(
+            JSONObject()
+                .put("op", "save")
+                .put("id", "core-music-card")
+                .put("file", "plugin.js")
+                .put("original", "outdated_source")
+                .put("content", "new_source")
+                .toString()
+        )
+        assertFalse(staleRes.getBoolean("ok"))
+        assertEquals(1, hotReloadCallCount)
+
+        // 3. 模拟 toggle 停用插件：顶层直接返回 {ok:true, skipped:true}
+        simulatedHotReloadResponse = """{"ok":true,"id":"core-music-card","skipped":true}"""
+        val toggleRes = studio.executeStudioOp(
+            JSONObject()
+                .put("op", "toggle")
+                .put("id", "core-music-card")
+                .put("enabled", false)
+                .toString()
+        )
+        assertTrue(toggleRes.getBoolean("ok"))
+        assertTrue(toggleRes.getBoolean("skipped"))
+
+        // 4. 模拟回滚与删除自定义插件：顶层直接返回 {ok:true} 与 {ok:true, removed:true}
+        simulatedHotReloadResponse = """{"ok":true,"id":"core-music-card"}"""
+        val rbRes = studio.executeStudioOp(
+            JSONObject().put("op", "rollback").put("id", "core-music-card").toString()
+        )
+        assertTrue(rbRes.getBoolean("ok"))
+
+        RustCoreBridge.pluginWrite("user-temp-card", "manifest.json", """{"id":"user-temp-card"}""")
+        simulatedHotReloadResponse = """{"ok":true,"id":"user-temp-card","removed":true}"""
+        val delRes = studio.executeStudioOp(
+            JSONObject().put("op", "delete").put("id", "user-temp-card").toString()
+        )
+        assertTrue(delRes.getBoolean("ok"))
+        assertTrue(delRes.getBoolean("removed"))
     }
 }

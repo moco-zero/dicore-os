@@ -89,7 +89,7 @@ object AppCatalogHelper {
             val iconDrawable = runCatching { ri.loadIcon(pm) }.getOrNull()
                 ?: ai?.let { runCatching { pm.getApplicationIcon(it) }.getOrNull() }
             val label = labelOverride.takeUnless { it.isNullOrEmpty() }
-                ?: ai?.let { runCatching { pm.getApplicationLabel(it)?.toString()?.trim() }.getOrNull() }
+                ?: ai?.let { runCatching { pm.getApplicationLabel(it).toString().trim() }.getOrNull() }
                 ?: pkg
             if (kw.isNotEmpty() && !label.lowercase().contains(kw) && !pkg.lowercase().contains(kw)) {
                 continue
@@ -113,7 +113,7 @@ object AppCatalogHelper {
         kw: String,
         out: JSONArray
     ) {
-        val label = runCatching { pm.getApplicationLabel(ai)?.toString()?.trim() }.getOrNull()
+        val label = runCatching { pm.getApplicationLabel(ai).toString().trim() }.getOrNull()
             .takeUnless { it.isNullOrEmpty() } ?: pkg
         if (kw.isNotEmpty() && !label.lowercase().contains(kw) && !pkg.lowercase().contains(kw)) {
             return

@@ -17,8 +17,8 @@ android {
         applicationId = "cc.dicore.caros"
         minSdk = 24
         targetSdk = 34
-        versionCode = 200
-        versionName = "0.2.0"
+        versionCode = 201
+        versionName = "0.2.1"
 
         // 仅打包车机主流 64 位与 32 位 ARM 双架构动态库，严控含 12 主题高清壁纸的通用 APK 体积 <= 8.5 MB
         ndk {

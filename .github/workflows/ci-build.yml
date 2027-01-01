@@ -140,7 +140,7 @@ jobs:
         with:
           name: dicore-caros-release-apk
           path: |
-            dist/cc.dicore.caros-v0.2.0-universal-release.apk
+            dist/cc.dicore.caros-v0.2.1-universal-release.apk
             dist/SHA256SUMS.txt
             dist/audit-report.md
           if-no-files-found: error
@@ -153,6 +153,6 @@ jobs:
         with:
           body_path: dist/audit-report.md
           files: |
-            dist/cc.dicore.caros-v0.2.0-universal-release.apk
+            dist/cc.dicore.caros-v0.2.1-universal-release.apk
             dist/SHA256SUMS.txt
           generate_release_notes: true
