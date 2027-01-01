@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  DiCore（迪核桌面 / cc.dicore.caros）Android 极薄双层宿主清单配置
+  职责：声明车机 HOME 桌面启动器、悬浮灵动栏、方控无障碍服务、通知歌词监听与比亚迪车况只读/舒适域权限
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- 跨第三方应用显示全局悬浮灵动顶栏与底部常驻空调 Dock 所需悬浮窗权限 -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+
+    <!-- 比亚迪 DiLink 车机硬件特征总线常用只读与座舱舒适域权限声明（非比亚迪设备自动忽略并安全降级） -->
+    <uses-permission android:name="android.permission.BYDAUTO_SPEED_COMMON" />
+    <uses-permission android:name="android.permission.BYDAUTO_BODYWORK_COMMON" />
+    <uses-permission android:name="android.permission.BYDAUTO_AC_COMMON" />
+    <uses-permission android:name="android.permission.BYDAUTO_TYRE_COMMON" />
+    <uses-permission android:name="android.permission.BYDAUTO_ENERGY_COMMON" />
+    <uses-permission android:name="android.permission.BYDAUTO_GEARBOX_COMMON" />
+
+    <application
+        android:allowBackup="false"
+        android:hardwareAccelerated="true"
+        android:icon="@drawable/ic_dicore_launcher"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+
+        <!-- 双层桌面主容器：支持车机 HOME 默认桌面启动与横屏多分辨率自适应 -->
+        <activity
+            android:name=".MainActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|density"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:screenOrientation="sensorLandscape"
+            android:stateNotNeeded="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.HOME" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- 跨第三方应用全局悬浮顶栏（转向/媒体灵动胶囊）与常驻底部空调 Dock 服务 -->
+        <service
+            android:name=".overlay.GlobalBarService"
+            android:exported="false" />
+
+        <!-- 方向盘实体按键捕获与重映射无障碍服务 -->
+        <service
+            android:name=".service.CarAccessibilityService"
+            android:exported="true"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/car_accessibility_config" />
+        </service>
+
+        <!-- 系统媒体通知实时歌名与滚动歌词捕获服务 -->
+        <service
+            android:name=".service.MediaNotificationService"
+            android:exported="true"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
+    </application>
+
+</manifest>

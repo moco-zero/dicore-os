@@ -1,0 +1,35 @@
+{
+  "schema_version": "1.0.0",
+  "theme": {
+    "name": "DiCore Frosted Night",
+    "glass_alpha": 0.82,
+    "accent_hex": "#00E5FF",
+    "top_bar_height_dp": 48,
+    "bottom_dock_height_dp": 72
+  },
+  "grid": {
+    "columns": 3,
+    "map_hole_weight": 0.56,
+    "cards_weight": 0.44
+  },
+  "builtin_plugins": [
+    {
+      "plugin_id": "cc.dicore.card.telemetry",
+      "display_name": "车况与四轮胎压卡片",
+      "version": "0.1.0",
+      "permissions": ["byd.read", "car.provider"]
+    },
+    {
+      "plugin_id": "cc.dicore.card.media",
+      "display_name": "媒体与实时歌词卡片",
+      "version": "0.1.0",
+      "permissions": ["byd.read", "sys.control"]
+    },
+    {
+      "plugin_id": "cc.dicore.dock.climate",
+      "display_name": "底部常驻空调控车栏",
+      "version": "0.1.0",
+      "permissions": ["byd.read", "byd.write", "sys.control"]
+    }
+  ]
+}
