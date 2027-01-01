@@ -21,14 +21,17 @@ authors = ["DiCore Contributors"]
 repository = "https://github.com/moco-zero/dicore-os"
 
 [workspace.dependencies]
-# 内部微内核基础协议与联动 Crate
+# 内部微内核领域 Crate
 dicore-protocol = { path = "crates/dicore-protocol" }
+dicore-bus = { path = "crates/dicore-bus" }
 dicore-auto = { path = "crates/dicore-auto" }
+dicore-plugin = { path = "crates/dicore-plugin" }
 
 # 第三方基础依赖（保持极简零膨胀，严格控制最终 .so 体积）
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "1.0"
+jni = "0.21"
 
 [workspace.lints.clippy]
 # 严禁在业务代码中使用 unwrap()，从编译期根除运行时野蛮 Panic

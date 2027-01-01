@@ -19,3 +19,9 @@ workspace = true
 
 [dependencies]
 dicore-protocol.workspace = true
+dicore-bus.workspace = true
+dicore-auto.workspace = true
+dicore-plugin.workspace = true
+jni.workspace = true
+serde.workspace = true
+serde_json.workspace = true
