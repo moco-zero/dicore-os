@@ -21,7 +21,7 @@ pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeGetConfig(
     into_jstring(&env, &out)
 }
 
-/// 更新单项核心配置（对应 `CarOSNative.setConfig(key, value)`）。
+/// 更新单项非敏感核心配置（对应 `CarOSNative.setConfigFor`，底层硬拒绝直接写明文密钥或网关地址）。
 #[no_mangle]
 pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeSetConfig(
     mut env: JNIEnv<'_>,
@@ -33,7 +33,7 @@ pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeSetConfig(
         let k = read_jstring(&mut env, &key)?;
         let v = read_jstring(&mut env, &value)?;
         with_global_runtime(|rt| {
-            rt.core_config.set_config(&k, &v)?;
+            rt.core_config.set_bridge_config(&k, &v)?;
             Ok(json!({ "ok": true }))
         })
     });

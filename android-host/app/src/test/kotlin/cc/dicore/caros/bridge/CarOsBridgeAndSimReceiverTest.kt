@@ -78,8 +78,15 @@ class CarOsBridgeAndSimReceiverTest {
             emitter = emitter
         )
 
-        // 1. getConfig / setConfig 密钥脱敏校验
-        bridge.setConfig("api_key", "sk-testSecretKeyShouldNotLeak")
+        // 1. getConfig / saveAiApiSettings 密钥脱敏与 setConfig 明文密钥硬拒绝校验
+        assertFalse(JSONObject(bridge.setConfig("api_key", "sk-directBlocked")).optBoolean("ok", true))
+        assertTrue(
+            JSONObject(
+                RustCoreBridge.saveAiApiSettings(
+                    """{"llm":{"base":"https://api.deepseek.com","key":"sk-testSecretKeyShouldNotLeak"}}"""
+                )
+            ).optBoolean("ok", false)
+        )
         val cfgText = bridge.getConfig()
         val cfg = JSONObject(cfgText)
         assertEquals("https://api.deepseek.com", cfg.optString("base_url"))

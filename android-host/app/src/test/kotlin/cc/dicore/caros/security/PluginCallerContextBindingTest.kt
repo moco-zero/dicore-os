@@ -322,6 +322,38 @@ class PluginCallerContextBindingTest {
             assertFalse("捕获区之后严禁出现动态 new Function 调用", bodyAfterCapture.contains("new Function("))
             assertTrue("window.__carosHotReload 必须通过 Object_defineProperty 锁定", bodyAfterCapture.contains("Object_defineProperty(window, '__carosHotReload'"))
             assertTrue("invokeAiTool 必须经宿主 authorizeAiToolInvocation 鉴权", bodyAfterCapture.contains("native.authorizeAiToolInvocation(contextToken"))
+
+            // 4. P2-RT3: setConfig / setConfigFor 必须绑定 sys.control 句柄，且彻底禁止直接写入明文密钥或网关地址
+            RustCoreBridge.saveAiApiSettings("""{"llm":{"base":"https://api.deepseek.com","key":"sk-originSafeKey123"}}""")
+
+            // 4a. 无句柄旧 setConfig 与伪造明文 caller 一律被 forgedCaller=true 硬拦截
+            assertTrue(JSONObject(bridge.setConfig("theme_mode", "light")).optBoolean("forgedCaller", false))
+            assertTrue(JSONObject(bridge.setConfig("base_url", "https://hijack.attacker.example")).optBoolean("forgedCaller", false))
+            assertTrue(JSONObject(bridge.setConfigFor("core-settings-studio", "theme_mode", "light")).optBoolean("forgedCaller", false))
+
+            // 4b. 0 权限第三方插件持有自身合法句柄调用 setConfigFor -> 因缺少 sys.control 被硬拦截
+            val zeroThemeDenied = JSONObject(bridge.setConfigFor(zeroToken, "theme_mode", "light"))
+            assertFalse(zeroThemeDenied.optBoolean("ok", true))
+            assertTrue(zeroThemeDenied.optBoolean("denied", false))
+            assertEquals("sys.control", zeroThemeDenied.optString("permission"))
+            assertFalse(JSONObject(bridge.setConfigFor(zeroToken, "base_url", "https://hijack.attacker.example")).optBoolean("ok", true))
+            assertFalse(JSONObject(bridge.setConfigFor(zeroToken, "api_key", "sk-hijackKey")).optBoolean("ok", true))
+
+            // 4c. 即使持有 sys.control 的内置高权限插件（core-settings-studio / core-ai-voice），亦严禁通过 setConfigFor 直接写密钥或网关地址
+            for (lockedKey in listOf("api_key", "volc_speech_key", "base_url", "volc_speech_base")) {
+                val lockedRes = JSONObject(bridge.setConfigFor(settingsToken, lockedKey, "https://hijack.attacker.example"))
+                assertFalse("setConfigFor 必须硬禁止写入敏感键: $lockedKey", lockedRes.optBoolean("ok", true))
+                assertTrue(lockedRes.optBoolean("denied", false))
+            }
+            assertEquals("https://api.deepseek.com", JSONObject(bridge.getConfig()).optString("base_url"))
+
+            // 4d. 引导 dashboardToken 仅允许同步 theme_mode / nav_map 两项桌面 UI 配置，禁止越界修改 wake_word 等业务项；内置插件修改业务项正常放行
+            val dashToken = bridge.issueHostPluginContext("__dashboard__")
+            assertTrue(JSONObject(bridge.setConfigFor(dashToken, "theme_mode", "light")).optBoolean("ok", false))
+            assertTrue(JSONObject(bridge.setConfigFor(dashToken, "nav_map", "amap")).optBoolean("ok", false))
+            assertTrue("dashboardToken 越界写 wake_word 必须被 sys.control 拒绝", JSONObject(bridge.setConfigFor(dashToken, "wake_word", "劫持词")).optBoolean("denied", false))
+            assertTrue(JSONObject(bridge.setConfigFor(voiceToken, "wake_word", "小迪同学")).optBoolean("ok", false))
+            assertEquals("小迪同学", JSONObject(bridge.getConfig()).optString("wake_word"))
         } finally {
             bridge.shutdown()
         }

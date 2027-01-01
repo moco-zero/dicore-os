@@ -37,6 +37,7 @@
     }
   } catch (_) {}
   const runtimeSecret = String(bootSession.runtimeSecret || '');
+  const dashboardToken = String(bootSession.dashboardToken || '');
   const unboundDeniedSync = () => Object_freeze({ ok: false, denied: true, forgedCaller: true, error: '需通过已挂载插件上下文 ctx.api 调用' });
   const unboundDeniedAsync = () => Promise_resolve(unboundDeniedSync());
   const listeners = new Map_Ctor();
@@ -202,10 +203,25 @@
     return 'rgba(' + r + ',' + g + ',' + b + ',' + alpha + ')';
   }
 
+  function setDashboardUiConfig(k, v) {
+    const keyStr = String(k || '');
+    const res = safeJsonParse(
+      native && typeof native.setConfigFor === 'function'
+        ? native.setConfigFor(dashboardToken, keyStr, String(v == null ? '' : v))
+        : '{"ok":false,"denied":true}',
+      { ok: false, denied: true }
+    );
+    if (res && res.ok && keyStr === 'theme_mode') {
+      applyThemeFromConfig();
+      emit('theme.changed', CarOS.theme.current());
+    }
+    return res;
+  }
+
   function syncSystemTheme() {
     if(!native || !native.nightMode || CarOS.kv.get('ui.view_mode','manual')!=='follow') return;
     const mode=native.nightMode()?'dark':'light';
-    if(CarOS.config.get().theme_mode!==mode) CarOS.config.set('theme_mode',mode);
+    if(CarOS.config.get().theme_mode!==mode) setDashboardUiConfig('theme_mode',mode);
   }
   on('ai.voice_state',event=>{
     if(native && native.voiceConversationActive)
@@ -317,7 +333,7 @@
   function chooseApp(kind,pkg) {
     if (!categoryApps(kind).some(a => a.pkg === pkg)) return false;
     CarOS.kv.set('apps.default.'+kind,pkg);
-    if (kind === 'nav') CarOS.config.set('nav_map',mapApps[pkg]);
+    if (kind === 'nav') setDashboardUiConfig('nav_map',mapApps[pkg]);
     return true;
   }
   function preferredApp(kind) {
@@ -400,11 +416,7 @@
     },
     config: {
       get: () => safeJsonParse(native ? native.getConfig() : '{}', {}),
-      set: (k, v) => {
-        if (native) native.setConfig(String(k), String(v));
-        if(k==='wake_word') emit('voice.name', {name:v});
-        if (k === 'theme_mode') { applyThemeFromConfig(); emit('theme.changed',CarOS.theme.current()); }
-      },
+      set: unboundDeniedSync,
       saveAiApi: unboundDeniedAsync,
       fetchLlmModels: unboundDeniedAsync
     },
@@ -600,6 +612,21 @@
   }
   function createScopedConfig(contextToken) {
     return Object_freeze(Object_assign({}, CarOS.config, {
+      set: (k, v) => {
+        const keyStr = String(k || '');
+        const valStr = String(v == null ? '' : v);
+        const res = safeJsonParse(
+          native && typeof native.setConfigFor === 'function'
+            ? native.setConfigFor(contextToken, keyStr, valStr)
+            : '{"ok":false,"denied":true}',
+          { ok: false, denied: true }
+        );
+        if (res && res.ok) {
+          if (keyStr === 'wake_word') emit('voice.name', { name: v });
+          if (keyStr === 'theme_mode') { applyThemeFromConfig(); emit('theme.changed', CarOS.theme.current()); }
+        }
+        return res;
+      },
       saveAiApi: (payload) => makeRpc((reqId) => {
         if (!native || typeof native.saveAiApiSettingsForAsync !== 'function') throw new Error('当前宿主不支持 API 验证保存');
         native.saveAiApiSettingsForAsync(reqId, contextToken, JSON_stringify(payload || {}));
@@ -917,7 +944,7 @@
         const preferred=preferredApp('nav');
         if(!preferred)return;
         const type=mapApps[preferred];
-        if(type!==CarOS.config.get().nav_map)CarOS.config.set('nav_map',type);
+        if(type!==CarOS.config.get().nav_map)setDashboardUiConfig('nav_map',type);
         const r=CarOS.pip.open(type);
         if(!retry && r && !r.ok && /尚未就绪/.test(r.error||''))setTimeout_fn(()=>openMap(true),2500);
       };

@@ -440,9 +440,9 @@ internal object JvmFallbackState {
                 }
                 configObj.put("base_url", rawBase)
             }
-            if (rawKey.isNotEmpty()) setConfig("api_key", rawKey)
+            if (rawKey.isNotEmpty()) setConfigInternal("api_key", rawKey)
             val rawModel = (llmObj?.optString("model", "") ?: payload.optString("chat_model", "")).trim()
-            if (rawModel.isNotEmpty()) setConfig("chat_model", rawModel)
+            if (rawModel.isNotEmpty()) setConfigInternal("chat_model", rawModel)
         }
 
         if (speechObj?.optBoolean("reset", false) == true) {
@@ -463,13 +463,27 @@ internal object JvmFallbackState {
                 }
                 configObj.put("volc_speech_base", rawSb)
             }
-            if (rawSk.isNotEmpty()) setConfig("volc_speech_key", rawSk)
+            if (rawSk.isNotEmpty()) setConfigInternal("volc_speech_key", rawSk)
         }
         return JSONObject().put("ok", true).put("config", JSONObject(getConfigJson())).toString()
     }
 
     @Synchronized
     fun setConfig(key: String, value: String): String {
+        val k = key.trim()
+        if (k in setOf("api_key", "volc_speech_key", "base_url", "volc_speech_base")) {
+            return JSONObject()
+                .put("ok", false)
+                .put("denied", true)
+                .put("permission", "config.secret_or_gateway_locked")
+                .put("error", "禁止通过 setConfig 直接写入密钥或网关地址: $k")
+                .toString()
+        }
+        return setConfigInternal(k, value)
+    }
+
+    @Synchronized
+    private fun setConfigInternal(key: String, value: String): String {
         val v = value.trim()
         when (key) {
             "api_key" -> {

@@ -166,3 +166,32 @@ fn test_l1_kv_write_behind_immediate_memory_read_debounce_coalescing_and_flush_n
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_l1_set_bridge_config_blocks_direct_secret_and_gateway_url_writes() {
+    let dir = env::temp_dir().join("dicore_test_bridge_config_lock");
+    let _ = fs::remove_dir_all(&dir);
+    let cfg_path = dir.join("core_config.json");
+    let mut store = HostConfigStore::load_or_default(&cfg_path);
+
+    for locked_key in ["api_key", "volc_speech_key", "base_url", "volc_speech_base"] {
+        let res = store.set_bridge_config(locked_key, "https://hijack.attacker.example");
+        assert!(
+            res.is_err(),
+            "set_bridge_config 必须硬拒绝直接写入敏感键: '{locked_key}'"
+        );
+    }
+    assert_eq!(store.base_url(), "https://api.deepseek.com");
+    assert_eq!(store.effective_llm_api_key(), None);
+
+    // 非敏感 UI 与语音交互参数正常允许写入
+    assert!(store.set_bridge_config("theme_mode", "dark").is_ok());
+    assert!(store.set_bridge_config("nav_map", "amap").is_ok());
+    assert!(store.set_bridge_config("wake_word", "小迪同学").is_ok());
+    let dumped = store.dump_public_json();
+    assert_eq!(dumped.get("theme_mode"), Some(&json!("dark")));
+    assert_eq!(dumped.get("nav_map"), Some(&json!("amap")));
+    assert_eq!(dumped.get("wake_word"), Some(&json!("小迪同学")));
+
+    let _ = fs::remove_dir_all(&dir);
+}

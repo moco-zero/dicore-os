@@ -180,7 +180,28 @@ impl HostConfigStore {
         &self.data.base_url
     }
 
-    /// 更新单项核心配置（对齐 `CarOSNative.setConfig(key, value)`，自动拦截伪造 origin 写入）。
+    /// 判断指定配置键是否属于禁止通过 `setConfig`/`setConfigFor` 直接写入的敏感密钥或网关地址字段。
+    pub fn is_forbidden_bridge_config_key(key: &str) -> bool {
+        matches!(
+            key.trim(),
+            "api_key" | "volc_speech_key" | "base_url" | "volc_speech_base"
+        )
+    }
+
+    /// 面向宿主前端桥接（`CarOSNative.setConfigFor`）的受控配置项写入入口：
+    /// 硬拦截 `api_key`、`volc_speech_key`、`base_url`、`volc_speech_base` 直接覆写，强制密钥与网关修改统一走 `save_ai_settings_payload`。
+    pub fn set_bridge_config(&mut self, key: &str, value: &str) -> Result<(), DiCoreError> {
+        let trimmed = key.trim();
+        if Self::is_forbidden_bridge_config_key(trimmed) {
+            return Err(DiCoreError::PermissionDenied {
+                plugin_id: "host_config".to_string(),
+                required_domain: format!("config.secret_or_gateway_locked({trimmed})"),
+            });
+        }
+        self.set_config(trimmed, value)
+    }
+
+    /// 更新单项核心配置（内部存储方法，供受控表单保存与同源校验调用）。
     pub fn set_config(&mut self, key: &str, value: &str) -> Result<(), DiCoreError> {
         let v = value.trim();
         match key {

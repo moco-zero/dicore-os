@@ -499,8 +499,13 @@ class LlmEndpointRedirectRebindAndDomainTest {
             val settingsToken = bridge.issueHostPluginContext("core-settings-studio")
             val voiceToken = bridge.issueHostPluginContext("core-ai-voice")
             val dashboardToken = bridge.issueHostPluginContext("__dashboard__")
-            bridge.setConfig("base_url", "https://public-a.example")
-            bridge.setConfig("api_key", "sk-bridgeDomainTestKey")
+            assertTrue(
+                JSONObject(
+                    RustCoreBridge.saveAiApiSettings(
+                        """{"llm":{"base":"https://public-a.example","key":"sk-bridgeDomainTestKey"}}"""
+                    )
+                ).optBoolean("ok", false)
+            )
 
             // 1. 空插件标识 `""` 或明文伪造 caller 调用全部网络与远程安装桥接入口 -> 100% 拒绝且 0 网络执行
             emitter.registerWait("empty_chat")

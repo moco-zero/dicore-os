@@ -30,7 +30,15 @@ class CarOSNativeBridge(
     val networkDelegate: NetworkAiDelegate = NetworkAiDelegate(emitter)
 ) {
 
-    private val ioThreadSeq = AtomicInteger(1)
+    companion object {
+        private val FORBIDDEN_DIRECT_CONFIG_KEYS = setOf(
+            "api_key",
+            "volc_speech_key",
+            "base_url",
+            "volc_speech_base"
+        )
+        private val DASHBOARD_ALLOWED_UI_CONFIG_KEYS = setOf("theme_mode", "nav_map")
+    }
 
     /** 有界守护 I/O 线程池（core=2, max=4, keepAlive=60s, queue=64, CallerRunsPolicy），杜绝无界线程膨胀与泄漏。 */
     private val ioExecutor: ThreadPoolExecutor = ThreadPoolExecutor(
@@ -233,14 +241,37 @@ class CarOSNativeBridge(
 
     // ==================== 2. 核心配置、持久化 KV 与 AI API 设置 ====================
 
+    private val ioThreadSeq = AtomicInteger(1)
+
     @JavascriptInterface
     fun getConfig(): String = RustCoreBridge.getConfig()
 
     @JavascriptInterface
-    fun setConfig(key: String?, value: String?) {
+    fun setConfig(key: String?, value: String?): String =
+        setConfigFor("", key, value)
+
+    @JavascriptInterface
+    fun setConfigFor(callerToken: String?, key: String?, value: String?): String {
         val k = key?.trim().orEmpty()
-        if (k.isEmpty()) return
-        RustCoreBridge.setConfig(k, value.orEmpty())
+        if (k.isEmpty()) return """{"ok":false,"error":"配置键名不能为空"}"""
+        val boundPluginId = contextRegistry.resolveBoundPluginId(callerToken)
+            ?: return contextRegistry.buildForgedCallerDeniedJson(callerToken, "sys.control")
+        if (k in FORBIDDEN_DIRECT_CONFIG_KEYS) {
+            return JSONObject()
+                .put("ok", false)
+                .put("denied", true)
+                .put("key", k)
+                .put("permission", "config.secret_or_gateway_locked")
+                .put("error", "安全沙箱禁止通过 setConfig 直接写入密钥或网关地址 [$k]，请统一走 saveAiApiSettingsForAsync")
+                .toString()
+        }
+        val allowDashboardUi = boundPluginId == PluginContextRegistry.DASHBOARD_SUBJECT_ID &&
+            k in DASHBOARD_ALLOWED_UI_CONFIG_KEYS
+        if (!allowDashboardUi) {
+            val chk = JSONObject(RustCoreBridge.checkPluginDomain(boundPluginId, "sys.control"))
+            if (!chk.optBoolean("ok", false)) return chk.toString()
+        }
+        return RustCoreBridge.setConfig(k, value.orEmpty())
     }
 
     @JavascriptInterface
