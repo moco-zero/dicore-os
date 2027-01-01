@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  标准系统桌面版（standardLauncher Flavor）专属清单叠加配置：
+  仅在 standardLauncher 变体下为 .MainActivity 叠加合并系统 HOME / HOME_ONLY / DEFAULT 启动器类别，
+  确保 bydDirect 车机直装版二进制 AndroidManifest.xml 完全不含任何桌面类类别字符串。
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <application>
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.HOME" />
+                <category android:name="android.intent.category.HOME_ONLY" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+    </application>
+
+</manifest>

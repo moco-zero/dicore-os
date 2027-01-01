@@ -1,6 +1,7 @@
 // =============================================================================
 // DiCore（迪核桌面）Android 极薄双层宿主应用模块构建配置
-// 固定包名：cc.dicore.caros | 兼容跨度：minSdk 24 (DiLink 2.0) ~ targetSdk 34
+// 固定包名：cc.dicore.caros | 兼容跨度：minSdk 24 (DiLink 2.0) ~ targetSdk 30 (DiLink 4.0 5G 深度适配)
+// 双包架构：bydDirect（车机免拦截直装版，零 HOME 类别） & standardLauncher（标准 HOME 桌面版）
 // =============================================================================
 
 plugins {
@@ -16,13 +17,34 @@ android {
         // 严格固定比亚迪 DiCore 桌面应用包名
         applicationId = "cc.dicore.caros"
         minSdk = 24
-        targetSdk = 34
-        versionCode = 201
-        versionName = "0.2.1"
+        // 对齐小迪原版 targetSdk=30，规避 DiLink 4.0 (Android 10) 高 targetSdk 隐藏 API 反射与后台拉起限制
+        targetSdk = 30
+        versionCode = 202
+        versionName = "0.2.2"
 
         // 仅打包车机主流 64 位与 32 位 ARM 双架构动态库，严控含 12 主题高清壁纸的通用 APK 体积 <= 8.5 MB
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
+    }
+
+    // 开启 BuildConfig 生成以向双 Flavor 注入 BYD_DIRECT_INSTALL 编译期常量
+    buildFeatures {
+        buildConfig = true
+    }
+
+    // 定义安装模式维度：分别构建宋PLUS DM-i 免拦截直装版与标准系统 HOME 桌面版
+    flavorDimensions += "installMode"
+    productFlavors {
+        create("bydDirect") {
+            dimension = "installMode"
+            // 比亚迪车机直装免拦截版：主清单彻底剥离 HOME / HOME_ONLY 类别，绕过 PackageInstaller 桌面类应用硬拦截
+            buildConfigField("boolean", "BYD_DIRECT_INSTALL", "true")
+        }
+        create("standardLauncher") {
+            dimension = "installMode"
+            // 标准系统桌面版：通过 src/standardLauncher/AndroidManifest.xml 叠加 HOME 桌面启动器意图
+            buildConfigField("boolean", "BYD_DIRECT_INSTALL", "false")
         }
     }
 
@@ -106,9 +128,12 @@ android {
     }
 }
 
-// 确保 AGP 8.5+ 在执行 Robolectric L3 单元测试前已完成 assets/ 目录合并，使 context.assets 可直接读取 14 个内置插件
-tasks.matching { it.name.startsWith("test") && it.name.endsWith("UnitTest") }.configureEach {
-    dependsOn("mergeDebugAssets")
+// 确保 AGP 8.5+ 在执行双 Flavor Robolectric L3 单元测试前已完成对应变体的 assets/ 目录合并，使 context.assets 可直接读取 14 个内置插件
+tasks.matching { it.name == "testBydDirectDebugUnitTest" }.configureEach {
+    dependsOn("mergeBydDirectDebugAssets")
+}
+tasks.matching { it.name == "testStandardLauncherDebugUnitTest" }.configureEach {
+    dependsOn("mergeStandardLauncherDebugAssets")
 }
 
 dependencies {
