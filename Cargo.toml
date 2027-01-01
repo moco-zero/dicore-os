@@ -26,6 +26,7 @@ dicore-protocol = { path = "crates/dicore-protocol" }
 
 # 第三方基础依赖（保持极简零膨胀，严格控制最终 .so 体积）
 serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 thiserror = "1.0"
 
 [workspace.lints.clippy]
