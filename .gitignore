@@ -4,6 +4,7 @@
 
 # Rust 编译输出与中间产物
 /target/
+/dist/
 **/*.rs.bk
 
 # Android / Gradle 构建缓存与本地环境配置

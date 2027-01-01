@@ -1,0 +1,158 @@
+# ==============================================================================
+# DiCore（迪核桌面 / cc.dicore.caros）GitHub Actions 原生全链路 CI/CD 流水线
+# 覆盖四层质量保障体系：
+#   - 架构门禁：极简门面（lib.rs/mod.rs <= 60 行零业务堆砌）+ Rustfmt + Clippy 零 unwrap
+#   - L1 & L2 & L4（Rust 侧）：脏值过滤、虚拟时钟状态机、7 域权限网关、FFI Panic 隔离与完整驾驶剧本回放
+#   - 双架构交叉编译：cargo-ndk 编译 arm64-v8a (16KB 页对齐) 与 armeabi-v7a libdicore_jni.so
+#   - L3（Android 侧）：Robolectric + JUnit 触摸空洞穿透几何矩阵与非比亚迪环境反射降级测试
+#   - 签名打包与 L4 产物静态审计：校验包名 cc.dicore.caros、双 ABI、16KB 对齐、<= 6.5 MB 体积红线与 SHA256SUMS
+# ==============================================================================
+
+name: DiCore CI & Signed APK Build
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-test-and-package:
+    name: 四层测试、双架构 NDK 编译与签名 APK 审计
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      # 1. 检出最新仓库代码
+      - name: 检出 DiCore 源码仓库
+        uses: actions/checkout@v4
+
+      # 2. 执行极简门面（Facade-Only）行数与架构纯净度静态门禁
+      - name: 架构门禁：审计 lib.rs / mod.rs 极简门面规范 (<= 60 行)
+        run: python3 scripts/check_facade_lines.py
+
+      # 3. 安装稳定版 Rust 工具链及 Android 64/32 位 ARM 交叉编译目标
+      - name: 配置 Rust 工具链与 Android 双架构编译目标
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: aarch64-linux-android, armv7-linux-androideabi
+
+      # 4. 启用 Cargo 编译缓存加速流水线执行
+      - name: 挂载 Rust Cargo 编译缓存
+        uses: Swatinem/rust-cache@v2
+
+      # 5. 代码格式检查、Clippy 零 unwrap 静态检查与 L1/L2/L4 Rust 全量测试
+      - name: 执行 Rust 格式检查、Clippy 门禁与 L1/L2/L4 自动化测试
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace --verbose
+
+      # 6. 安装预编译版 cargo-ndk 并定位 Runner 内置 Android NDK
+      - name: 安装 cargo-ndk 交叉编译工具
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: 交叉编译 arm64-v8a 与 armeabi-v7a Release 动态库 (libdicore_jni.so)
+        run: |
+          SDK_DIR="${ANDROID_SDK_ROOT:-${ANDROID_HOME}}"
+          if [ ! -d "${SDK_DIR}/ndk" ] || [ -z "$(ls -A "${SDK_DIR}/ndk" 2>/dev/null)" ]; then
+            yes | "${SDK_DIR}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+            "${SDK_DIR}/cmdline-tools/latest/bin/sdkmanager" "ndk;26.3.11579264"
+          fi
+          NDK_PATH="$(ls -1d "${SDK_DIR}/ndk"/* | sort -V | tail -n 1)"
+          echo "使用 Android NDK: ${NDK_PATH}"
+          export ANDROID_NDK_HOME="${NDK_PATH}"
+          cargo ndk \
+            --platform 24 \
+            -t arm64-v8a \
+            -t armeabi-v7a \
+            -o android-host/app/src/main/jniLibs \
+            build --release --package dicore-ffi
+          ls -lh android-host/app/src/main/jniLibs/arm64-v8a/libdicore_jni.so
+          ls -lh android-host/app/src/main/jniLibs/armeabi-v7a/libdicore_jni.so
+
+      # 7. 配置 JDK 17 与 Gradle 构建缓存
+      - name: 配置 Temurin JDK 17 环境
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: 配置 Gradle 依赖与构建缓存
+        uses: gradle/actions/setup-gradle@v4
+
+      # 8. 执行 L3 Android 宿主组件单元测试（触摸空洞穿透矩阵 & 非比亚迪反射安全降级）
+      - name: 执行 L3 Android 宿主无头组件单元测试 (Robolectric + JUnit)
+        working-directory: android-host
+        run: |
+          SDK_DIR="${ANDROID_SDK_ROOT:-${ANDROID_HOME}}"
+          if [ -x "${SDK_DIR}/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "${SDK_DIR}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          fi
+          chmod +x ./gradlew
+          ./gradlew testDebugUnitTest --no-daemon --stacktrace
+
+      # 9. 准备 Release 签名证书并组装通用双架构签名 APK
+      - name: 生成/加载签名密钥并组装 cc.dicore.caros Release 签名 APK
+        working-directory: android-host
+        run: |
+          KEYSTORE_FILE="${RUNNER_TEMP}/dicore-release.p12"
+          KEYSTORE_PASS="dicore_os_release_2027"
+          KEY_ALIAS="dicore_caros"
+          keytool -genkeypair \
+            -keystore "${KEYSTORE_FILE}" \
+            -storetype PKCS12 \
+            -alias "${KEY_ALIAS}" \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -storepass "${KEYSTORE_PASS}" \
+            -keypass "${KEYSTORE_PASS}" \
+            -dname "CN=DiCore CarOS, OU=DiLink OpenSource, O=DiCore, L=Shenzhen, ST=Guangdong, C=CN"
+
+          export DICORE_KEYSTORE_PATH="${KEYSTORE_FILE}"
+          export DICORE_KEYSTORE_PASSWORD="${KEYSTORE_PASS}"
+          export DICORE_KEY_ALIAS="${KEY_ALIAS}"
+          export DICORE_KEY_PASSWORD="${KEYSTORE_PASS}"
+          ./gradlew assembleRelease --no-daemon --stacktrace
+
+      # 10. 执行 L4 APK 产物静态审计（包名、签名、双 ABI、strip、16KB 页对齐、<= 6.5MB 红线与 SHA256SUMS）
+      - name: 执行 L4 APK 静态合规审计与 SHA-256 清单生成
+        run: python3 scripts/audit_apk.py
+
+      # 11. 上传签名 APK 与 SHA256 清单至 GitHub Actions Artifacts
+      - name: 上传签名 APK 与审计报告至 Actions Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dicore-caros-release-apk
+          path: |
+            dist/cc.dicore.caros-v0.1.0-universal-release.apk
+            dist/SHA256SUMS.txt
+            dist/audit-report.md
+          if-no-files-found: error
+          retention-days: 30
+
+      # 12. 遇到 v* 版本标签时自动发布 GitHub Release
+      - name: 自动发布 GitHub Release (仅 v* Tag 触发)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          body_path: dist/audit-report.md
+          files: |
+            dist/cc.dicore.caros-v0.1.0-universal-release.apk
+            dist/SHA256SUMS.txt
+          generate_release_notes: true
