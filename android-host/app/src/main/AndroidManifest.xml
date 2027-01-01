@@ -1,20 +1,41 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  DiCore（迪核桌面 / cc.dicore.caros）Android 极薄双层宿主清单配置
-  职责：声明车机 HOME 桌面启动器、悬浮灵动栏、方控无障碍服务、通知歌词监听与比亚迪车况只读/舒适域权限
+  DiCore（迪核 CarOS / cc.dicore.caros）v2.0 Android 双层 WebView 宿主清单配置
+  职责：声明车机 HOME 默认桌面启动器、网络/语音/定位/悬浮窗权限、无障碍方控服务、媒体通知监听与 ADB 仿真广播入口
 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- 跨第三方应用显示全局悬浮灵动顶栏与底部常驻空调 Dock 所需悬浮窗权限 -->
+    <!-- 网络、Wi-Fi、蓝牙、麦克风语音、卫星定位、开机自启与应用列表检索权限 -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <uses-permission android:name="android.permission.BLUETOOTH" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.WRITE_SETTINGS" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
 
-    <!-- 比亚迪 DiLink 车机硬件特征总线常用只读与座舱舒适域权限声明（非比亚迪设备自动忽略并安全降级） -->
+    <!-- 比亚迪 DiLink 车机硬件特征总线只读与座舱舒适域权限声明（非比亚迪设备自动忽略并进入 SimCar 仿真态） -->
     <uses-permission android:name="android.permission.BYDAUTO_SPEED_COMMON" />
     <uses-permission android:name="android.permission.BYDAUTO_BODYWORK_COMMON" />
     <uses-permission android:name="android.permission.BYDAUTO_AC_COMMON" />
     <uses-permission android:name="android.permission.BYDAUTO_TYRE_COMMON" />
     <uses-permission android:name="android.permission.BYDAUTO_ENERGY_COMMON" />
+    <uses-permission android:name="android.permission.BYDAUTO_CHARGING_COMMON" />
+    <uses-permission android:name="android.permission.BYDAUTO_SETTING_COMMON" />
+    <uses-permission android:name="android.permission.BYDAUTO_INSTRUMENT_COMMON" />
+    <uses-permission android:name="android.permission.BYDAUTO_STATISTIC_COMMON" />
+    <uses-permission android:name="android.permission.BYDAUTO_LIGHT_COMMON" />
+    <uses-permission android:name="android.permission.BYDAUTO_ADAS_COMMON" />
     <uses-permission android:name="android.permission.BYDAUTO_GEARBOX_COMMON" />
+    <uses-permission android:name="android.permission.BYDAUTO_ENGINE_COMMON" />
+    <uses-permission android:name="android.permission.BYDAUTO_SAFETY_BELT_COMMON" />
 
     <application
         android:allowBackup="false"
@@ -22,25 +43,50 @@
         android:icon="@drawable/ic_dicore_launcher"
         android:label="@string/app_name"
         android:supportsRtl="true"
-        android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+        android:usesCleartextTraffic="true">
 
-        <!-- 双层桌面主容器：支持车机 HOME 默认桌面启动与横屏多分辨率自适应 -->
+        <!-- 双层 WebView 桌面主容器：支持车机 HOME 默认桌面启动与横屏/手机双端自适应 -->
         <activity
             android:name=".MainActivity"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|uiMode"
+            android:excludeFromRecents="true"
             android:exported="true"
             android:launchMode="singleTask"
-            android:screenOrientation="sensorLandscape"
-            android:stateNotNeeded="true">
+            android:screenOrientation="landscape"
+            android:stateNotNeeded="true"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.HOME" />
                 <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
 
-        <!-- 跨第三方应用全局悬浮顶栏（转向/媒体灵动胶囊）与常驻底部空调 Dock 服务 -->
+        <!-- 车机开机自启接收器 -->
+        <receiver
+            android:name=".service.BootReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
+
+        <!-- ADB 仿真车况注入广播入口（同时兼容 cc.dicore.caros.SIM_STATE 与 com.xiaodi.caros.SIM_STATE，UID 2000 校验保护） -->
+        <receiver
+            android:name=".debug.SimDebugReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="cc.dicore.caros.SIM_STATE" />
+                <action android:name="com.xiaodi.caros.SIM_STATE" />
+            </intent-filter>
+        </receiver>
+
+        <!-- 跨第三方应用全局悬浮辅助服务 -->
         <service
             android:name=".overlay.GlobalBarService"
             android:exported="false" />

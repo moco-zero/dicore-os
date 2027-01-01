@@ -1,7 +1,9 @@
 package cc.dicore.caros.ui
 
+import kotlin.math.roundToInt
+
 /**
- * 像素级地图镂空矩形定义（左闭右开区间：`[left, right)` x `[top, bottom)`）。
+ * 物理像素级地图镂空矩形定义（左闭右开区间：`[left, right)` x `[top, bottom)`）。
  */
 data class HoleRect(
     val left: Int,
@@ -9,67 +11,93 @@ data class HoleRect(
     val right: Int,
     val bottom: Int
 ) {
+    /** 镂空视窗物理像素宽度。 */
+    val width: Int
+        get() = (right - left).coerceAtLeast(0)
+
+    /** 镂空视窗物理像素高度。 */
+    val height: Int
+        get() = (bottom - top).coerceAtLeast(0)
+
     /**
-     * 判断屏幕像素坐标 `(x, y)` 是否严格落在地图镂空视窗内部。
+     * 判断屏幕物理像素坐标 `(x, y)` 是否严格落在有效地图镂空视窗（宽高均 `> 20px`）内部。
      */
     fun contains(x: Float, y: Float): Boolean {
-        if (right <= left || bottom <= top) return false
+        if (width <= 20 || height <= 20) return false
         return x >= left.toFloat() && x < right.toFloat() &&
             y >= top.toFloat() && y < bottom.toFloat()
     }
 }
 
 /**
- * 顶层透明桌面触摸穿透几何矩阵与模态防误触锁控制器。
+ * 顶层透明 `CarDashboardWebView` 触摸穿透几何矩阵与模态防误触锁控制器。
  *
- * 核心安全规则（总纲二.3.1 & 三.L3）：
- * 1. 维护 [mapHoleRectPx] 地图空洞像素矩形与 [mapPassThrough] 实时穿透布尔锁；
- * 2. **只要设置弹窗、应用抽屉或 360 盲区浮窗中任意模态层处于打开状态，[mapPassThrough] 立即强制锁死为 `false`**，
- *    严防点击弹窗按钮时穿透误触背后的高德地图；
- * 3. 仅当 [mapPassThrough] 为 `true` 且触摸坐标位于 [mapHoleRectPx] 内部时才允许穿透至底层 Layer 0。
+ * 核心安全规则（《DiCore 架构与测试总纲 v2.0》三.2）：
+ * 1. 前端 `runtime.js` `syncMapHole()` 上报 `#pip-hole` CSS 坐标，乘以 `displayMetrics.density` 转为物理像素 [mapHoleRectPx]；
+ * 2. 当任意前端模态弹窗调用 `CarOS.setModalOpen(true)` -> `CarOSNative.setMapPassThrough(false)` 时，
+ *    立即锁死 [mapPassThrough] 为 `false`，彻底阻断底层高德/百度地图误触；
+ * 3. 仅当 `mapPassThrough == true`、底层画中画正在展示地图且触摸点落在 [mapHoleRectPx] 内部时才穿透。
  */
 class TouchPassThroughController(
     initialHole: HoleRect = HoleRect(0, 0, 0, 0)
 ) {
 
-    /** 当前左侧导航地图镂空区域的像素坐标边界。 */
+    /** 当前 `#pip-hole` 地图镂空区域的物理像素边界。 */
     var mapHoleRectPx: HoleRect = initialHole
         private set
 
-    /** 宿主基础穿透开关（例如全屏壁纸模式可手动关闭地图穿透）。 */
+    /** 前端 `CarOSNative.setMapPassThrough(enabled)` 同步的穿透总开关（无模态框时默认 `true`）。 */
     private var basePassThroughEnabled: Boolean = true
 
-    /** 当前处于打开状态的模态浮层标识集合（设置面板、应用抽屉、下拉控制中心等）。 */
+    /** 宿主原生覆盖层（如独立 `StudioWindow` 或弹窗）附加的模态标签锁集合。 */
     private val activeModalTags: MutableSet<String> = mutableSetOf()
 
-    /**
-     * 当前生效的地图穿透布尔锁：基础开关开启且**没有任何模态弹窗/抽屉打开**时才为 `true`。
-     */
+    /** 当前生效的地图穿透布尔锁。 */
     val mapPassThrough: Boolean
         get() = basePassThroughEnabled && activeModalTags.isEmpty()
 
     /**
-     * 更新地图空洞像素矩形（在屏幕尺寸变化或分栏比例切换时同步刷新）。
+     * 将前端 WebView CSS 逻辑像素乘以屏幕 `density` 转换为物理像素并更新 [mapHoleRectPx]。
+     */
+    fun updateMapHoleRectFromCss(
+        leftCss: Float,
+        topCss: Float,
+        rightCss: Float,
+        bottomCss: Float,
+        density: Float
+    ): HoleRect {
+        val scale = if (density.isFinite() && density > 0f) density else 1f
+        val l = (leftCss * scale).roundToInt().coerceAtLeast(0)
+        val t = (topCss * scale).roundToInt().coerceAtLeast(0)
+        val r = (rightCss * scale).roundToInt().coerceAtLeast(l)
+        val b = (bottomCss * scale).roundToInt().coerceAtLeast(t)
+        updateMapHoleRect(l, t, r, b)
+        return mapHoleRectPx
+    }
+
+    /**
+     * 直接以物理像素坐标更新地图空洞矩形。
      */
     fun updateMapHoleRect(left: Int, top: Int, right: Int, bottom: Int) {
+        val l = left.coerceAtLeast(0)
+        val t = top.coerceAtLeast(0)
         mapHoleRectPx = HoleRect(
-            left = left.coerceAtLeast(0),
-            top = top.coerceAtLeast(0),
-            right = right.coerceAtLeast(left.coerceAtLeast(0)),
-            bottom = bottom.coerceAtLeast(top.coerceAtLeast(0))
+            left = l,
+            top = t,
+            right = right.coerceAtLeast(l),
+            bottom = bottom.coerceAtLeast(t)
         )
     }
 
     /**
-     * 显式设定基础地图穿透开关。
+     * 设定前端 `CarOSNative.setMapPassThrough(enabled)` 基础穿透开关。
      */
     fun setBasePassThrough(enabled: Boolean) {
         basePassThroughEnabled = enabled
     }
 
     /**
-     * 登记模态弹窗/设置面板/应用抽屉开关状态。
-     * 当 `open == true` 时立即令 [mapPassThrough] 变为 `false`，彻底阻断底层地图误触。
+     * 登记原生模态浮层（如 `StudioWindow`）开关状态。
      */
     fun setModalOpen(modalTag: String, open: Boolean) {
         if (open) {
@@ -80,13 +108,10 @@ class TouchPassThroughController(
     }
 
     /**
-     * 判断给定触摸坐标 `(x, y)` 是否应当穿透给底层 Layer 0 导航地图。
-     *
-     * @return `true` 表示应穿透到底层地图（`TransparentUiHost.dispatchTouchEvent` 应返回 `false`）；
-     *         `false` 表示必须由顶层 Layer 1 UI 拦截消费。
+     * 判断给定物理像素触摸坐标 `(x, y)` 是否应当穿透至底层 Layer 0 导航画中画。
      */
-    fun shouldPassThroughToMap(x: Float, y: Float): Boolean {
-        if (!mapPassThrough) {
+    fun shouldPassThroughToMap(x: Float, y: Float, isMapDisplaying: Boolean = true): Boolean {
+        if (!mapPassThrough || !isMapDisplaying) {
             return false
         }
         return mapHoleRectPx.contains(x, y)

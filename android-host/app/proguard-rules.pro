@@ -1,7 +1,19 @@
 # ==============================================================================
-# DiCore（cc.dicore.caros）R8 / ProGuard 混淆保留规则
-# 确保 JNI 跨语言桥接签名、比亚迪硬件反射类及四大组件入口不被裁剪或重命名
+# DiCore（迪核 CarOS / cc.dicore.caros）R8 / ProGuard 混淆保留规则
+# 确保 JNI 跨语言桥接签名、WebView @JavascriptInterface 方法、比亚迪硬件反射及四大组件不被裁剪或重命名
 # ==============================================================================
+
+# 保留 JavascriptInterface 注解属性及所有标记了 @JavascriptInterface 的桥接方法名（CarOSNative / Studio）
+-keepattributes JavascriptInterface,*Annotation*
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}
+-keep class cc.dicore.caros.bridge.** {
+    *;
+}
+-keep class cc.dicore.caros.ui.StudioWindow$StudioBridge {
+    *;
+}
 
 # 保留 Rust JNI 唯一绑定门面类及其所有 native 静态方法签名
 -keep class cc.dicore.caros.ffi.RustCoreBridge {
@@ -13,8 +25,10 @@
     *;
 }
 
-# 保留桌面双层宿主 Activity 与后台辅助服务
+# 保留桌面双层宿主 Activity、ADB 仿真广播接收器与后台辅助服务
 -keep class cc.dicore.caros.MainActivity
+-keep class cc.dicore.caros.debug.SimDebugReceiver
+-keep class cc.dicore.caros.service.BootReceiver
 -keep class cc.dicore.caros.overlay.GlobalBarService
 -keep class cc.dicore.caros.service.CarAccessibilityService
 -keep class cc.dicore.caros.service.MediaNotificationService

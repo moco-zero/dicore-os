@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- DiCore 桌面中文应用名称与界面文案资源 -->
 <resources>
-    <string name="app_name">迪核桌面 DiCore</string>
+    <string name="app_name">迪核 CarOS</string>
     <string name="accessibility_desc">用于捕获比亚迪方向盘自定义按键并转发至 DiCore 微内核执行快捷联动</string>
 </resources>

@@ -1,12 +1,13 @@
 package cc.dicore.caros.ffi
 
+import org.json.JSONObject
+
 /**
- * DiCore Kotlin <-> Rust JNI 唯一跨语言安全桥接门面。
+ * DiCore Kotlin <-> Rust JNI 唯一跨语言安全桥接门面（v2.0 全域契约版）。
  *
- * 职责说明：
- * 1. 在车机 Android 运行时加载 `libdicore_jni.so` 动态库并转发所有状态/指令至 Rust 微内核；
- * 2. 在宿主机纯 JVM / Robolectric L3 单测环境（未加载 ARM `.so`）下自动识别并提供无崩溃离线模拟回退，
- *    确保宿主 UI 组件与降级逻辑可在任意 CI 节点独立做无头验证。
+ * 1. 真机与 ARM 模拟器运行时加载 `libdicore_jni.so`，将车况解码/仿真、插件管理、7 域权限网关、
+ *    核心配置/KV/API 脱敏、本机 `127.0.0.1:5555` ADB 协议栈与 LRC/方控规则全部交由 Rust 微内核执行；
+ * 2. 宿主机纯 JVM / Robolectric L3 无头单测环境下自动回退至 [JvmFallbackState] 文件与内存镜像。
  */
 object RustCoreBridge {
 
@@ -21,124 +22,430 @@ object RustCoreBridge {
     }
 
     /** JVM 无头单测离线兜底时记录的遥测激活状态。 */
-    @Volatile
-    var jvmFallbackTelemetryActive: Boolean = true
-        private set
+    val jvmFallbackTelemetryActive: Boolean
+        get() = JvmFallbackState.telemetryActive
 
-    /**
-     * 初始化微内核（配置 60ms 增量节流时间窗、是否启用模拟车况源与联动阈值）。
-     */
-    fun initKernel(useMockSource: Boolean, throttleWindowMs: Int = 60): String {
-        val cfgJson = """{"throttle_window_ms":$throttleWindowMs,"use_mock_source":$useMockSource}"""
+    /** 初始化微内核并可选挂载 Android `<filesDir>` 持久化根目录。 */
+    fun initKernel(
+        useMockSource: Boolean,
+        throttleWindowMs: Int = 60,
+        filesDir: String = ""
+    ): String {
+        val cfg = JSONObject().apply {
+            put("throttle_window_ms", throttleWindowMs)
+            put("use_mock_source", useMockSource)
+            if (filesDir.isNotBlank()) put("files_dir", filesDir)
+        }.toString()
         return if (isNativeLoaded) {
-            nativeInit(cfgJson)
+            nativeInit(cfg)
         } else {
-            jvmFallbackTelemetryActive = true
-            """{"ok":true,"data":{"protocol_version":"1.0.0","use_mock_source":$useMockSource,"jvm_fallback":true}}"""
+            JvmFallbackState.init(useMockSource, filesDir)
+            """{"ok":true,"data":{"protocol_version":"2.0.0","use_mock_source":$useMockSource,"jvm_fallback":true}}"""
         }
     }
 
-    /**
-     * 切换遥测活跃或低功耗挂起状态（切后台、息屏或 STR 休眠时置为 `false`，确保待机 CPU `< 1%`）。
-     */
-    fun setTelemetryActive(active: Boolean): String {
-        return if (isNativeLoaded) {
-            nativeSetTelemetryActive(active)
-        } else {
-            jvmFallbackTelemetryActive = active
-            """{"ok":true,"data":{"telemetry_active":$active}}"""
-        }
+    fun setTelemetryActive(active: Boolean): String = if (isNativeLoaded) {
+        nativeSetTelemetryActive(active)
+    } else {
+        JvmFallbackState.telemetryActive = active
+        """{"ok":true,"data":{"telemetry_active":$active}}"""
     }
 
-    /**
-     * 向 Rust 总线注入一条来自比亚迪硬件反射层的原始特征采样（含 `-10013` 双类型回退浮点值）。
-     */
     fun injectRawSignal(
         featureCode: Int,
         rawInt: Int,
         doubleVal: Double = 0.0,
         hasDouble: Boolean = false
+    ): String = if (isNativeLoaded) {
+        nativeInjectRawSignal(featureCode, rawInt, doubleVal, hasDouble)
+    } else {
+        """{"ok":true,"data":[]}"""
+    }
+
+    fun tickMockAndAuto(deltaMs: Long): String = if (isNativeLoaded) {
+        nativeTickMockAndAuto(deltaMs)
+    } else if (!JvmFallbackState.telemetryActive) {
+        """{"ok":true,"data":{"actions":[],"standby_suspended":true}}"""
+    } else {
+        """{"ok":true,"data":{"state_diff":{"speed_kmh":46.5,"soc_percent":87.2,"timestamp_ms":$deltaMs},"actions":[],"standby_suspended":false}}"""
+    }
+
+    fun executePluginCommand(requestJson: String): String = if (isNativeLoaded) {
+        nativeExecutePluginCommand(requestJson)
+    } else {
+        """{"ok":true,"data":{"accepted":true}}"""
+    }
+
+    fun pollStateDiff(): String = if (isNativeLoaded) {
+        nativePollStateDiff()
+    } else {
+        """{"ok":true,"data":{"actions":[],"standby_suspended":${!JvmFallbackState.telemetryActive}}}"""
+    }
+
+    fun simulatePanicForTest(shouldPanic: Boolean): String = if (isNativeLoaded) {
+        nativeSimulatePanicForTest(shouldPanic)
+    } else if (shouldPanic) {
+        """{"ok":false,"error_code":"FFI_PANIC_ISOLATED","message":"JVM 离线桩模拟隔离"}"""
+    } else {
+        """{"ok":true,"data":"healthy"}"""
+    }
+
+    // ==================== 车况遥测 / SimCar 仿真 / BYD 特征检索与车控 ====================
+
+    fun getBydTelemetry(): String = if (isNativeLoaded) {
+        nativeGetBydTelemetry()
+    } else {
+        JvmFallbackState.getTelemetryJson()
+    }
+
+    fun getBydCapabilities(privilegeCoreJson: String = "{}"): String = if (isNativeLoaded) {
+        nativeGetBydCapabilities(privilegeCoreJson)
+    } else {
+        """{"bydSdk":false,"featureCount":66,"genericReadReady":true,"genericWriteReady":true,"controlChannel":"Sim"}"""
+    }
+
+    fun loadReflectedFids(fidsJson: String): String = if (isNativeLoaded) {
+        nativeLoadReflectedFids(fidsJson)
+    } else {
+        """{"ok":true,"count":66}"""
+    }
+
+    fun searchBydFids(keyword: String, limit: Int): String = if (isNativeLoaded) {
+        nativeSearchBydFids(keyword, limit)
+    } else {
+        """[{"key":"AC_TEMP_MAIN_SET","hex":"0x1de00004","id":501219332}]"""
+    }
+
+    fun executeBydActionFor(
+        pluginId: String,
+        action: String,
+        paramsJson: String,
+        isRealCar: Boolean
     ): String {
-        return if (isNativeLoaded) {
-            nativeInjectRawSignal(featureCode, rawInt, doubleVal, hasDouble)
-        } else {
-            """{"ok":true,"data":[]}"""
+        if (isNativeLoaded) {
+            return nativeExecuteBydActionFor(pluginId, action, paramsJson, isRealCar)
         }
+        if (pluginId.isNotBlank() && pluginId != "__dashboard__") {
+            val chk = JSONObject(JvmFallbackState.checkDomain(pluginId, "byd.write"))
+            if (!chk.optBoolean("ok", false)) return chk.toString()
+        }
+        val params = runCatching { JSONObject(paramsJson) }.getOrNull() ?: JSONObject()
+        when (action) {
+            "ac_temp" -> JvmFallbackState.applySimOp("set", "acTemp", params.optInt("value", 24).toString())
+            "ac_power" -> JvmFallbackState.applySimOp("set", "acOn", params.optBoolean("enabled", true).toString())
+            "ac_wind" -> JvmFallbackState.applySimOp("set", "acWind", params.optInt("value", 3).toString())
+            "driver_seat_vent" -> JvmFallbackState.applySimOp("set", "driverSeatVent", params.optInt("level", 2).toString())
+            "driver_seat_heat" -> JvmFallbackState.applySimOp("set", "driverSeatHeat", params.optInt("level", 2).toString())
+        }
+        return JSONObject()
+            .put("ok", true)
+            .put("action", action)
+            .put("acknowledged", true)
+            .put("simulated", !isRealCar)
+            .put("message", "OK")
+            .put("telemetry", JSONObject(JvmFallbackState.getTelemetryJson()))
+            .toString()
     }
 
-    /**
-     * 在模拟车况源模式下推进一个节流周期并拉取合并后的增量车况快照与联动动作。
-     */
-    fun tickMockAndAuto(deltaMs: Long): String {
-        return if (isNativeLoaded) {
-            nativeTickMockAndAuto(deltaMs)
-        } else {
-            if (!jvmFallbackTelemetryActive) {
-                """{"ok":true,"data":{"actions":[],"standby_suspended":true}}"""
-            } else {
-                """{"ok":true,"data":{"state_diff":{"speed_kmh":46.5,"soc_percent":87.2,"timestamp_ms":$deltaMs},"actions":[],"standby_suspended":false}}"""
-            }
-        }
+    fun bydReadFor(pluginId: String, device: String, fidOrKey: String): String = if (isNativeLoaded) {
+        nativeBydReadFor(pluginId, device, fidOrKey)
+    } else {
+        """{"device":"$device","feature":"$fidOrKey","ok":true,"simulated":true,"source":"Sim","value":0}"""
     }
 
-    /**
-     * 执行带 7 域细粒度权限校验与底盘安全防火墙保护的插件指令。
-     */
-    fun executePluginCommand(requestJson: String): String {
-        return if (isNativeLoaded) {
-            nativeExecutePluginCommand(requestJson)
+    fun bydWriteFor(pluginId: String, device: String, fidOrKey: String, value: Int): String =
+        if (isNativeLoaded) {
+            nativeBydWriteFor(pluginId, device, fidOrKey, value)
         } else {
-            """{"ok":true,"data":{"accepted":true}}"""
+            """{"device":"$device","feature":"$fidOrKey","value":$value,"ok":true,"simulated":true,"channel":"Sim"}"""
         }
+
+    fun simApplyCommand(op: String, keyOrState: String, valueStr: String = ""): String =
+        if (isNativeLoaded) {
+            nativeSimApplyCommand(op, keyOrState, valueStr)
+        } else {
+            JvmFallbackState.applySimOp(op, keyOrState, valueStr)
+        }
+
+    fun applyRealSignalsPatch(signalsJson: String): String = if (isNativeLoaded) {
+        nativeApplyRealSignalsPatch(signalsJson)
+    } else {
+        JvmFallbackState.applySimOp("patch", signalsJson, "")
     }
 
-    /**
-     * 按 60ms 时间窗合并策略拉取增量状态快照。
-     */
-    fun pollStateDiff(): String {
-        return if (isNativeLoaded) {
-            nativePollStateDiff()
-        } else {
-            """{"ok":true,"data":{"actions":[],"standby_suspended":${!jvmFallbackTelemetryActive}}}"""
-        }
+    fun parseLrcWindow(lrcRaw: String, posMs: Long): String = if (isNativeLoaded) {
+        nativeParseLrcWindow(lrcRaw, posMs)
+    } else {
+        """{"ok":true,"count":0,"index":0,"lyricPrev":"","lyricCurr":"","lyricNext":""}"""
     }
 
-    /**
-     * 触发受控 Panic 自检探针（验证 Rust FFI `catch_unwind` 防火墙 100% 隔离异常不闪退）。
-     */
-    fun simulatePanicForTest(shouldPanic: Boolean): String {
-        return if (isNativeLoaded) {
-            nativeSimulatePanicForTest(shouldPanic)
-        } else if (shouldPanic) {
-            """{"ok":false,"error_code":"FFI_PANIC_ISOLATED","message":"JVM 离线桩模拟隔离"}"""
-        } else {
-            """{"ok":true,"data":"healthy"}"""
-        }
+    fun resolveSteeringKey(keyCode: Int, gesture: String = "single"): String = if (isNativeLoaded) {
+        nativeResolveSteeringKey(keyCode, gesture)
+    } else {
+        """{"matched":false}"""
     }
 
-    @JvmStatic
-    private external fun nativeInit(configJson: String): String
+    // ==================== 插件生命周期、7 域权限矩阵与诊断缓冲区 ====================
 
-    @JvmStatic
-    private external fun nativeSetTelemetryActive(active: Boolean): String
+    fun ensureBuiltinUnpacked(pluginId: String, filesJson: String): String = if (isNativeLoaded) {
+        nativeEnsureBuiltinUnpacked(pluginId, filesJson)
+    } else {
+        JvmFallbackState.ensureBuiltinUnpacked(pluginId, filesJson)
+    }
 
-    @JvmStatic
-    private external fun nativeInjectRawSignal(
-        featureCode: Int,
-        rawInt: Int,
-        doubleVal: Double,
-        hasDouble: Boolean
-    ): String
+    fun pluginsList(): String = if (isNativeLoaded) {
+        nativePluginsList()
+    } else {
+        JvmFallbackState.pluginsListJson()
+    }
 
-    @JvmStatic
-    private external fun nativeTickMockAndAuto(deltaMs: Long): String
+    fun pluginRead(pluginId: String, fileName: String): String = if (isNativeLoaded) {
+        nativePluginRead(pluginId, fileName)
+    } else {
+        JvmFallbackState.pluginRead(pluginId, fileName)
+    }
 
-    @JvmStatic
-    private external fun nativeExecutePluginCommand(requestJson: String): String
+    fun pluginReadResult(pluginId: String, fileName: String): String = if (isNativeLoaded) {
+        nativePluginReadResult(pluginId, fileName)
+    } else {
+        val text = JvmFallbackState.pluginRead(pluginId, fileName)
+        if (text.isNotEmpty()) JSONObject().put("ok", true).put("data", text).toString()
+        else """{"ok":false,"error":"插件文件不存在"}"""
+    }
 
-    @JvmStatic
-    private external fun nativePollStateDiff(): String
+    fun pluginWrite(pluginId: String, fileName: String, content: String): String =
+        if (isNativeLoaded) {
+            nativePluginWrite(pluginId, fileName, content)
+        } else {
+            JvmFallbackState.pluginWrite(pluginId, fileName, content)
+        }
 
-    @JvmStatic
-    private external fun nativeSimulatePanicForTest(shouldPanic: Boolean): String
+    fun pluginReplaceIfCurrent(
+        pluginId: String,
+        fileName: String,
+        original: String,
+        updated: String
+    ): String = if (isNativeLoaded) {
+        nativePluginReplaceIfCurrent(pluginId, fileName, original, updated)
+    } else {
+        val cur = JvmFallbackState.pluginRead(pluginId, fileName)
+        if (cur != original) """{"ok":false,"error":"源文件已改变，请重新读取后合并修改"}"""
+        else JvmFallbackState.pluginWrite(pluginId, fileName, updated)
+    }
+
+    fun pluginPatchOnce(pluginId: String, fileName: String, before: String, after: String): String =
+        if (isNativeLoaded) nativePluginPatchOnce(pluginId, fileName, before, after)
+        else """{"ok":false,"error":"unsupported in fallback"}"""
+
+    fun pluginCreate(specJson: String): String = if (isNativeLoaded) {
+        nativePluginCreate(specJson)
+    } else {
+        """{"ok":true}"""
+    }
+
+    fun pluginSetEnabled(pluginId: String, enabled: Boolean): String = if (isNativeLoaded) {
+        nativePluginSetEnabled(pluginId, enabled)
+    } else {
+        """{"ok":true,"id":"$pluginId","enabled":$enabled}"""
+    }
+
+    fun pluginRollback(pluginId: String, snapshotName: String = ""): String = if (isNativeLoaded) {
+        nativePluginRollback(pluginId, snapshotName)
+    } else {
+        """{"ok":false,"error":"暂无历史备份"}"""
+    }
+
+    fun pluginResetBuiltin(pluginId: String, stockFilesJson: String): String = if (isNativeLoaded) {
+        nativePluginResetBuiltin(pluginId, stockFilesJson)
+    } else {
+        JvmFallbackState.ensureBuiltinUnpacked(pluginId, stockFilesJson)
+    }
+
+    fun pluginDelete(pluginId: String): String = if (isNativeLoaded) {
+        nativePluginDelete(pluginId)
+    } else {
+        """{"ok":false,"error":"核心内置插件受保护"}"""
+    }
+
+    fun checkPluginDomain(pluginId: String, domainStr: String): String = if (isNativeLoaded) {
+        nativeCheckPluginDomain(pluginId, domainStr)
+    } else {
+        JvmFallbackState.checkDomain(pluginId, domainStr)
+    }
+
+    fun privilegeStatus(pluginId: String, privilegeCoreJson: String = "{}"): String =
+        if (isNativeLoaded) {
+            nativePrivilegeStatus(pluginId, privilegeCoreJson)
+        } else {
+            JSONObject().put("ok", true).put("id", pluginId).put("pluginId", pluginId)
+                .put("builtin", pluginId.startsWith("core-")).toString()
+        }
+
+    fun privilegeMatrix(callerPluginId: String, privilegeCoreJson: String = "{}"): String =
+        if (isNativeLoaded) {
+            nativePrivilegeMatrix(callerPluginId, privilegeCoreJson)
+        } else {
+            """{"ok":true,"schema":[],"plugins":[]}"""
+        }
+
+    fun setPluginPermission(
+        callerPluginId: String,
+        targetPluginId: String,
+        perm: String,
+        mode: String
+    ): String = if (isNativeLoaded) {
+        nativeSetPluginPermission(callerPluginId, targetPluginId, perm, mode)
+    } else {
+        """{"ok":true,"id":"$targetPluginId","permission":"$perm","mode":"$mode","granted":true}"""
+    }
+
+    fun reportPluginDiagnostics(
+        pluginId: String,
+        phase: String,
+        mounted: Boolean,
+        error: String
+    ): String = if (isNativeLoaded) {
+        nativeReportPluginDiagnostics(pluginId, phase, mounted, error)
+    } else {
+        """{"ok":true}"""
+    }
+
+    fun recordConsoleLog(level: String, message: String, source: String): String =
+        if (isNativeLoaded) nativeRecordConsoleLog(level, message, source) else """{"ok":true}"""
+
+    fun getDiagnosticsSnapshot(): String = if (isNativeLoaded) {
+        nativeGetDiagnosticsSnapshot()
+    } else {
+        """{"mounted":{},"errors":[],"console":[]}"""
+    }
+
+    // ==================== 核心配置 / 持久化 KV / Studio 模型配置 ====================
+
+    fun getConfig(): String = if (isNativeLoaded) nativeGetConfig() else JvmFallbackState.getConfigJson()
+
+    fun setConfig(key: String, value: String): String =
+        if (isNativeLoaded) nativeSetConfig(key, value) else JvmFallbackState.setConfig(key, value)
+
+    fun saveAiApiSettings(payloadJson: String): String =
+        if (isNativeLoaded) nativeSaveAiApiSettings(payloadJson)
+        else JSONObject().put("ok", true).put("config", JSONObject(JvmFallbackState.getConfigJson())).toString()
+
+    fun getHostLlmCredentials(): String = if (isNativeLoaded) {
+        nativeGetHostLlmCredentials()
+    } else {
+        """{"ok":true,"baseUrl":"https://api.deepseek.com","chatEndpoint":"https://api.deepseek.com/chat/completions","modelsEndpoints":["https://api.deepseek.com/models"],"apiKey":""}"""
+    }
+
+    fun getKv(key: String, defVal: String): String =
+        if (isNativeLoaded) nativeGetKv(key, defVal) else JvmFallbackState.getKv(key, defVal)
+
+    fun setKv(key: String, value: String): String =
+        if (isNativeLoaded) nativeSetKv(key, value) else JvmFallbackState.setKv(key, value)
+
+    fun studioModel(): String = if (isNativeLoaded) {
+        nativeStudioModel()
+    } else {
+        """{"url":"https://api.deepseek.com","model":"deepseek-chat","defaultModel":"deepseek-chat","officialDeepSeekModel":"deepseek-chat","builtinUrl":"https://api.deepseek.com","hasKey":false,"privileged":false}"""
+    }
+
+    fun studioStageKey(url: String, key: String): String =
+        if (isNativeLoaded) nativeStudioStageKey(url, key) else """{"ok":true}"""
+
+    fun studioDiscardKey(): String =
+        if (isNativeLoaded) nativeStudioDiscardKey() else """{"ok":true}"""
+
+    fun studioKeyState(url: String): String =
+        if (isNativeLoaded) nativeStudioKeyState(url) else """{"length":0,"changed":false,"valid":false}"""
+
+    fun studioConfigure(url: String, model: String, privileged: Boolean): String =
+        if (isNativeLoaded) nativeStudioConfigure(url, model, privileged) else ""
+
+    fun studioCredentials(): String = if (isNativeLoaded) {
+        nativeStudioCredentials()
+    } else {
+        """{"ok":true,"url":"https://api.deepseek.com","chatEndpoint":"https://api.deepseek.com/chat/completions","model":"deepseek-chat","apiKey":"","privileged":false}"""
+    }
+
+    // ==================== 本机 127.0.0.1:5555 ADB 协议栈与一键授权脚本 ====================
+
+    fun probeLocalAdb(addr: String = "127.0.0.1:5555", timeoutMs: Int = 350): Boolean =
+        if (isNativeLoaded) nativeProbeLocalAdb(addr, timeoutMs) else false
+
+    fun execLocalAdb(command: String, timeoutMs: Int = 10000, addr: String = "127.0.0.1:5555"): String =
+        if (isNativeLoaded) nativeExecLocalAdb(addr, command, timeoutMs)
+        else """{"ok":false,"mode":"local_adb","exitCode":-1,"output":"native library not loaded"}"""
+
+    fun getOneClickAuthorizeScript(): String = if (isNativeLoaded) {
+        nativeGetOneClickAuthorizeScript()
+    } else {
+        "pm grant cc.dicore.caros android.permission.RECORD_AUDIO 2>/dev/null; echo AUTH_DONE"
+    }
+
+    fun getToggleWirelessAdbScript(enable: Boolean): String = if (isNativeLoaded) {
+        nativeGetToggleWirelessAdbScript(enable)
+    } else if (enable) {
+        "setprop service.adb.tcp.port 5555; stop adbd; start adbd; echo ADB_ON"
+    } else {
+        "setprop service.adb.tcp.port -1; stop adbd; start adbd; echo ADB_OFF"
+    }
+
+    // ==================== JNI Native 外部符号声明 ====================
+
+    @JvmStatic private external fun nativeInit(configJson: String): String
+    @JvmStatic private external fun nativeSetTelemetryActive(active: Boolean): String
+    @JvmStatic private external fun nativeInjectRawSignal(featureCode: Int, rawInt: Int, doubleVal: Double, hasDouble: Boolean): String
+    @JvmStatic private external fun nativeTickMockAndAuto(deltaMs: Long): String
+    @JvmStatic private external fun nativeExecutePluginCommand(requestJson: String): String
+    @JvmStatic private external fun nativePollStateDiff(): String
+    @JvmStatic private external fun nativeSimulatePanicForTest(shouldPanic: Boolean): String
+
+    @JvmStatic private external fun nativeGetBydTelemetry(): String
+    @JvmStatic private external fun nativeGetBydCapabilities(privilegeCoreJson: String): String
+    @JvmStatic private external fun nativeLoadReflectedFids(fidsJson: String): String
+    @JvmStatic private external fun nativeSearchBydFids(keyword: String, limit: Int): String
+    @JvmStatic private external fun nativeExecuteBydActionFor(pluginId: String, action: String, paramsJson: String, isRealCar: Boolean): String
+    @JvmStatic private external fun nativeBydReadFor(pluginId: String, device: String, fidOrKey: String): String
+    @JvmStatic private external fun nativeBydWriteFor(pluginId: String, device: String, fidOrKey: String, value: Int): String
+    @JvmStatic private external fun nativeSimApplyCommand(op: String, keyOrState: String, valueStr: String): String
+    @JvmStatic private external fun nativeApplyRealSignalsPatch(signalsJson: String): String
+    @JvmStatic private external fun nativeParseLrcWindow(lrcRaw: String, posMs: Long): String
+    @JvmStatic private external fun nativeResolveSteeringKey(keyCode: Int, gesture: String): String
+
+    @JvmStatic private external fun nativeEnsureBuiltinUnpacked(pluginId: String, filesJson: String): String
+    @JvmStatic private external fun nativePluginsList(): String
+    @JvmStatic private external fun nativePluginRead(pluginId: String, fileName: String): String
+    @JvmStatic private external fun nativePluginReadResult(pluginId: String, fileName: String): String
+    @JvmStatic private external fun nativePluginWrite(pluginId: String, fileName: String, content: String): String
+    @JvmStatic private external fun nativePluginReplaceIfCurrent(pluginId: String, fileName: String, original: String, updated: String): String
+    @JvmStatic private external fun nativePluginPatchOnce(pluginId: String, fileName: String, before: String, after: String): String
+    @JvmStatic private external fun nativePluginCreate(specJson: String): String
+    @JvmStatic private external fun nativePluginSetEnabled(pluginId: String, enabled: Boolean): String
+    @JvmStatic private external fun nativePluginRollback(pluginId: String, snapshotName: String): String
+    @JvmStatic private external fun nativePluginResetBuiltin(pluginId: String, stockFilesJson: String): String
+    @JvmStatic private external fun nativePluginDelete(pluginId: String): String
+    @JvmStatic private external fun nativeCheckPluginDomain(pluginId: String, domainStr: String): String
+    @JvmStatic private external fun nativePrivilegeStatus(pluginId: String, privilegeCoreJson: String): String
+    @JvmStatic private external fun nativePrivilegeMatrix(callerPluginId: String, privilegeCoreJson: String): String
+    @JvmStatic private external fun nativeSetPluginPermission(callerPluginId: String, targetPluginId: String, perm: String, mode: String): String
+    @JvmStatic private external fun nativeReportPluginDiagnostics(pluginId: String, phase: String, mounted: Boolean, error: String): String
+    @JvmStatic private external fun nativeRecordConsoleLog(level: String, message: String, source: String): String
+    @JvmStatic private external fun nativeGetDiagnosticsSnapshot(): String
+
+    @JvmStatic private external fun nativeGetConfig(): String
+    @JvmStatic private external fun nativeSetConfig(key: String, value: String): String
+    @JvmStatic private external fun nativeSaveAiApiSettings(payloadJson: String): String
+    @JvmStatic private external fun nativeGetHostLlmCredentials(): String
+    @JvmStatic private external fun nativeGetKv(key: String, defVal: String): String
+    @JvmStatic private external fun nativeSetKv(key: String, value: String): String
+    @JvmStatic private external fun nativeStudioModel(): String
+    @JvmStatic private external fun nativeStudioStageKey(url: String, key: String): String
+    @JvmStatic private external fun nativeStudioDiscardKey(): String
+    @JvmStatic private external fun nativeStudioKeyState(url: String): String
+    @JvmStatic private external fun nativeStudioConfigure(url: String, model: String, privileged: Boolean): String
+    @JvmStatic private external fun nativeStudioCredentials(): String
+
+    @JvmStatic private external fun nativeProbeLocalAdb(addr: String, timeoutMs: Int): Boolean
+    @JvmStatic private external fun nativeExecLocalAdb(addr: String, command: String, timeoutMs: Int): String
+    @JvmStatic private external fun nativeGetOneClickAuthorizeScript(): String
+    @JvmStatic private external fun nativeGetToggleWirelessAdbScript(enable: Boolean): String
 }

@@ -1,0 +1,329 @@
+package cc.dicore.caros.ffi
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * 宿主机纯 JVM / Robolectric L3 无头单测环境离线状态镜像（仅在未加载 ARM `libdicore_jni.so` 时启用）。
+ *
+ * 车机真机与 ARM 模拟器运行时 100% 走原生 Rust 微内核（`isNativeLoaded == true`）；
+ * 在 x86_64 CI Runner 执行 `./gradlew testDebugUnitTest` 时，本镜像提供与 Rust 微内核契约一致的文件与内存行为，
+ * 确保 `CarOSNative`、`SimDebugReceiver` 与 14 个内置插件解包流程可在无头 JVM 中完成端到端契约验证。
+ */
+internal object JvmFallbackState {
+
+    @Volatile
+    var telemetryActive: Boolean = true
+
+    @Volatile
+    var useMockSource: Boolean = true
+
+    @Volatile
+    private var boundFilesDir: File? = null
+
+    private val kvMap = ConcurrentHashMap<String, String>()
+    private val configObj = JSONObject()
+    private var apiKeySecret: String = ""
+    private var speechKeySecret: String = ""
+    private var simTelemetry = buildDefaultTelemetry()
+    private val permOverrides = ConcurrentHashMap<String, String>()
+
+    init {
+        resetDefaults()
+    }
+
+    @Synchronized
+    fun init(mock: Boolean, filesDirPath: String) {
+        telemetryActive = true
+        useMockSource = mock
+        resetDefaults()
+        if (filesDirPath.isNotBlank()) {
+            val dir = File(filesDirPath)
+            dir.mkdirs()
+            boundFilesDir = dir
+            val simFile = File(dir, "sim_car.json")
+            if (simFile.isFile) {
+                runCatching {
+                    val disk = JSONObject(simFile.readText(Charsets.UTF_8))
+                    val keys = disk.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        simTelemetry.put(k, disk.get(k))
+                    }
+                }
+            }
+        }
+    }
+
+    @Synchronized
+    private fun resetDefaults() {
+        kvMap.clear()
+        kvMap["theme.slot"] = "5"
+        kvMap["ui.force_land"] = "true"
+        kvMap["ui.virtual_navbar"] = "1"
+        kvMap["ui.anim_on"] = "true"
+        kvMap["nav.auto_pip"] = "true"
+        kvMap["nav.intercept_oem_home"] = "true"
+        kvMap["car.energy_type"] = "hev"
+        kvMap["car.ev_capacity"] = "18.3"
+        kvMap["car.fuel_capacity"] = "48"
+        kvMap["weather.city"] = "西安"
+        kvMap["keys.master_enabled"] = "true"
+
+        apiKeySecret = ""
+        speechKeySecret = ""
+        for (k in configObj.keys().asSequence().toList()) configObj.remove(k)
+        configObj.put("base_url", "https://api.deepseek.com")
+        configObj.put("default_base_url", "https://api.deepseek.com")
+        configObj.put("api_key_set", false)
+        configObj.put("chat_model", "deepseek-flash")
+        configObj.put("default_chat_model", "deepseek-flash")
+        configObj.put("phone_model", "deepseek-flash")
+        configObj.put("builder_model", "deepseek-flash")
+        configObj.put("volc_tts_speaker", "zh_female_vv_uranus_bigtts")
+        configObj.put("volc_tts_rate", 0)
+        configObj.put("volc_speech_base", "https://openspeech.bytedance.com")
+        configObj.put("default_volc_speech_base", "https://openspeech.bytedance.com")
+        configObj.put("volc_speech_key_set", false)
+        configObj.put("wake_word", "你好小迪")
+        configObj.put("vad_threshold", 950)
+        configObj.put("wake_enabled", true)
+        configObj.put("barge_in_enabled", true)
+        configObj.put("oem_voice_auto", false)
+        configObj.put("voice_keycode", 304)
+        configObj.put("phone_keycode", 0)
+        configObj.put("home_address", "")
+        configObj.put("company_address", "")
+        configObj.put("nav_map", "baidu")
+        configObj.put("theme_mode", "light")
+        configObj.put("phone_persona", "你是用户的专属车载语音电话陪伴助手。")
+
+        simTelemetry = buildDefaultTelemetry()
+    }
+
+    private fun buildDefaultTelemetry(): JSONObject = JSONObject().apply {
+        put("speed", 0)
+        put("gear", "P")
+        put("engineRpm", 0)
+        put("motorRpm", 0)
+        put("steeringAngleDeg", 0.0)
+        put("slope", 0)
+        put("regenMode", "high")
+        put("socMode", "force")
+        put("socTarget", 25)
+        put("soc", 78)
+        put("evRange", 30)
+        put("fuelRange", 248)
+        put("fuelPercent", 18)
+        put("vtolOn", false)
+        put("totalKm", 66729.0)
+        put("hevKm", 29160)
+        put("evKm", 37569)
+        put("journeyKm", 0.0)
+        put("tripKm", 0.0)
+        put("tripHevKm", 0.0)
+        put("tripElecKwh", 0.0)
+        put("tripFuelL", 0.0)
+        put("totalElecKwh", 4210.5)
+        put("totalFuelL", 1280.4)
+        put("totalElecPhm", 14.2)
+        put("totalFuelPhm", 4.1)
+        put("last50ElecPhm", 13.6)
+        put("last50FuelPhm", 3.8)
+        put("maintRemainKm", 5265)
+        put("maintRemainHevKm", 4818)
+        put("maintRemainDays", 293)
+        put("tyreFL", "2.15bar")
+        put("tyreFR", "2.12bar")
+        put("tyreRL", "2.22bar")
+        put("tyreRR", "2.22bar")
+        put("acOn", true)
+        put("acCool", true)
+        put("acCycleInner", true)
+        put("acWind", 3)
+        put("acWindMode", "face")
+        put("acTemp", 24)
+        put("acPassTemp", 24)
+        put("innerTemp", 22)
+        put("outerTemp", 12)
+        put("frontDefrost", false)
+        put("mirrorHeat", false)
+        put("driverSeatHeat", 0)
+        put("driverSeatVent", 0)
+        put("passengerSeatHeat", 0)
+        put("passengerSeatVent", 0)
+        put("belt", true)
+        put("doorOpen", false)
+        put("doorFL", false)
+        put("doorFR", false)
+        put("doorRL", false)
+        put("doorRR", false)
+        put("windows", JSONArray(listOf(0, 0, 0, 0)))
+        put("lowBeam", false)
+        put("drlOn", true)
+        put("hmaOn", false)
+        put("headlightLevel", 0.0)
+        put("wiperOn", false)
+        put("tsrOn", false)
+        put("screenOn", true)
+        put("bydSdk", false)
+        put("featureCount", 66)
+        put("ts", System.currentTimeMillis())
+        put("tripId", "1000")
+        put("tripSeconds", 0)
+        put("tripSource", "模拟车机")
+        put("wifiSsid", "未连接 WiFi")
+        put("brightnessPct", 50)
+    }
+
+    @Synchronized
+    fun getTelemetryJson(): String {
+        simTelemetry.put("ts", System.currentTimeMillis())
+        return simTelemetry.toString()
+    }
+
+    @Synchronized
+    fun applySimOp(op: String, arg1: String, arg2: String): String {
+        when (op.trim()) {
+            "reset" -> simTelemetry = buildDefaultTelemetry()
+            "patch" -> runCatching {
+                val patch = JSONObject(arg1)
+                val it = patch.keys()
+                while (it.hasNext()) {
+                    val k = it.next()
+                    applyCoercedField(k, patch.get(k))
+                }
+            }
+            "set" -> applyCoercedField(arg1.trim(), arg2)
+        }
+        boundFilesDir?.let { dir ->
+            runCatching { File(dir, "sim_car.json").writeText(simTelemetry.toString(2), Charsets.UTF_8) }
+        }
+        return getTelemetryJson()
+    }
+
+    private fun applyCoercedField(key: String, raw: Any?) {
+        if (raw == null || !simTelemetry.has(key)) return
+        val cur = simTelemetry.opt(key)
+        when (cur) {
+            is Int -> raw.toString().trim().toIntOrNull()?.let { simTelemetry.put(key, it) }
+            is Double -> raw.toString().trim().toDoubleOrNull()?.let { simTelemetry.put(key, it) }
+            is Boolean -> {
+                val s = raw.toString().trim().lowercase()
+                if (s == "true" || s == "1") simTelemetry.put(key, true)
+                else if (s == "false" || s == "0") simTelemetry.put(key, false)
+            }
+            is String -> simTelemetry.put(key, raw.toString().trim())
+            else -> simTelemetry.put(key, raw)
+        }
+    }
+
+    @Synchronized
+    fun getConfigJson(): String {
+        configObj.put("api_key_set", apiKeySecret.isNotEmpty())
+        configObj.put("volc_speech_key_set", speechKeySecret.isNotEmpty())
+        return configObj.toString()
+    }
+
+    @Synchronized
+    fun setConfig(key: String, value: String): String {
+        val v = value.trim()
+        when (key) {
+            "api_key" -> apiKeySecret = v
+            "volc_speech_key" -> speechKeySecret = v
+            "wake_enabled", "barge_in_enabled", "oem_voice_auto" ->
+                configObj.put(key, v.equals("true", true) || v == "1")
+            "vad_threshold", "voice_keycode", "phone_keycode", "volc_tts_rate" ->
+                v.toIntOrNull()?.let { configObj.put(key, it) }
+            else -> if (configObj.has(key)) configObj.put(key, v)
+        }
+        return """{"ok":true}"""
+    }
+
+    fun getKv(key: String, defVal: String): String = kvMap[key] ?: defVal
+
+    fun setKv(key: String, value: String): String {
+        if (key.isNotBlank()) kvMap[key.trim()] = value
+        return """{"ok":true}"""
+    }
+
+    private fun pluginsDir(): File {
+        val base = boundFilesDir ?: File(System.getProperty("java.io.tmpdir"), "dicore_jvm_test")
+        return File(base, "plugins").apply { mkdirs() }
+    }
+
+    @Synchronized
+    fun ensureBuiltinUnpacked(pluginId: String, filesJson: String): String {
+        val pDir = File(pluginsDir(), pluginId)
+        if (File(pDir, "manifest.json").isFile) {
+            return """{"ok":true,"id":"$pluginId","unpacked":false}"""
+        }
+        pDir.mkdirs()
+        val obj = JSONObject(filesJson)
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val fname = keys.next()
+            if (!fname.contains("..") && !fname.contains("/")) {
+                File(pDir, fname).writeText(obj.optString(fname, ""), Charsets.UTF_8)
+            }
+        }
+        return """{"ok":true,"id":"$pluginId","unpacked":true}"""
+    }
+
+    @Synchronized
+    fun pluginsListJson(): String {
+        val root = pluginsDir()
+        val dirs = root.listFiles()?.filter { it.isDirectory && !it.name.startsWith(".") && File(it, "manifest.json").isFile }
+            ?.sortedBy { it.name.lowercase() }.orEmpty()
+        val arr = JSONArray()
+        for (d in dirs) {
+            runCatching {
+                val m = JSONObject(File(d, "manifest.json").readText(Charsets.UTF_8))
+                val id = d.name
+                m.put("id", id)
+                val files = d.listFiles()?.filter { it.isFile && !it.name.endsWith(".tmp") }?.map { it.name }?.sorted().orEmpty()
+                m.put("files", JSONArray(files))
+                m.put("backupCount", 0)
+                m.put("hasDex", false)
+                m.put("bundledBuiltin", id.startsWith("core-"))
+                val perms = if (id == "core-settings-studio") {
+                    listOf("byd.read", "byd.write", "car.provider", "sys.control", "sys.shell", "net.access", "plugin.manage")
+                } else {
+                    listOf("byd.read", "byd.write", "car.provider", "sys.control", "net.access")
+                }
+                m.put("grantedPermissions", JSONArray(perms))
+                arr.put(m)
+            }
+        }
+        return arr.toString()
+    }
+
+    @Synchronized
+    fun pluginRead(id: String, file: String): String {
+        val f = File(File(pluginsDir(), id), file)
+        return if (f.isFile) f.readText(Charsets.UTF_8) else ""
+    }
+
+    @Synchronized
+    fun pluginWrite(id: String, file: String, content: String): String {
+        val dir = File(pluginsDir(), id).apply { mkdirs() }
+        File(dir, file).writeText(content, Charsets.UTF_8)
+        return JSONObject().put("ok", true).put("id", id).put("file", file).put("bytes", content.length).put("backupCount", 0).toString()
+    }
+
+    fun checkDomain(pluginId: String, domain: String): String {
+        val key = "$pluginId::$domain"
+        val ov = permOverrides[key]
+        val granted = when (ov) {
+            "allow" -> true
+            "deny" -> false
+            else -> if (pluginId == "core-settings-studio") true
+            else if (pluginId.startsWith("core-")) domain != "sys.shell" && domain != "plugin.manage"
+            else domain in setOf("byd.read", "car.provider", "net.access")
+        }
+        return if (granted) """{"ok":true,"granted":true}"""
+        else JSONObject().put("ok", false).put("denied", true).put("pluginId", pluginId).put("permission", domain).put("error", "权限拒绝: $domain").toString()
+    }
+}

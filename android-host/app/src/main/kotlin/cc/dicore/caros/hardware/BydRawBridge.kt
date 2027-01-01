@@ -64,7 +64,10 @@ class BydRawBridge(
             managerInstance = instance
             operatingMode = BridgeOperatingMode.BYD_HARDWARE_REFLECTION
             lastFallbackReason = "比亚迪原生硬件总线连接成功"
-            RustCoreBridge.initKernel(useMockSource = false)
+            RustCoreBridge.initKernel(
+                useMockSource = false,
+                filesDir = appContext.filesDir?.absolutePath.orEmpty()
+            )
             operatingMode
         } catch (t: Throwable) {
             degradeToMock("非比亚迪环境或权限受限(${t.javaClass.simpleName}): ${t.message ?: "已启用离线仿真引擎"}")
@@ -103,7 +106,10 @@ class BydRawBridge(
         getDoubleMethod = null
         operatingMode = BridgeOperatingMode.RUST_MOCK_FALLBACK
         lastFallbackReason = reason
-        RustCoreBridge.initKernel(useMockSource = true)
+        RustCoreBridge.initKernel(
+            useMockSource = true,
+            filesDir = appContext.filesDir?.absolutePath.orEmpty()
+        )
         return operatingMode
     }
 
