@@ -235,8 +235,11 @@ object PluginAssetUnpacker {
             if (id.isEmpty() || id.startsWith(".") || id.contains("..") || !VALID_PLUGIN_ID_REGEX.matches(id)) {
                 return JSONObject().put("ok", false).put("error", "ZIP 插件 ID 格式非法: $id")
             }
+            if (id == "__dashboard__" || id.startsWith("__")) {
+                return JSONObject().put("ok", false).put("denied", true).put("error", "安全沙箱禁止第三方 ZIP 抢注系统保留主体标识: $id")
+            }
             if (id in CORE_BUILTIN_IDS || id.startsWith("core-", ignoreCase = true)) {
-                return JSONObject().put("ok", false).put("error", "安全沙箱禁止第三方 ZIP 覆盖核心内置插件: $id")
+                return JSONObject().put("ok", false).put("denied", true).put("error", "安全沙箱禁止第三方 ZIP 覆盖或抢注核心内置插件前缀: $id")
             }
             val entryJs = manifest.optString("entry", "plugin.js").trim()
             if (!extractedFiles.containsKey(entryJs)) {

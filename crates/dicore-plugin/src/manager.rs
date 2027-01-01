@@ -13,7 +13,10 @@ use crate::backup::{
     rollback_snapshot, write_text_atomic,
 };
 use crate::gateway::CapabilityGateway;
-use crate::manifest::{is_bundled_core_plugin, sanitize_plugin_id, validate_flat_plugin_filename};
+use crate::manifest::{
+    is_bundled_core_plugin, sanitize_plugin_id, validate_flat_plugin_filename,
+    validate_non_reserved_plugin_id,
+};
 
 /// 热重载桌面插件文件系统管理器（工作于 `<filesDir>/plugins/`，内置 `manifest.json` 权限声明内存缓存）。
 #[derive(Debug)]
@@ -95,7 +98,7 @@ impl PluginManager {
         plugin_id: &str,
         files: &[(&str, &str)],
     ) -> Result<bool, DiCoreError> {
-        let safe_id = sanitize_plugin_id(plugin_id)?;
+        let safe_id = validate_non_reserved_plugin_id(plugin_id, false)?;
         let target_dir = self.plugins_root.join(&safe_id);
         if target_dir.join("manifest.json").is_file() {
             return Ok(false);
@@ -240,7 +243,7 @@ impl PluginManager {
         content: &str,
         now_ms: u64,
     ) -> Result<Value, DiCoreError> {
-        let safe_id = sanitize_plugin_id(plugin_id)?;
+        let safe_id = validate_non_reserved_plugin_id(plugin_id, false)?;
         let safe_file = validate_flat_plugin_filename(file_name)?;
 
         if safe_file == "manifest.json" {
@@ -331,10 +334,10 @@ impl PluginManager {
         self.write_file(plugin_id, file_name, &updated, now_ms)
     }
 
-    /// 创建全新的第三方自定义插件（对应 `pluginCreate(specJson)`）。
+    /// 创建全新的第三方自定义插件（对应 `pluginCreate(specJson)`，硬拦截 `__*` 保留主体与 `core-*` 前缀抢注）。
     pub fn create_plugin(&mut self, spec: &Value, _now_ms: u64) -> Result<Value, DiCoreError> {
         let raw_id = spec.get("id").and_then(Value::as_str).unwrap_or("");
-        let safe_id = sanitize_plugin_id(raw_id)?;
+        let safe_id = validate_non_reserved_plugin_id(raw_id, true)?;
         let dir = self.plugins_root.join(&safe_id);
         if dir.exists() {
             return Err(DiCoreError::Conflict {

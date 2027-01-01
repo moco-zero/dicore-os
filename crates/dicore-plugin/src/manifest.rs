@@ -101,9 +101,46 @@ pub fn is_trusted_dashboard_subject(id: &str) -> bool {
     id.trim() == TRUSTED_DASHBOARD_SUBJECT_ID
 }
 
+/// 判断指定标识是否属于系统保留主体（`__dashboard__` 或任何 `"__"` 双下划线前缀内部保留主体）。
+pub fn is_reserved_system_subject(id: &str) -> bool {
+    let trimmed = id.trim();
+    is_trusted_dashboard_subject(trimmed) || trimmed.starts_with("__")
+}
+
+/// 判断指定插件 ID 是否携带受保护的核心内置前缀 `"core-"`（不区分大小写）。
+pub fn has_reserved_core_prefix(id: &str) -> bool {
+    id.trim().to_ascii_lowercase().starts_with("core-")
+}
+
 /// 判断指定插件 ID 是否属于随 APK 打包的 14 个核心内置插件。
 pub fn is_bundled_core_plugin(id: &str) -> bool {
     BUILTIN_CORE_PLUGIN_IDS.contains(&id.trim())
+}
+
+/// 校验插件写盘/创建目标 ID，全链路硬拦截 `__dashboard__` / `__*` 系统保留主体与伪造 `core-*` 前缀抢注：
+/// - `forbid_all_core_prefix == true`（`create_plugin` 第三方新建路径）：无条件拒绝一切 `__*` 与不区分大小写的 `core-*` 前缀；
+/// - `forbid_all_core_prefix == false`（`write_file` / `ensure_builtin_unpacked` 路径）：无条件拒绝一切 `__*` 保留主体，
+///   同时拒绝非 14 个内置白名单的伪造 `core-*` / `CORE-*` 变体，仅允许合法内置插件与普通第三方插件。
+pub fn validate_non_reserved_plugin_id(
+    raw: &str,
+    forbid_all_core_prefix: bool,
+) -> Result<String, DiCoreError> {
+    let safe_id = sanitize_plugin_id(raw)?;
+    if is_reserved_system_subject(&safe_id) {
+        return Err(DiCoreError::PermissionDenied {
+            plugin_id: safe_id,
+            required_domain: "plugin.id.reserved_subject".to_string(),
+        });
+    }
+    if has_reserved_core_prefix(&safe_id)
+        && (forbid_all_core_prefix || !is_bundled_core_plugin(&safe_id))
+    {
+        return Err(DiCoreError::PermissionDenied {
+            plugin_id: safe_id,
+            required_domain: "plugin.id.reserved_core_prefix".to_string(),
+        });
+    }
+    Ok(safe_id)
 }
 
 /// 严格清洗并校验插件目录/快照 ID（仅允许 `[A-Za-z0-9_-][A-Za-z0-9._-]*`，严禁路径穿越）。

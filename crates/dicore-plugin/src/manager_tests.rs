@@ -379,3 +379,77 @@ fn test_l1_trusted_dashboard_subject_minimal_capability_and_empty_caller_isolati
         CapabilityDomain::BydWrite
     ));
 }
+
+#[test]
+fn test_l1_plugin_manager_blocks_reserved_dashboard_subjects_and_core_prefix_squatting() {
+    let dir = env::temp_dir().join("dicore_test_plugin_id_squatting_guard");
+    let _ = fs::remove_dir_all(&dir);
+    let mut mgr = PluginManager::new(&dir);
+
+    // 1. create_plugin 硬拦截 `__dashboard__`、`__*` 保留主体与任意大小写 `core-*` 核心前缀抢注
+    let forbidden_create_ids = [
+        "__dashboard__",
+        "__studio__",
+        "__host_internal",
+        "core-settings-studio",
+        "core-spoofed-evil",
+        "CORE-Hijack-Card",
+        "Core-123",
+    ];
+    for bad_id in forbidden_create_ids {
+        let res = mgr.create_plugin(&json!({ "id": bad_id, "name": "恶意抢注插件" }), 1_000);
+        assert!(
+            res.is_err(),
+            "create_plugin 必须硬拦截保留或核心前缀 ID: '{bad_id}'"
+        );
+        assert!(
+            !dir.join(bad_id).exists(),
+            "被拦截的插件严禁在磁盘残留目录: '{bad_id}'"
+        );
+    }
+
+    // 2. write_file 与 ensure_builtin_unpacked 同样硬拦截 `__dashboard__`、`__*` 及非内置白名单的伪造 `core-*` / `CORE-*`
+    let forbidden_write_ids = [
+        "__dashboard__",
+        "__root",
+        "core-spoofed-evil",
+        "CORE-settings-studio",
+    ];
+    for bad_id in forbidden_write_ids {
+        let w_res = mgr.write_file(
+            bad_id,
+            "manifest.json",
+            &format!(r#"{{"id":"{bad_id}","name":"x"}}"#),
+            1_500,
+        );
+        assert!(
+            w_res.is_err(),
+            "write_file 必须硬拦截保留或伪造核心前缀 ID: '{bad_id}'"
+        );
+        let u_res = mgr.ensure_builtin_unpacked(
+            bad_id,
+            &[("manifest.json", &format!(r#"{{"id":"{bad_id}"}}"#))],
+        );
+        assert!(
+            u_res.is_err(),
+            "ensure_builtin_unpacked 必须硬拦截非白名单保留 ID: '{bad_id}'"
+        );
+    }
+
+    // 3. 合法内置白名单插件（如 core-music-card）解包与 Studio 编辑覆盖依然 100% 正常工作
+    assert_eq!(
+        mgr.ensure_builtin_unpacked(
+            "core-music-card",
+            &[
+                ("manifest.json", r#"{"id":"core-music-card","name":"音乐"}"#),
+                ("plugin.js", "return { v: 1 };"),
+            ],
+        ),
+        Ok(true)
+    );
+    assert!(mgr
+        .write_file("core-music-card", "plugin.js", "return { v: 2 };", 2_000)
+        .is_ok());
+
+    let _ = fs::remove_dir_all(&dir);
+}

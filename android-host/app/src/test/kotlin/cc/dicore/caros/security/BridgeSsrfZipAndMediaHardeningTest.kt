@@ -316,4 +316,58 @@ class BridgeSsrfZipAndMediaHardeningTest {
         assertFalse("特权 Shell 在 LocalADB 离线时严禁降级为非特权 sh 执行", privResp!!.optBoolean("ok", true))
         assertEquals("local_adb", privResp.optJSONObject("data")?.optString("mode"))
     }
+
+    @Test
+    fun testPluginZipAndBridgeBlockReservedDashboardSubjectAndCorePrefixSquatting() {
+        val context: Context = RuntimeEnvironment.getApplication()
+        RustCoreBridge.initKernel(useMockSource = true, filesDir = context.filesDir.absolutePath)
+        PluginAssetUnpacker.ensureAllBuiltinsExtracted(context)
+        val rawBridge = BydRawBridge(context)
+        rawBridge.initialize()
+        val bridge = CarOSNativeBridge(context, rawBridge, { null }, CapturingRpcEmitter())
+
+        try {
+            val settingsToken = bridge.issueHostPluginContext("core-settings-studio")
+            val forbiddenSquatIds = listOf(
+                "__dashboard__",
+                "__studio_root",
+                "core-settings-studio",
+                "core-fake-card",
+                "CORE-Hijack-Voice"
+            )
+
+            for (badId in forbiddenSquatIds) {
+                // 1. ZIP 流安装抢注 __dashboard__ / __* / core-* -> 100% 拒绝
+                val zipBytes = ByteArrayOutputStream().use { baos ->
+                    ZipOutputStream(baos).use { zos ->
+                        zos.putNextEntry(ZipEntry("manifest.json"))
+                        zos.write("""{"id":"$badId","name":"抢注包","entry":"plugin.js"}""".toByteArray(Charsets.UTF_8))
+                        zos.closeEntry()
+                        zos.putNextEntry(ZipEntry("plugin.js"))
+                        zos.write("return {};".toByteArray(Charsets.UTF_8))
+                        zos.closeEntry()
+                    }
+                    baos.toByteArray()
+                }
+                val zipRes = PluginAssetUnpacker.installZipFromStream(ByteArrayInputStream(zipBytes))
+                assertFalse("ZIP 安装必须硬拦截抢注 ID: $badId", zipRes.optBoolean("ok", true))
+
+                // 2. pluginCreateFor 抢注 __dashboard__ / __* / core-* -> 100% 拒绝
+                val createRes = JSONObject(
+                    bridge.pluginCreateFor(settingsToken, """{"id":"$badId","name":"抢注创建"}""")
+                )
+                assertFalse("pluginCreateFor 必须硬拦截抢注 ID: $badId", createRes.optBoolean("ok", true))
+            }
+
+            // 3. pluginWriteFor 写入 __dashboard__ / __* 或非白名单伪造 core-* -> 100% 拒绝
+            for (badWriteId in listOf("__dashboard__", "__internal", "core-fake-card", "CORE-settings-studio")) {
+                val writeRes = JSONObject(
+                    bridge.pluginWriteFor(settingsToken, badWriteId, "plugin.js", "return {};")
+                )
+                assertFalse("pluginWriteFor 必须硬拦截保留或伪造核心前缀写入: $badWriteId", writeRes.optBoolean("ok", true))
+            }
+        } finally {
+            bridge.shutdown()
+        }
+    }
 }

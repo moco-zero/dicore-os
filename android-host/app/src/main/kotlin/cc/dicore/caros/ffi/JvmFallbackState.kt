@@ -568,15 +568,63 @@ internal object JvmFallbackState {
         return if (f.isFile) f.readText(Charsets.UTF_8) else ""
     }
 
+    private fun validateWritablePluginId(rawId: String, forbidAllCorePrefix: Boolean): String? {
+        val id = rawId.trim()
+        if (id.isEmpty() || id.length > 120 || id.contains("..") || id.contains('/') || id.contains('\\')) {
+            return "非法插件标识: $rawId"
+        }
+        if (id == TRUSTED_DASHBOARD_SUBJECT_ID || id.startsWith("__")) {
+            return "安全沙箱禁止读写或抢注系统保留主体标识: $id"
+        }
+        val hasCorePrefix = id.startsWith("core-", ignoreCase = true)
+        val isBundled = id in cc.dicore.caros.bridge.PluginAssetUnpacker.CORE_BUILTIN_IDS
+        if (hasCorePrefix && (forbidAllCorePrefix || !isBundled)) {
+            return "安全沙箱禁止第三方创建或抢注核心内置插件前缀: $id"
+        }
+        return null
+    }
+
+    @Synchronized
+    fun pluginCreate(specJson: String): String {
+        val spec = runCatching { JSONObject(specJson) }.getOrNull()
+            ?: return """{"ok":false,"error":"插件创建参数 JSON 解析失败"}"""
+        val id = spec.optString("id", "").trim()
+        val idErr = validateWritablePluginId(id, forbidAllCorePrefix = true)
+        if (idErr != null) {
+            return JSONObject().put("ok", false).put("denied", true).put("error", idErr).toString()
+        }
+        val dir = File(pluginsDir(), id)
+        if (dir.exists()) {
+            return JSONObject().put("ok", false).put("error", "插件 '$id' 已存在").toString()
+        }
+        dir.mkdirs()
+        val manifest = JSONObject()
+            .put("id", id)
+            .put("name", spec.optString("name", id).ifBlank { id })
+            .put("version", "1.0.0")
+            .put("slot", spec.optString("slot", "extra-cards").ifBlank { "extra-cards" })
+            .put("enabled", true)
+            .put("builtin", false)
+            .put("entry", "plugin.js")
+        File(dir, "manifest.json").writeText(manifest.toString(2), Charsets.UTF_8)
+        File(dir, "plugin.js").writeText(spec.optString("code", "return {};"), Charsets.UTF_8)
+        return JSONObject().put("ok", true).put("id", id).put("manifest", manifest).toString()
+    }
+
     @Synchronized
     fun pluginWrite(id: String, file: String, content: String): String {
-        val dir = File(pluginsDir(), id).apply { mkdirs() }
+        val cleanId = id.trim()
+        val idErr = validateWritablePluginId(cleanId, forbidAllCorePrefix = false)
+        if (idErr != null) {
+            return JSONObject().put("ok", false).put("denied", true).put("error", idErr).toString()
+        }
+        val dir = File(pluginsDir(), cleanId).apply { mkdirs() }
         val target = File(dir, file)
         if (target.isFile) {
             File(dir, "$file.bak").writeText(target.readText(Charsets.UTF_8), Charsets.UTF_8)
         }
         target.writeText(content, Charsets.UTF_8)
-        return JSONObject().put("ok", true).put("id", id).put("file", file).put("bytes", content.length).put("backupCount", 1).toString()
+        return JSONObject().put("ok", true).put("id", cleanId).put("file", file).put("bytes", content.length).put("backupCount", 1).toString()
     }
 
     @Synchronized

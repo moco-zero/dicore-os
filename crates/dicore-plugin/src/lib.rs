@@ -24,7 +24,8 @@ pub use dicore_protocol::DICORE_PROTOCOL_VERSION;
 pub use gateway::{is_trusted_dashboard_domain, CapabilityGateway};
 pub use manager::PluginManager;
 pub use manifest::{
-    is_bundled_core_plugin, is_trusted_dashboard_subject, sanitize_plugin_id,
-    validate_flat_plugin_filename, PluginManifest, RuntimeManifest, BUILTIN_CORE_PLUGIN_IDS,
+    has_reserved_core_prefix, is_bundled_core_plugin, is_reserved_system_subject,
+    is_trusted_dashboard_subject, sanitize_plugin_id, validate_flat_plugin_filename,
+    validate_non_reserved_plugin_id, PluginManifest, RuntimeManifest, BUILTIN_CORE_PLUGIN_IDS,
     TRUSTED_DASHBOARD_SUBJECT_ID,
 };

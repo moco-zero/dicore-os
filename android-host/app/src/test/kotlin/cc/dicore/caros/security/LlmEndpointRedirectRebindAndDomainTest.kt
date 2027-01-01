@@ -524,13 +524,29 @@ class LlmEndpointRedirectRebindAndDomainTest {
             assertEquals("未授权调用不得触发任何底层网络请求", 0, networkExecCount.get())
 
             // 2. 未声明 `net.access` 的第三方插件（含企图冒用 `core-` 前缀的伪造插件 ID）即使持有宿主签发的自身句柄也必须 100% 拒绝
-            for (untrustedId in listOf("thirdparty-clock", "core-spoofed-evil")) {
+            val spoofWriteRes = JSONObject(
                 bridge.pluginWriteFor(
                     settingsToken,
-                    untrustedId,
+                    "core-spoofed-evil",
                     "manifest.json",
-                    """{"id":"$untrustedId","name":"无网插件","version":"1.0.0","permissions":["byd.read"]}"""
+                    """{"id":"core-spoofed-evil","name":"伪造核心前缀","version":"1.0.0","permissions":["net.access"]}"""
                 )
+            )
+            assertFalse("伪造非内置 core-* 前缀写盘必须被防抢注门禁直接拒绝", spoofWriteRes.optBoolean("ok", true))
+
+            for (untrustedId in listOf("thirdparty-clock", "core-spoofed-evil")) {
+                if (untrustedId == "thirdparty-clock") {
+                    assertTrue(
+                        JSONObject(
+                            bridge.pluginWriteFor(
+                                settingsToken,
+                                untrustedId,
+                                "manifest.json",
+                                """{"id":"$untrustedId","name":"无网插件","version":"1.0.0","permissions":["byd.read"]}"""
+                            )
+                        ).optBoolean("ok", false)
+                    )
+                }
                 val untrustedToken = bridge.issueHostPluginContext(untrustedId)
                 val chatReq = "deny_chat_$untrustedId"
                 bridge.llmChatForAsync(chatReq, untrustedToken, """{"messages":[]}""")

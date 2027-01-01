@@ -333,7 +333,7 @@ object RustCoreBridge {
     fun pluginCreate(specJson: String): String = if (isNativeLoaded) {
         nativePluginCreate(specJson)
     } else {
-        """{"ok":true}"""
+        JvmFallbackState.pluginCreate(specJson)
     }
 
     fun pluginSetEnabled(pluginId: String, enabled: Boolean): String = if (isNativeLoaded) {
