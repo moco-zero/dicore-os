@@ -316,10 +316,12 @@ def audit_single_apk(
         raise RuntimeError(f"[{apk_name}] 严禁使用 Android Debug 临时调试证书签名！")
     if not os.environ.get("DICORE_KEYSTORE_PATH") and "CN=DiCore CarOS" not in sign_out:
         raise RuntimeError(f"[{apk_name}] 未使用项目持久化发布证书 CN=DiCore CarOS 签名:\n{sign_out}")
-    digest_match = re.search(r"Signer #1 certificate SHA-256 digest:\s*([0-9a-fA-F]+)", sign_out)
+    digest_match = re.search(
+        r"certificate SHA-256 digest:\s*([0-9a-fA-F:]+)", sign_out, re.IGNORECASE
+    )
     if not digest_match:
-        raise RuntimeError(f"[{apk_name}] 无法提取签名证书 SHA-256 指纹")
-    cert_sha256 = digest_match.group(1).lower()
+        raise RuntimeError(f"[{apk_name}] 无法提取签名证书 SHA-256 指纹:\n{sign_out}")
+    cert_sha256 = digest_match.group(1).replace(":", "").lower()
 
     # 3. aapt2 xmltree + AXML 二进制字符串池 + 原始字节流三重 AndroidManifest.xml 校验
     xmltree = dump_manifest_xmltree(aapt2, apk_path)
