@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use dicore_config::redact_sensitive_text;
+use dicore_protocol::redact_sensitive_text;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 

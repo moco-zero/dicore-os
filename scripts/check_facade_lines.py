@@ -32,11 +32,15 @@ BINARY_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico", ".jar", "
 
 # 严禁出现在门面文件中的业务实现或测试定义模式
 FORBIDDEN_PATTERNS = [
-    (re.compile(r"^\s*(pub\s+)?struct\s+"), "严禁在门面文件定义 struct"),
-    (re.compile(r"^\s*(pub\s+)?enum\s+"), "严禁在门面文件定义 enum"),
-    (re.compile(r"^\s*(pub\s+)?trait\s+"), "严禁在门面文件定义 trait"),
-    (re.compile(r"^\s*(pub\s+)?(async\s+)?(extern\s+\"[^\"]+\"\s+)?fn\s+"), "严禁在门面文件编写函数实现"),
-    (re.compile(r"^\s*(pub\s+)?const\s+"), "严禁在门面文件定义业务常量"),
+    (re.compile(r"^\s*(pub(\([^)]*\))?\s+)?struct\s+"), "严禁在门面文件定义 struct"),
+    (re.compile(r"^\s*(pub(\([^)]*\))?\s+)?enum\s+"), "严禁在门面文件定义 enum"),
+    (re.compile(r"^\s*(pub(\([^)]*\))?\s+)?trait\s+"), "严禁在门面文件定义 trait"),
+    (re.compile(r"^\s*(pub(\([^)]*\))?\s+)?(async\s+)?(unsafe\s+)?(extern\s+\"[^\"]+\"\s+)?fn\s+"), "严禁在门面文件编写函数实现"),
+    (re.compile(r"^\s*(pub(\([^)]*\))?\s+)?const\s+"), "严禁在门面文件定义业务常量"),
+    (re.compile(r"^\s*(pub(\([^)]*\))?\s+)?static\s+"), "严禁在门面文件定义全局静态状态 static"),
+    (re.compile(r"^\s*(pub(\([^)]*\))?\s+)?type\s+"), "严禁在门面文件定义业务类型别名 type"),
+    (re.compile(r"^\s*(unsafe\s+)?impl(\s|<)"), "严禁在门面文件编写 impl 实现块"),
+    (re.compile(r"^\s*macro_rules!\s+"), "严禁在门面文件定义 macro_rules! 宏实现"),
     (re.compile(r"^\s*#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]"), "严禁在门面文件堆砌单元测试"),
 ]
 

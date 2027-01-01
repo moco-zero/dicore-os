@@ -8,6 +8,7 @@ pub mod command;
 pub mod error;
 pub mod event;
 pub mod feature_id;
+pub mod redaction;
 pub mod rpc;
 pub mod telemetry;
 pub mod telemetry_fingerprint;
@@ -22,6 +23,7 @@ pub use feature_id::{
     classify_feature_code, BydFeatureId, FeatureSafetyClass, FORBIDDEN_FEATURE_BRAKE_TORQUE,
     FORBIDDEN_FEATURE_POWERTRAIN_REQUEST, FORBIDDEN_FEATURE_STEERING_TORQUE,
 };
+pub use redaction::{is_sensitive_kv_key, redact_sensitive_text};
 pub use rpc::{BydActionResult, FeatureEntry, HardwareWriteOp, RpcResultPayload};
 pub use telemetry::TelemetrySnapshot;
 pub use vehicle::{

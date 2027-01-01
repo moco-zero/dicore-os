@@ -4,9 +4,9 @@
 > **核心理念**：“前端表现层 1:1 像素级还原，Android 极薄双层宿主做壳与桥，底层核心引擎全量下沉 Rust 微内核。”
 
 - **Android 应用包名**：`cc.dicore.caros`
-- **当前版本**：`v0.2.1`（Phase 2：1:1 原版前端 UI 还原 + 底层全量 Rust 微内核重构 + 宿主桥接 1:1 契约精修）
+- **当前版本**：`v0.2.3`（双 Flavor 直装免拦截 + WebView 虚拟安全域沙箱隔离 + 零抖动遥测与 KV 异步防抖落盘）
 - **开源许可证**：底层微内核与宿主桥接层采用 `Apache-2.0`（前端 UI 资产来源详见 [`NOTICE`](./NOTICE)）
-- **兼容平台**：Android 7.0 ~ Android 15+（覆盖 DiLink 2.0 / 3.0 / 4.0 / 5.0 车机、手机及电脑端 1920x1080@280dpi 车机模拟器）
+- **兼容平台**：Android 7.0 ~ Android 15+（`minSdk 24`, `targetSdk 30`，深度适配比亚迪 DiLink 2.0 / 3.0 / 4.0 / 5.0 车机、手机及电脑端 1920x1080@280dpi 车机模拟器）
 
 ---
 
@@ -25,10 +25,10 @@ dicore-os/
 │   ├── dicore-auto/               # 虚拟时钟条件联动状态机、LRC 歌词 +150ms 前瞻解析与方控 0x130/0x125 按键映射
 │   ├── dicore-plugin/             # PluginManager(内置解包/原子写/乐观锁/8 版本 .backups 回滚) + 7 域 CapabilityGateway
 │   └── dicore-ffi/                # 按域拆分的 JNI 安全出口(guard/runtime/jni_bus/jni_plugin/jni_config/jni_adb, 100% catch_unwind)
-├── android-host/                  # Android 极薄双层 WebView 宿主（cc.dicore.caros, minSdk 24, targetSdk 34）
+├── android-host/                  # Android 极薄双层 WebView 宿主（cc.dicore.caros, minSdk 24, targetSdk 30, bydDirect/standardLauncher 双 Flavor）
 │   └── app/src/main/
-│       ├── assets/                # 1:1 完整挂载原版 dashboard、12 套主题壁纸图标与全部 14 个 core-* 内置插件
-│       └── kotlin/cc/dicore/caros/# Layer 0 PipDisplayHost + Layer 1 CarDashboardWebView("CarOSNative") + StudioWindow("Studio") + SimDebugReceiver
+│       ├── assets/                # 1:1 完整挂载原版 dashboard、12 套主题壁纸图标与全部 14 个 core-* 内置插件（由 https://appassets.androidplatform.net 安全托管）
+│       └── kotlin/cc/dicore/caros/# Layer 0 PipDisplayHost + Layer 1 CarDashboardWebView("CarOSNative") + StudioWindow("Studio", 懒加载) + SimDebugReceiver
 ├── scripts/
 │   ├── check_facade_lines.py      # 极简门面（lib.rs/mod.rs <= 60 行零业务堆砌）静态架构门禁
 │   └── audit_apk.py               # L4 签名 APK 双 ABI、16KB 对齐、14 插件前端资产完整性与 <= 8.50 MB 体积门禁

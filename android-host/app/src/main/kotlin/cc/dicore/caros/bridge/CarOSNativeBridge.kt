@@ -2,10 +2,8 @@ package cc.dicore.caros.bridge
 
 import android.content.Context
 import android.content.res.Configuration
-import android.provider.Settings
 import android.webkit.JavascriptInterface
 import cc.dicore.caros.ffi.RustCoreBridge
-import cc.dicore.caros.hardware.BridgeOperatingMode
 import cc.dicore.caros.hardware.BydRawBridge
 import cc.dicore.caros.pip.PipDisplayHost
 import org.json.JSONArray
@@ -52,6 +50,8 @@ class CarOSNativeBridge(
 
     val networkDelegate = NetworkAiDelegate(emitter)
     val systemDelegate = SystemMediaDelegate(context, bydRawBridge, pipHostProvider, emitter)
+    val bydDelegate = BydBridgeDelegate(bydRawBridge, emitter) { task -> submitIo(task) }
+    val sysProviderDelegate = SysProviderDelegate(context, emitter)
 
     /** 释放桥接后台 I/O 线程池（由 `MainActivity.onDestroy()` 统一调用）。 */
     fun shutdown() {
@@ -167,142 +167,47 @@ class CarOSNativeBridge(
 
     @JavascriptInterface
     fun bydCapabilities(): String =
-        RustCoreBridge.getBydCapabilities(systemDelegate.buildPrivilegeCoreJson())
+        bydDelegate.capabilities(systemDelegate.buildPrivilegeCoreJson())
 
     @JavascriptInterface
-    fun bydTelemetry(): String = RustCoreBridge.getBydTelemetry()
+    fun bydTelemetry(): String = bydDelegate.telemetry()
 
     @JavascriptInterface
     fun bydSearchFids(keyword: String?, limit: Int): String =
-        RustCoreBridge.searchBydFids(keyword.orEmpty(), limit)
+        bydDelegate.searchFids(keyword.orEmpty(), limit)
 
     @JavascriptInterface
     fun bydAction(action: String?, paramsJson: String?): String =
         bydActionFor("__dashboard__", action, paramsJson)
 
     @JavascriptInterface
-    fun bydActionFor(pluginId: String?, action: String?, paramsJson: String?): String {
-        val isRealCar = bydRawBridge.operatingMode == BridgeOperatingMode.BYD_HARDWARE_REFLECTION
-        val outStr = RustCoreBridge.executeBydActionFor(
-            pluginId.orEmpty(),
-            action.orEmpty(),
-            paramsJson.orEmpty(),
-            isRealCar
-        )
-        val rustObj = runCatching { JSONObject(outStr) }.getOrNull() ?: return outStr
-        if (!rustObj.optBoolean("ok", false)) {
-            return outStr
-        }
-        if (isRealCar) {
-            val hwOut = bydRawBridge.controller.executeQuickAction(
-                action.orEmpty(),
-                paramsJson.orEmpty(),
-                rustObj
-            )
-            if (hwOut.optBoolean("ok", false)) {
-                submitIo {
-                    val delta = bydRawBridge.sampleRealTelemetryDeltaOnWorker(force = true)
-                    if (delta != null) {
-                        emitter.dispatchEventToJs("car.telemetry", delta.telemetryJson)
-                        if (delta.peripheralChanged) {
-                            emitter.dispatchEventToJs("car.peripherals", delta.telemetryJson)
-                        }
-                    }
-                }
-            }
-            return hwOut.toString()
-        }
-        val delta = RustCoreBridge.pollTelemetryIfChanged(force = true)
-        val snap = delta?.telemetryJson
-            ?: rustObj.optJSONObject("telemetry")?.toString()
-            ?: RustCoreBridge.getBydTelemetry()
-        emitter.dispatchEventToJs("car.telemetry", snap)
-        if (delta?.peripheralChanged == true) {
-            emitter.dispatchEventToJs("car.peripherals", snap)
-        }
-        return outStr
-    }
+    fun bydActionFor(pluginId: String?, action: String?, paramsJson: String?): String =
+        bydDelegate.actionFor(pluginId.orEmpty(), action.orEmpty(), paramsJson.orEmpty())
 
     @JavascriptInterface
     fun bydRead(device: String?, fid: String?): String =
         bydReadFor("__dashboard__", device, fid, "auto")
 
     @JavascriptInterface
-    fun bydReadFor(pluginId: String?, device: String?, fid: String?, kind: String?): String {
-        val preStr = RustCoreBridge.bydReadFor(pluginId.orEmpty(), device.orEmpty(), fid.orEmpty())
-        if (bydRawBridge.operatingMode != BridgeOperatingMode.BYD_HARDWARE_REFLECTION) {
-            return preStr
-        }
-        val preObj = runCatching { JSONObject(preStr) }.getOrNull() ?: return preStr
-        if (!preObj.optBoolean("ok", false)) {
-            return preStr
-        }
-        return bydRawBridge.controller.readFeature(
-            deviceAlias = device.orEmpty(),
-            featureKeyOrHex = fid.orEmpty(),
-            preResolvedFid = preObj.optInt("fid", 0),
-            kind = kind.orEmpty()
-        ).toString()
-    }
+    fun bydReadFor(pluginId: String?, device: String?, fid: String?, kind: String?): String =
+        bydDelegate.readFor(pluginId.orEmpty(), device.orEmpty(), fid.orEmpty(), kind.orEmpty())
 
     @JavascriptInterface
     fun bydWrite(device: String?, fid: String?, value: Int): String =
         bydWriteFor("__dashboard__", device, fid, value)
 
     @JavascriptInterface
-    fun bydWriteFor(pluginId: String?, device: String?, fid: String?, value: Int): String {
-        val preStr = RustCoreBridge.bydWriteFor(pluginId.orEmpty(), device.orEmpty(), fid.orEmpty(), value)
-        if (bydRawBridge.operatingMode != BridgeOperatingMode.BYD_HARDWARE_REFLECTION) {
-            return preStr
-        }
-        val preObj = runCatching { JSONObject(preStr) }.getOrNull() ?: return preStr
-        if (!preObj.optBoolean("ok", false)) {
-            return preStr
-        }
-        return bydRawBridge.controller.writeFeature(
-            deviceAlias = device.orEmpty(),
-            featureKeyOrHex = fid.orEmpty(),
-            preResolvedFid = preObj.optInt("fid", 0),
-            value = value
-        ).toString()
-    }
+    fun bydWriteFor(pluginId: String?, device: String?, fid: String?, value: Int): String =
+        bydDelegate.writeFor(pluginId.orEmpty(), device.orEmpty(), fid.orEmpty(), value)
 
     @JavascriptInterface
-    fun bydWriteArrayFor(pluginId: String?, device: String?, fidsJson: String?, valuesJson: String?): String {
-        val fids = runCatching { JSONArray(fidsJson.orEmpty()) }.getOrNull() ?: JSONArray()
-        val vals = runCatching { JSONArray(valuesJson.orEmpty()) }.getOrNull() ?: JSONArray()
-        if (fids.length() == 0 || fids.length() != vals.length()) {
-            return """{"ok":false,"error":"特征数组与数值数组长度不匹配"}"""
-        }
-        val caller = pluginId.orEmpty()
-        val dev = device.orEmpty()
-        val fidInts = IntArray(fids.length())
-        val valInts = IntArray(vals.length())
-
-        // 逐项调用 RustCoreBridge.bydWriteFor 预检，确保批量写同样 100% 经过 byd.write 权限域与底盘禁写特征码硬防火墙
-        for (i in 0 until fids.length()) {
-            val fidKey = fids.optString(i, "")
-            val itemVal = vals.optInt(i, 0)
-            val preStr = RustCoreBridge.bydWriteFor(caller, dev, fidKey, itemVal)
-            val preObj = runCatching { JSONObject(preStr) }.getOrNull() ?: return preStr
-            if (!preObj.optBoolean("ok", false)) {
-                return preStr
-            }
-            fidInts[i] = preObj.optInt("fid", 0)
-            valInts[i] = itemVal
-        }
-
-        if (bydRawBridge.operatingMode == BridgeOperatingMode.BYD_HARDWARE_REFLECTION) {
-            return bydRawBridge.controller.writeFeatureArray(dev, fidInts, valInts).toString()
-        }
-        return JSONObject()
-            .put("device", dev)
-            .put("count", fids.length())
-            .put("ok", true)
-            .put("simulated", true)
-            .put("channel", "Sim")
-            .toString()
-    }
+    fun bydWriteArrayFor(pluginId: String?, device: String?, fidsJson: String?, valuesJson: String?): String =
+        bydDelegate.writeArrayFor(
+            pluginId.orEmpty(),
+            device.orEmpty(),
+            fidsJson.orEmpty(),
+            valuesJson.orEmpty()
+        )
 
     // ==================== 4. 插件生命周期管理、7 域权限矩阵与挂载诊断 ====================
 
@@ -438,16 +343,8 @@ class CarOSNativeBridge(
     }
 
     @JavascriptInterface
-    fun sysGetProp(pluginId: String?, key: String?): String {
-        val chk = JSONObject(RustCoreBridge.checkPluginDomain(pluginId.orEmpty(), "car.provider"))
-        if (!chk.optBoolean("ok", false)) return chk.toString()
-        val propKey = key?.trim().orEmpty()
-        val value = runCatching {
-            val sp = Class.forName("android.os.SystemProperties")
-            sp.getMethod("get", String::class.java).invoke(null, propKey) as? String
-        }.getOrNull().orEmpty()
-        return JSONObject().put("ok", true).put("key", propKey).put("value", value).toString()
-    }
+    fun sysGetProp(pluginId: String?, key: String?): String =
+        sysProviderDelegate.getSystemProp(pluginId.orEmpty(), key.orEmpty())
 
     @JavascriptInterface
     fun sysQueryProviderAsync(
@@ -460,12 +357,7 @@ class CarOSNativeBridge(
     ) {
         val rid = reqId.orEmpty()
         submitIo {
-            val chk = JSONObject(RustCoreBridge.checkPluginDomain(pluginId.orEmpty(), "car.provider"))
-            if (!chk.optBoolean("ok", false)) {
-                emitter.dispatchEventToJs("rpc.result", chk.put("reqId", rid).toString())
-                return@submitIo
-            }
-            emitter.dispatchRpcResult(rid, ok = true, data = JSONObject().put("uri", uri.orEmpty()).put("rows", JSONArray()))
+            sysProviderDelegate.queryProvider(rid, pluginId.orEmpty(), uri.orEmpty())
         }
     }
 
@@ -473,21 +365,14 @@ class CarOSNativeBridge(
     fun sysSettingAsync(reqId: String?, pluginId: String?, op: String?, ns: String?, key: String?, value: String?) {
         val rid = reqId.orEmpty()
         submitIo {
-            val domain = if (op.equals("put", true)) "sys.control" else "car.provider"
-            val chk = JSONObject(RustCoreBridge.checkPluginDomain(pluginId.orEmpty(), domain))
-            if (!chk.optBoolean("ok", false)) {
-                emitter.dispatchEventToJs("rpc.result", chk.put("reqId", rid).toString())
-                return@submitIo
-            }
-            val k = key?.trim().orEmpty()
-            val cur = runCatching {
-                when (ns?.lowercase()) {
-                    "global" -> Settings.Global.getString(context.contentResolver, k)
-                    "secure" -> Settings.Secure.getString(context.contentResolver, k)
-                    else -> Settings.System.getString(context.contentResolver, k)
-                }
-            }.getOrNull().orEmpty()
-            emitter.dispatchRpcResult(rid, ok = true, data = JSONObject().put("key", k).put("value", value ?: cur))
+            sysProviderDelegate.handleSysSetting(
+                reqId = rid,
+                pluginId = pluginId.orEmpty(),
+                op = op.orEmpty(),
+                ns = ns.orEmpty(),
+                key = key.orEmpty(),
+                value = value
+            )
         }
     }
 
