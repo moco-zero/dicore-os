@@ -260,9 +260,10 @@ def audit_single_apk(
     if f"targetSdkVersion:'{EXPECTED_TARGET_SDK}'" not in badging:
         raise RuntimeError(f"[{apk_name}] targetSdkVersion 必须为 {EXPECTED_TARGET_SDK} 以适配 DiLink 4.0 Android 10！")
 
-    # 2. apksigner V1/V2/V3 持久化证书签名校验
+    # 2. apksigner V1/V2/V3 持久化证书签名校验（显式指定 --min-sdk-version 21 强制 apksigner 同时对 V1 JAR + V2 + V3 全方案执行密码学验签）
     sign_out = subprocess.check_output(
-        [apksigner, "verify", "--verbose", "--print-certs", str(apk_path)], text=True
+        [apksigner, "verify", "--min-sdk-version", "21", "--verbose", "--print-certs", str(apk_path)],
+        text=True,
     )
     v1_ok = "Verified using v1 scheme (JAR signing): true" in sign_out
     v2_ok = "Verified using v2 scheme (APK Signature Scheme v2): true" in sign_out
