@@ -1,10 +1,16 @@
-//! DiCore 微内核运行时单例协调器：串联车况总线、模拟源、联动状态机与 7 域插件权限网关。
+//! DiCore 微内核运行时单例总协调器：统一托管车况总线、SimCar 仿真、插件管理、7 域网关、核心配置/KV 与 Studio 状态。
 
+use std::env;
+use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 use dicore_auto::{AutomationConfig, AutomationEngine, Clock, SystemClock};
-use dicore_bus::{MockVehicleEngine, SignalSource, VehicleBus, DEFAULT_THROTTLE_WINDOW_MS};
-use dicore_plugin::{CapabilityGateway, PluginManifest};
+use dicore_bus::{
+    FeatureIndex, MockVehicleEngine, SessionTripMeter, SignalSource, SimCar, VehicleBus,
+    DEFAULT_THROTTLE_WINDOW_MS,
+};
+use dicore_config::{HostConfigStore, KvStore, StudioModelStore};
+use dicore_plugin::{CapabilityGateway, PluginManager, PluginManifest, StudioDiagnostics};
 use dicore_protocol::{
     AutoAction, BydFeatureId, ControlCommand, DiCoreError, KernelEvent, DICORE_PROTOCOL_VERSION,
 };
@@ -29,12 +35,25 @@ pub fn with_global_runtime<R, F: FnOnce(&mut DiCoreRuntime) -> R>(f: F) -> R {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KernelInitOptions {
     /// 增量状态推送时间窗（ms，默认 60ms）。
+    #[serde(default = "default_throttle_ms")]
     pub throttle_window_ms: u64,
-    /// 是否默认启用离线 `MockVehicleEngine` 模拟车况源。
+    /// 是否默认启用离线模拟车况源（真车 `bydSdkAvailable == false` 时为 `true`）。
+    #[serde(default = "default_true")]
     pub use_mock_source: bool,
+    /// Android 宿主私有数据根目录（`Context.getFilesDir()`），用于绑定持久化 `sim_car.json`、`plugins/`、配置与 KV。
+    #[serde(default)]
+    pub files_dir: Option<String>,
     /// 可选联动规则阈值配置。
     #[serde(default)]
     pub automation: AutomationConfig,
+}
+
+fn default_throttle_ms() -> u64 {
+    DEFAULT_THROTTLE_WINDOW_MS
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for KernelInitOptions {
@@ -42,6 +61,7 @@ impl Default for KernelInitOptions {
         Self {
             throttle_window_ms: DEFAULT_THROTTLE_WINDOW_MS,
             use_mock_source: true,
+            files_dir: None,
             automation: AutomationConfig::default(),
         }
     }
@@ -56,21 +76,22 @@ pub struct PluginCommandEnvelope {
     pub command: ControlCommand,
 }
 
-/// DiCore 微内核运行时总协调器。
+/// DiCore v2.0 微内核运行时总协调器。
 pub struct DiCoreRuntime {
-    /// 车况信号清洗与增量节流总线。
-    bus: VehicleBus,
-    /// 非比亚迪环境无缝接管的离线模拟车况源。
-    mock_engine: MockVehicleEngine,
-    /// 当前是否处于模拟车况源驱动模式。
-    use_mock_source: bool,
-    /// 条件联动状态机引擎。
-    auto_engine: AutomationEngine,
-    /// 7 域细粒度插件能力权限网关。
-    gateway: CapabilityGateway,
-    /// 暂存尚未被宿主拉取的自动化联动动作队列。
+    pub(crate) bus: VehicleBus,
+    pub(crate) mock_engine: MockVehicleEngine,
+    pub(crate) use_mock_source: bool,
+    pub(crate) sim_car: SimCar,
+    pub(crate) feature_index: FeatureIndex,
+    pub(crate) trip_meter: SessionTripMeter,
+    pub(crate) auto_engine: AutomationEngine,
+    pub(crate) gateway: CapabilityGateway,
+    pub(crate) plugin_manager: PluginManager,
+    pub(crate) diagnostics: StudioDiagnostics,
+    pub(crate) core_config: HostConfigStore,
+    pub(crate) kv_store: KvStore,
+    pub(crate) studio_model: StudioModelStore,
     pending_actions: Vec<AutoAction>,
-    /// 生产环境默认系统时钟。
     sys_clock: SystemClock,
 }
 
@@ -81,32 +102,75 @@ impl Default for DiCoreRuntime {
 }
 
 impl DiCoreRuntime {
-    /// 创建具备内置卡片权限的微内核运行时实例。
+    /// 创建具备 14 个核心内置插件默认授权与默认车况状态的微内核运行时实例。
     pub fn new() -> Self {
+        let sys_clock = SystemClock;
+        let boot_ms = sys_clock.now_ms();
+        let default_plugins_dir = env::temp_dir().join("dicore_runtime_plugins");
+        let feature_index = FeatureIndex::with_builtin_catalog();
+        let mut sim_car = SimCar::new();
+        sim_car.snapshot_mut().feature_count = feature_index.len();
+        sim_car.snapshot_mut().trip_id = boot_ms.to_string();
+
         Self {
             bus: VehicleBus::new(DEFAULT_THROTTLE_WINDOW_MS),
             mock_engine: MockVehicleEngine::new(),
             use_mock_source: true,
+            sim_car,
+            feature_index,
+            trip_meter: SessionTripMeter::new(boot_ms),
             auto_engine: AutomationEngine::new(),
             gateway: CapabilityGateway::with_builtin_cards(),
+            plugin_manager: PluginManager::new(default_plugins_dir),
+            diagnostics: StudioDiagnostics::new(),
+            core_config: HostConfigStore::new(),
+            kv_store: KvStore::new(),
+            studio_model: StudioModelStore::new(),
             pending_actions: Vec::new(),
-            sys_clock: SystemClock,
+            sys_clock,
         }
     }
 
-    /// 使用配置参数重置并初始化微内核。
+    /// 使用配置参数重置并初始化微内核，同时绑定宿主持久化目录（若提供 `files_dir`）。
     pub fn init_with_options(&mut self, opts: KernelInitOptions) -> serde_json::Value {
+        let boot_ms = self.now_system_ms();
         self.bus = VehicleBus::new(opts.throttle_window_ms);
         self.mock_engine = MockVehicleEngine::new();
         self.use_mock_source = opts.use_mock_source;
         self.auto_engine = AutomationEngine::with_config(opts.automation);
         self.gateway = CapabilityGateway::with_builtin_cards();
+        self.trip_meter = SessionTripMeter::new(boot_ms);
         self.pending_actions.clear();
+
+        if let Some(ref raw_dir) = opts.files_dir {
+            let trimmed = raw_dir.trim();
+            if !trimmed.is_empty() {
+                self.bind_files_dir(PathBuf::from(trimmed));
+            }
+        }
+        self.sim_car.snapshot_mut().byd_sdk = !self.use_mock_source;
+        self.sim_car.snapshot_mut().feature_count = self.feature_index.len();
+        self.sim_car.snapshot_mut().trip_id = boot_ms.to_string();
+
         serde_json::json!({
             "protocol_version": DICORE_PROTOCOL_VERSION,
             "use_mock_source": self.use_mock_source,
             "registered_plugins": self.gateway.registered_count(),
+            "feature_count": self.feature_index.len(),
         })
+    }
+
+    /// 将微内核下属全部持久化存储统一挂载至指定根目录（如 Android `<filesDir>`）。
+    pub fn bind_files_dir(&mut self, root: PathBuf) {
+        self.sim_car.set_storage_path(root.join("sim_car.json"));
+        self.plugin_manager = PluginManager::new(root.join("plugins"));
+        self.gateway
+            .set_overrides_storage_path(root.join("plugin_permissions.json"));
+        self.core_config
+            .set_storage_path(root.join("core_config.json"));
+        self.kv_store.set_storage_path(root.join("kv_store.json"));
+        self.studio_model
+            .set_storage_path(root.join("studio_model.json"));
     }
 
     /// 动态注册第三方或扩展插件清单。
@@ -140,7 +204,7 @@ impl DiCoreRuntime {
         Ok(actions)
     }
 
-    /// 推进模拟车况源（当 `use_mock_source == true` 时）与联动引擎，返回合并事件帧。
+    /// 推进模拟车况源与联动引擎，返回合并事件帧。
     pub fn tick_mock_and_auto(&mut self, delta_ms: u64, now_ms: u64) -> KernelEvent {
         if self.use_mock_source && !self.bus.is_standby_suspended() {
             self.mock_engine.sample_tick(delta_ms, &mut self.bus);
@@ -165,7 +229,6 @@ impl DiCoreRuntime {
             serde_json::from_str(request_json).map_err(|e| DiCoreError::InvalidPayload {
                 reason: format!("插件请求 JSON 解析失败: {e}"),
             })?;
-
         let domain = self.gateway.authorize(&req.plugin_id, &req.command)?;
         match req.command {
             ControlCommand::ReadVehicleSnapshot => Ok(serde_json::json!({

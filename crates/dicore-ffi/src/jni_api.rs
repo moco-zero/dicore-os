@@ -8,28 +8,8 @@ use jni::objects::{JClass, JString};
 use jni::sys::{jboolean, jdouble, jint, jlong, jstring, JNI_TRUE};
 use jni::JNIEnv;
 
-use crate::guard::{run_guarded_json, trigger_controlled_panic_json};
+use crate::guard::{into_jstring, read_jstring, run_guarded_json, trigger_controlled_panic_json};
 use crate::runtime::{with_global_runtime, KernelInitOptions};
-
-/// 安全读取 JVM 传入的 `JString`（当指针为空或转换异常时返回结构化 [`DiCoreError`]）。
-fn read_jstring(env: &mut JNIEnv<'_>, input: &JString<'_>) -> Result<String, DiCoreError> {
-    if input.is_null() {
-        return Ok(String::new());
-    }
-    env.get_string(input)
-        .map(Into::into)
-        .map_err(|e| DiCoreError::InvalidPayload {
-            reason: format!("JNI 字符串解码失败: {e}"),
-        })
-}
-
-/// 将 Rust UTF-8 JSON 字符串安全包装为 JVM `jstring` 返回（失败时退化为空指针保护，不引发崩溃）。
-fn into_jstring(env: &JNIEnv<'_>, json: &str) -> jstring {
-    match env.new_string(json) {
-        Ok(s) => s.into_raw(),
-        Err(_) => std::ptr::null_mut(),
-    }
-}
 
 /// 初始化 DiCore Rust 微内核运行时（配置合并节流时间窗、模拟源开关与自动化规则阈值）。
 #[no_mangle]

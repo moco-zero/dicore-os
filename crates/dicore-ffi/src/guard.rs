@@ -4,6 +4,9 @@ use std::any::Any;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use dicore_protocol::DiCoreError;
+use jni::objects::JString;
+use jni::sys::jstring;
+use jni::JNIEnv;
 use serde::{Deserialize, Serialize};
 
 /// 跨 JNI 统一返回给 Android JVM 宿主的 JSON 响应信封。
@@ -62,6 +65,67 @@ where
             let err = DiCoreError::FfiPanicIsolated { reason: detail };
             serialize_or_fallback(&FfiEnvelope::<()>::from_error(&err))
         }
+    }
+}
+
+/// 在 `catch_unwind` 异常防火墙保护下执行直接返回前端标准 JSON 值（或原始字符串）的闭包。
+///
+/// 专用于 `CarOSNative` / `Studio` 同名桥接接口：成功时直接输出契约要求的 JSON 文本，
+/// 发生错误或未预期 Panic 时 100% 捕获并返回 `{"ok":false,"error":"..."}` 安全降级 JSON。
+pub fn run_guarded_direct_json<F>(operation: F) -> String
+where
+    F: FnOnce() -> Result<serde_json::Value, DiCoreError>,
+{
+    let caught = catch_unwind(AssertUnwindSafe(operation));
+    match caught {
+        Ok(Ok(val)) => serde_json::to_string(&val)
+            .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"序列化失败\"}".to_string()),
+        Ok(Err(err)) => serde_json::json!({
+            "ok": false,
+            "error_code": err.error_code(),
+            "error": err.to_string(),
+        })
+        .to_string(),
+        Err(panic_payload) => {
+            let detail = extract_panic_message(panic_payload.as_ref());
+            serde_json::json!({
+                "ok": false,
+                "error_code": "FFI_PANIC_ISOLATED",
+                "error": format!("FFI 异常防火墙已安全拦截内部 Panic: {detail}"),
+            })
+            .to_string()
+        }
+    }
+}
+
+/// 在 `catch_unwind` 异常防火墙保护下执行直接返回原始文本（如 `getKv`、`pluginRead`）的闭包。
+pub fn run_guarded_raw_string<F>(fallback: &str, operation: F) -> String
+where
+    F: FnOnce() -> String,
+{
+    match catch_unwind(AssertUnwindSafe(operation)) {
+        Ok(text) => text,
+        Err(_) => fallback.to_string(),
+    }
+}
+
+/// 安全读取 JVM 传入的 `JString`（指针为空或编码异常时返回结构化错误，零崩溃）。
+pub fn read_jstring(env: &mut JNIEnv<'_>, input: &JString<'_>) -> Result<String, DiCoreError> {
+    if input.is_null() {
+        return Ok(String::new());
+    }
+    env.get_string(input)
+        .map(Into::into)
+        .map_err(|e| DiCoreError::InvalidPayload {
+            reason: format!("JNI 字符串解码失败: {e}"),
+        })
+}
+
+/// 将 Rust UTF-8 字符串安全包装为 JVM `jstring` 返回（失败时返回空指针保护，不引发 SIGABRT）。
+pub fn into_jstring(env: &JNIEnv<'_>, text: &str) -> jstring {
+    match env.new_string(text) {
+        Ok(s) => s.into_raw(),
+        Err(_) => std::ptr::null_mut(),
     }
 }
 

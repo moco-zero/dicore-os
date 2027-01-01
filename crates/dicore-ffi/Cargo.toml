@@ -20,6 +20,8 @@ workspace = true
 [dependencies]
 dicore-protocol.workspace = true
 dicore-bus.workspace = true
+dicore-config.workspace = true
+dicore-adb.workspace = true
 dicore-auto.workspace = true
 dicore-plugin.workspace = true
 jni.workspace = true

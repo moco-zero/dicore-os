@@ -1,0 +1,455 @@
+//! 车况遥测、`SimCar` 仿真、`BYDAutoFeatureIds` 检索、快捷车控与 LRC/方控领域的 JNI 安全出口。
+
+use dicore_auto::{lyric_window_at, parse_lrc, resolve_bound_action, resolve_byd_steering_key};
+use dicore_bus::{coerce_and_apply, execute_quick_action};
+use dicore_plugin::{is_bundled_core_plugin, CapabilityDomain};
+use dicore_protocol::DiCoreError;
+use jni::objects::{JClass, JString};
+use jni::sys::{jboolean, jint, jlong, jstring, JNI_TRUE};
+use jni::JNIEnv;
+use serde_json::{json, Value};
+
+use crate::guard::{into_jstring, read_jstring, run_guarded_direct_json};
+use crate::runtime::{with_global_runtime, DiCoreRuntime};
+
+/// 获取当前最新 45+ 字段标准 `car.telemetry` JSON 字符串（对应 `CarOSNative.bydTelemetry()`）。
+#[no_mangle]
+pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeGetBydTelemetry(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) -> jstring {
+    let out = run_guarded_direct_json(|| {
+        with_global_runtime(|rt| {
+            let now = rt.now_system_ms();
+            let boot = rt.sim_car.snapshot().trip_id.parse::<u64>().unwrap_or(now);
+            let snap = rt.sim_car.snapshot_mut();
+            snap.ts = now;
+            snap.trip_seconds = now.saturating_sub(boot) / 1000;
+            snap.feature_count = rt.feature_index.len();
+            serde_json::to_value(&*snap).map_err(|e| DiCoreError::InvalidPayload {
+                reason: format!("遥测序列化失败: {e}"),
+            })
+        })
+    });
+    into_jstring(&env, &out)
+}
+
+/// 获取 `CarOSNative.bydCapabilities()` 标准能力与通道诊断 JSON。
+#[no_mangle]
+pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeGetBydCapabilities(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    privilege_core_json: JString<'_>,
+) -> jstring {
+    let out = run_guarded_direct_json(|| {
+        let priv_raw = read_jstring(&mut env, &privilege_core_json)?;
+        let priv_val: Value = serde_json::from_str(&priv_raw).unwrap_or_else(|_| json!({}));
+        with_global_runtime(|rt| {
+            let snap = rt.sim_car.snapshot();
+            let byd_sdk = !rt.use_mock_source;
+            Ok(json!({
+                "bydSdk": byd_sdk,
+                "featureCount": rt.feature_index.len(),
+                "genericReadReady": !byd_sdk,
+                "genericWriteReady": !byd_sdk,
+                "controlRestricted": byd_sdk,
+                "controlChannel": if byd_sdk { "SDK" } else { "Sim" },
+                "channelStatus": snap.channel_status,
+                "privilegeCore": priv_val,
+                "available": [
+                    "speed", "soc", "acOn", "steeringAngleDeg", "lowBeam", "drlOn",
+                    "headlightLevel", "maintRemainKm", "maintRemainDays", "gear",
+                    "belt", "doorOpen", "windows", "wiperOn", "slope",
+                    "driverSeatHeat", "driverSeatVent", "socTarget", "tsrOn", "screenOn"
+                ],
+                "windows": snap.windows,
+                "tsrOn": snap.tsr_on,
+                "screenOn": snap.screen_on,
+            }))
+        })
+    });
+    into_jstring(&env, &out)
+}
+
+/// 批量注入真车反射扫描到的 `BYDAutoFeatureIds` 表（JSON 对象 `{"NAME": id}`）。
+#[no_mangle]
+pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeLoadReflectedFids(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    fids_json: JString<'_>,
+) -> jstring {
+    let out = run_guarded_direct_json(|| {
+        let raw = read_jstring(&mut env, &fids_json)?;
+        let parsed: Value =
+            serde_json::from_str(&raw).map_err(|e| DiCoreError::InvalidPayload {
+                reason: format!("解析反射 FeatureIds 失败: {e}"),
+            })?;
+        let mut pairs = Vec::new();
+        if let Some(obj) = parsed.as_object() {
+            for (k, v) in obj {
+                if let Some(id) = v.as_i64().and_then(|n| i32::try_from(n).ok()) {
+                    pairs.push((k.clone(), id));
+                }
+            }
+        }
+        with_global_runtime(|rt| {
+            rt.feature_index.load_reflected_catalog(pairs);
+            let count = rt.feature_index.len();
+            rt.sim_car.snapshot_mut().feature_count = count;
+            Ok(json!({ "ok": true, "count": count }))
+        })
+    });
+    into_jstring(&env, &out)
+}
+
+/// 多关键词 `|` 检索 `BYDAutoFeatureIds`（对应 `CarOSNative.bydSearchFids(keyword, limit)`）。
+#[no_mangle]
+pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeSearchBydFids(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    keyword: JString<'_>,
+    limit: jint,
+) -> jstring {
+    let out = run_guarded_direct_json(|| {
+        let kw = read_jstring(&mut env, &keyword)?;
+        let lim = usize::try_from(limit.max(1)).unwrap_or(50);
+        with_global_runtime(|rt| {
+            let entries = rt.feature_index.search_fids(&kw, lim);
+            serde_json::to_value(entries).map_err(|e| DiCoreError::InvalidPayload {
+                reason: format!("序列化特征检索结果失败: {e}"),
+            })
+        })
+    });
+    into_jstring(&env, &out)
+}
+
+/// 执行带 `byd.write` 权限校验与 27 项白名单编排的快捷车控（对应 `bydAction` / `bydActionFor`）。
+#[no_mangle]
+pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeExecuteBydActionFor(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    plugin_id: JString<'_>,
+    action: JString<'_>,
+    params_json: JString<'_>,
+    is_real_car: jboolean,
+) -> jstring {
+    let out = run_guarded_direct_json(|| {
+        let caller = read_jstring(&mut env, &plugin_id)?;
+        let act = read_jstring(&mut env, &action)?;
+        let params_raw = read_jstring(&mut env, &params_json)?;
+        let params: Value = if params_raw.trim().is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str(&params_raw).unwrap_or_else(|_| json!({}))
+        };
+        let real = is_real_car == JNI_TRUE;
+        with_global_runtime(|rt| execute_byd_action_in_runtime(rt, &caller, &act, &params, real))
+    });
+    into_jstring(&env, &out)
+}
+
+/// 通用底层特征读取（校验 `byd.read` 并解析 `fid`，对应 `bydReadFor`）。
+#[no_mangle]
+pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeBydReadFor(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    plugin_id: JString<'_>,
+    device: JString<'_>,
+    fid_or_key: JString<'_>,
+) -> jstring {
+    let out = run_guarded_direct_json(|| {
+        let caller = read_jstring(&mut env, &plugin_id)?;
+        let dev = read_jstring(&mut env, &device)?;
+        let fk = read_jstring(&mut env, &fid_or_key)?;
+        with_global_runtime(|rt| {
+            let declared = declared_perms_of(rt, &caller);
+            let builtin = is_bundled_core_plugin(&caller);
+            if !rt
+                .gateway
+                .is_domain_granted(&caller, builtin, &declared, CapabilityDomain::BydRead)
+            {
+                return Ok(rt.gateway.denied_json(&caller, CapabilityDomain::BydRead));
+            }
+            let Some(fid) = rt.feature_index.resolve_id(&fk) else {
+                return Ok(json!({
+                    "device": dev,
+                    "feature": fk,
+                    "ok": false,
+                    "error": format!("未找到 FeatureId: {fk}"),
+                }));
+            };
+            #[allow(clippy::cast_sign_loss)]
+            let hex = format!("0x{:x}", fid as u32);
+            Ok(json!({
+                "device": dev,
+                "feature": fk,
+                "fid": fid,
+                "fidHex": hex,
+                "ok": true,
+                "simulated": rt.use_mock_source,
+                "source": if rt.use_mock_source { "Sim" } else { "SDK" },
+                "value": 0,
+            }))
+        })
+    });
+    into_jstring(&env, &out)
+}
+
+/// 通用底层特征写入预检（校验 `byd.write` 与底盘白名单，对应 `bydWriteFor`）。
+#[no_mangle]
+pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeBydWriteFor(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    plugin_id: JString<'_>,
+    device: JString<'_>,
+    fid_or_key: JString<'_>,
+    value: jint,
+) -> jstring {
+    let out = run_guarded_direct_json(|| {
+        let caller = read_jstring(&mut env, &plugin_id)?;
+        let dev = read_jstring(&mut env, &device)?;
+        let fk = read_jstring(&mut env, &fid_or_key)?;
+        with_global_runtime(|rt| {
+            let trimmed = caller.trim();
+            if !trimmed.is_empty() && trimmed != "__dashboard__" {
+                let declared = declared_perms_of(rt, trimmed);
+                let builtin = is_bundled_core_plugin(trimmed);
+                if !rt.gateway.is_domain_granted(
+                    trimmed,
+                    builtin,
+                    &declared,
+                    CapabilityDomain::BydWrite,
+                ) {
+                    return Ok(rt.gateway.denied_json(trimmed, CapabilityDomain::BydWrite));
+                }
+            }
+            let Some(fid) = rt.feature_index.resolve_id(&fk) else {
+                return Ok(json!({
+                    "device": dev,
+                    "feature": fk,
+                    "value": value,
+                    "ok": false,
+                    "error": format!("未找到 FeatureId: {fk}"),
+                }));
+            };
+            #[allow(clippy::cast_sign_loss)]
+            let hex = format!("0x{:x}", fid as u32);
+            Ok(json!({
+                "device": dev,
+                "feature": fk,
+                "fid": fid,
+                "fidHex": hex,
+                "value": value,
+                "ok": true,
+                "simulated": rt.use_mock_source,
+                "channel": if rt.use_mock_source { "Sim" } else { "SDK" },
+            }))
+        })
+    });
+    into_jstring(&env, &out)
+}
+
+/// 供 `SimDebugReceiver` 处理 `SIM_STATE` 广播（`op`: `"reset"` | `"patch"` | `"set"`），实时返回最新 `TelemetrySnapshot`。
+#[no_mangle]
+pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeSimApplyCommand(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    op: JString<'_>,
+    key_or_state: JString<'_>,
+    value_str: JString<'_>,
+) -> jstring {
+    let out = run_guarded_direct_json(|| {
+        let op_str = read_jstring(&mut env, &op)?;
+        let arg1 = read_jstring(&mut env, &key_or_state)?;
+        let arg2 = read_jstring(&mut env, &value_str)?;
+        with_global_runtime(|rt| apply_sim_debug_op(rt, &op_str, &arg1, &arg2))
+    });
+    into_jstring(&env, &out)
+}
+
+/// 真车批量采样合并与会话行程计算（将宿主反射读到的字段合并入状态树并计算 `tripKm/tripElecKwh/tripFuelL`）。
+#[no_mangle]
+pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeApplyRealSignalsPatch(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    signals_json: JString<'_>,
+) -> jstring {
+    let out = run_guarded_direct_json(|| {
+        let raw = read_jstring(&mut env, &signals_json)?;
+        let patch: Value = serde_json::from_str(&raw).map_err(|e| DiCoreError::InvalidPayload {
+            reason: format!("真车信号补丁 JSON 解析失败: {e}"),
+        })?;
+        with_global_runtime(|rt| {
+            let now = rt.now_system_ms();
+            let ev_cap = rt
+                .kv_store
+                .get_kv("car.ev_capacity", "18.3")
+                .parse::<f64>()
+                .unwrap_or(18.3);
+            let fuel_cap = rt
+                .kv_store
+                .get_kv("car.fuel_capacity", "48")
+                .parse::<f64>()
+                .unwrap_or(48.0);
+            if let Some(obj) = patch.as_object() {
+                for (k, v) in obj {
+                    let _ = coerce_and_apply(rt.sim_car.snapshot_mut(), k, v);
+                }
+            }
+            rt.sim_car.snapshot_mut().byd_sdk = true;
+            rt.trip_meter
+                .apply_to_real_snapshot(rt.sim_car.snapshot_mut(), now, ev_cap, fuel_cap);
+            serde_json::to_value(rt.sim_car.snapshot()).map_err(|e| DiCoreError::InvalidPayload {
+                reason: format!("序列化真车快照失败: {e}"),
+            })
+        })
+    });
+    into_jstring(&env, &out)
+}
+
+/// 解析 LRC 歌词文本并按播放进度定位三行滚动歌词窗口。
+#[no_mangle]
+pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeParseLrcWindow(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    lrc_raw: JString<'_>,
+    pos_ms: jlong,
+) -> jstring {
+    let out = run_guarded_direct_json(|| {
+        let raw = read_jstring(&mut env, &lrc_raw)?;
+        let pos = u64::try_from(pos_ms.max(0)).unwrap_or(0);
+        let lines = parse_lrc(&raw);
+        let win = lyric_window_at(&lines, pos);
+        Ok(json!({
+            "ok": true,
+            "count": lines.len(),
+            "index": win.index,
+            "lyricPrev": win.prev,
+            "lyricCurr": win.current,
+            "lyricNext": win.next,
+        }))
+    });
+    into_jstring(&env, &out)
+}
+
+/// 解析比亚迪方控硬件扫描码并查询当前手势绑定的目标动作。
+#[no_mangle]
+pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeResolveSteeringKey(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    key_code: jint,
+    gesture: JString<'_>,
+) -> jstring {
+    let out = run_guarded_direct_json(|| {
+        let gest = read_jstring(&mut env, &gesture)?;
+        with_global_runtime(|rt| {
+            let cfg = rt.core_config.dump_public_json();
+            let custom_voice = cfg
+                .get("voice_keycode")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok())
+                .unwrap_or(304);
+            let custom_phone = cfg
+                .get("phone_keycode")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok())
+                .unwrap_or(0);
+            let custom_rotate = rt
+                .kv_store
+                .get_kv("keys.rotate_keycode", "0")
+                .parse::<i32>()
+                .unwrap_or(0);
+
+            let Some(matched) =
+                resolve_byd_steering_key(key_code, custom_voice, custom_phone, custom_rotate)
+            else {
+                return Ok(json!({ "matched": false }));
+            };
+            let bindings = rt.kv_store.get_kv("keys.bindings", "{}");
+            let eff_gesture = if matched.dedicated_long_press {
+                "long"
+            } else if gest.is_empty() {
+                "single"
+            } else {
+                &gest
+            };
+            let bound_action = resolve_bound_action(&bindings, matched.slot, eff_gesture);
+            Ok(json!({
+                "matched": true,
+                "slot": matched.slot.as_str(),
+                "dedicatedLongPress": matched.dedicated_long_press,
+                "boundAction": bound_action,
+            }))
+        })
+    });
+    into_jstring(&env, &out)
+}
+
+pub(crate) fn execute_byd_action_in_runtime(
+    rt: &mut DiCoreRuntime,
+    caller: &str,
+    action: &str,
+    params: &Value,
+    is_real_car: bool,
+) -> Result<Value, DiCoreError> {
+    let trimmed = caller.trim();
+    if !trimmed.is_empty() && trimmed != "__dashboard__" {
+        let declared = declared_perms_of(rt, trimmed);
+        let builtin = is_bundled_core_plugin(trimmed);
+        if !rt
+            .gateway
+            .is_domain_granted(trimmed, builtin, &declared, CapabilityDomain::BydWrite)
+        {
+            return Ok(rt.gateway.denied_json(trimmed, CapabilityDomain::BydWrite));
+        }
+    }
+    let result = execute_quick_action(&mut rt.sim_car, action, params, is_real_car);
+    serde_json::to_value(result).map_err(|e| DiCoreError::InvalidPayload {
+        reason: format!("序列化车控响应失败: {e}"),
+    })
+}
+
+pub(crate) fn apply_sim_debug_op(
+    rt: &mut DiCoreRuntime,
+    op: &str,
+    key_or_state: &str,
+    value_str: &str,
+) -> Result<Value, DiCoreError> {
+    match op.trim() {
+        "reset" => rt.sim_car.reset()?,
+        "patch" => {
+            let parsed: Value =
+                serde_json::from_str(key_or_state).map_err(|e| DiCoreError::InvalidPayload {
+                    reason: format!("解析仿真状态 JSON 失败: {e}"),
+                })?;
+            let _ = rt.sim_car.patch_json(&parsed)?;
+        }
+        "set" => {
+            let _ = rt.sim_car.set_key_str(key_or_state.trim(), value_str)?;
+        }
+        _ => {}
+    }
+    let now = rt.now_system_ms();
+    rt.sim_car.snapshot_mut().ts = now;
+    serde_json::to_value(rt.sim_car.snapshot()).map_err(|e| DiCoreError::InvalidPayload {
+        reason: format!("序列化仿真状态失败: {e}"),
+    })
+}
+
+pub(crate) fn declared_perms_of(rt: &DiCoreRuntime, plugin_id: &str) -> Vec<String> {
+    let Ok(raw) = rt.plugin_manager.read_file(plugin_id, "manifest.json") else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    val.get("permissions")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}

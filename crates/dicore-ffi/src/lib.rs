@@ -1,14 +1,20 @@
-//! `dicore-ffi`：Android JNI 唯一跨语言安全出口门面（产出 `libdicore_jni.so`）。
+//! `dicore-ffi`：按领域拆分的 JNI 跨语言安全桥接门面（100% 包裹 `catch_unwind` 防崩溃，产出 `libdicore_jni.so`）。
 //!
-//! 本文件严格遵循极简门面（Facade-Only）原则，仅包含子模块声明与对外公共类型重导出。
+//! 严格遵循极简门面（Facade-Only）架构规范：本文件仅做子模块声明与对外重导出，严禁编写业务逻辑或单元测试。
 
 #![deny(clippy::unwrap_used)]
-#![cfg_attr(not(test), deny(clippy::expect_used))]
 
 pub mod guard;
+pub mod jni_adb;
 pub mod jni_api;
+pub mod jni_bus;
+pub mod jni_config;
+pub mod jni_plugin;
 pub mod runtime;
 
 pub use dicore_protocol::DICORE_PROTOCOL_VERSION;
-pub use guard::{run_guarded_json, trigger_controlled_panic_json, FfiEnvelope};
-pub use runtime::{DiCoreRuntime, KernelInitOptions, PluginCommandEnvelope};
+pub use guard::{
+    into_jstring, read_jstring, run_guarded_direct_json, run_guarded_json, run_guarded_raw_string,
+    trigger_controlled_panic_json, FfiEnvelope,
+};
+pub use runtime::{with_global_runtime, DiCoreRuntime, KernelInitOptions, PluginCommandEnvelope};

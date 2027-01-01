@@ -70,8 +70,10 @@ dependencies = [
 name = "dicore-ffi"
 version = "0.2.0"
 dependencies = [
+ "dicore-adb",
  "dicore-auto",
  "dicore-bus",
+ "dicore-config",
  "dicore-plugin",
  "dicore-protocol",
  "jni",
