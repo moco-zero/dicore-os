@@ -4,8 +4,8 @@
 #   - 架构门禁：极简门面（lib.rs/mod.rs <= 60 行零业务堆砌）+ Rustfmt + Clippy 零 unwrap
 #   - L1 & L2 & L4（Rust 侧）：脏值过滤、虚拟时钟状态机、7 域权限网关、FFI Panic 隔离与完整驾驶剧本回放
 #   - 双架构交叉编译：cargo-ndk 编译 arm64-v8a (16KB 页对齐) 与 armeabi-v7a libdicore_jni.so
-#   - L3（Android 侧）：Robolectric + JUnit 双层 WebView 空洞穿透、CarOSNative 14 插件解包与 SimDebugReceiver 仿真测试
-#   - 签名打包与 L4 产物静态审计：校验包名 cc.dicore.caros、双 ABI、16KB 对齐、1:1 原版前端 14 插件完整性与 <= 8.5 MB 红线
+#   - L3（Android 侧）：Robolectric + JUnit 双 Flavor 单元测试（空洞穿透、直装主页键无障碍接管、真车 auto 反射采样与 Studio 防闪白）
+#   - 持久化签名打包与双包 L4 静态硬审计：同时产出并校验 byd-direct（二进制 Manifest 零 HOME 类别）与 standard-launcher（含 HOME 类别）双签名 APK
 # ==============================================================================
 
 name: DiCore CI & Signed APK Build
@@ -104,43 +104,43 @@ jobs:
             yes | "${SDK_DIR}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
           fi
           chmod +x ./gradlew
-          ./gradlew testDebugUnitTest --no-daemon --stacktrace
+          ./gradlew testBydDirectDebugUnitTest testStandardLauncherDebugUnitTest --no-daemon --stacktrace
 
-      # 9. 准备 Release 签名证书并组装通用双架构签名 APK
-      - name: 生成/加载签名密钥并组装 cc.dicore.caros Release 签名 APK
+      # 9. 加载持久化 Release 签名证书并同时组装 bydDirect 与 standardLauncher 双架构签名 APK
+      - name: 加载持久化签名密钥并组装 v0.2.2 双 Flavor Release 签名 APK
         working-directory: android-host
+        env:
+          SECRET_KEYSTORE_B64: ${{ secrets.DICORE_KEYSTORE_BASE64 }}
+          SECRET_KEYSTORE_PASS: ${{ secrets.DICORE_KEYSTORE_PASSWORD }}
+          SECRET_KEY_ALIAS: ${{ secrets.DICORE_KEY_ALIAS }}
+          SECRET_KEY_PASS: ${{ secrets.DICORE_KEY_PASSWORD }}
         run: |
-          KEYSTORE_FILE="${RUNNER_TEMP}/dicore-release.p12"
-          KEYSTORE_PASS="dicore_os_release_2027"
-          KEY_ALIAS="dicore_caros"
-          keytool -genkeypair \
-            -keystore "${KEYSTORE_FILE}" \
-            -storetype PKCS12 \
-            -alias "${KEY_ALIAS}" \
-            -keyalg RSA \
-            -keysize 2048 \
-            -validity 10000 \
-            -storepass "${KEYSTORE_PASS}" \
-            -keypass "${KEYSTORE_PASS}" \
-            -dname "CN=DiCore CarOS, OU=DiLink OpenSource, O=DiCore, L=Shenzhen, ST=Guangdong, C=CN"
-
-          export DICORE_KEYSTORE_PATH="${KEYSTORE_FILE}"
-          export DICORE_KEYSTORE_PASSWORD="${KEYSTORE_PASS}"
-          export DICORE_KEY_ALIAS="${KEY_ALIAS}"
-          export DICORE_KEY_PASSWORD="${KEYSTORE_PASS}"
+          if [ -n "${SECRET_KEYSTORE_B64}" ]; then
+            echo "检测到仓库 Secret 签名证书，解码挂载持久化证书..."
+            KEYSTORE_FILE="${RUNNER_TEMP}/dicore-release.p12"
+            echo "${SECRET_KEYSTORE_B64}" | base64 -d > "${KEYSTORE_FILE}"
+            export DICORE_KEYSTORE_PATH="${KEYSTORE_FILE}"
+            export DICORE_KEYSTORE_PASSWORD="${SECRET_KEYSTORE_PASS:-dicore_os_release_2027}"
+            export DICORE_KEY_ALIAS="${SECRET_KEY_ALIAS:-dicore_caros}"
+            export DICORE_KEY_PASSWORD="${SECRET_KEY_PASS:-dicore_os_release_2027}"
+          else
+            echo "使用仓库固定持久化发布密钥库 android-host/keystore/dicore-release.p12（支持宋PLUS DM-i 覆盖升级）"
+            test -f keystore/dicore-release.p12
+          fi
           ./gradlew assembleRelease --no-daemon --stacktrace
 
-      # 10. 执行 L4 APK 产物静态审计（包名、签名、双 ABI、strip、16KB 页对齐、前端 14 插件完整性、<= 8.5MB 红线与 SHA256SUMS）
-      - name: 执行 L4 APK 静态合规审计与 SHA-256 清单生成
+      # 10. 执行双包 L4 APK 产物静态审计（二进制 Manifest 零 HOME 硬断言、V1/V2/V3 持久化签名、双 ABI 16KB 对齐、14 插件与 <= 8.5MB 红线）
+      - name: 执行双 Flavor L4 APK 二进制清单与静态合规审计
         run: python3 scripts/audit_apk.py
 
-      # 11. 上传签名 APK 与 SHA256 清单至 GitHub Actions Artifacts
-      - name: 上传签名 APK 与审计报告至 Actions Artifacts
+      # 11. 上传双版本签名 APK 与 SHA256 清单至 GitHub Actions Artifacts
+      - name: 上传 v0.2.2 双版本签名 APK 与审计报告至 Actions Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: dicore-caros-release-apk
           path: |
-            dist/cc.dicore.caros-v0.2.1-universal-release.apk
+            dist/cc.dicore.caros-v0.2.2-byd-direct-release.apk
+            dist/cc.dicore.caros-v0.2.2-standard-launcher-release.apk
             dist/SHA256SUMS.txt
             dist/audit-report.md
           if-no-files-found: error
@@ -153,6 +153,7 @@ jobs:
         with:
           body_path: dist/audit-report.md
           files: |
-            dist/cc.dicore.caros-v0.2.1-universal-release.apk
+            dist/cc.dicore.caros-v0.2.2-byd-direct-release.apk
+            dist/cc.dicore.caros-v0.2.2-standard-launcher-release.apk
             dist/SHA256SUMS.txt
           generate_release_notes: true

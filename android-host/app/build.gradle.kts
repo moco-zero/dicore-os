@@ -145,6 +145,12 @@ tasks.matching { it.name == "testBydDirectDebugUnitTest" }.configureEach {
 tasks.matching { it.name == "testStandardLauncherDebugUnitTest" }.configureEach {
     dependsOn("mergeStandardLauncherDebugAssets")
 }
+// 注册双 Flavor 聚合单测入口，兼容 ./gradlew testDebugUnitTest 一键同时验证直装版与标准桌面版
+tasks.register("testDebugUnitTest") {
+    group = "verification"
+    description = "同时执行 bydDirect 与 standardLauncher 双 Flavor Debug Robolectric L3 单元测试"
+    dependsOn("testBydDirectDebugUnitTest", "testStandardLauncherDebugUnitTest")
+}
 
 dependencies {
     // 生产运行期保持零臃肿第三方 UI 依赖，100% 采用原生轻量视图以确保 APK 远小于 6.5 MB 红线
