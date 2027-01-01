@@ -59,6 +59,12 @@ class BydRawBridge(
 
     private val featureIdMap = LinkedHashMap<String, Int>()
 
+    @Volatile
+    private var lastKnownGear: String = "P"
+
+    @Volatile
+    private var lastKnownSpeed: Int = 0
+
     /** 真车 14 组批量后台采样器。 */
     var poller: BydAutoPoller = BydAutoPoller(appContext, featureIdMap)
         private set
@@ -71,11 +77,17 @@ class BydRawBridge(
     val reflectedFeatureCount: Int
         get() = if (featureIdMap.isNotEmpty()) featureIdMap.size else 66
 
+    /** 判断最近一次采样后的车辆状态是否处于「P 挡且车速为 0」的驻车静止态。 */
+    fun isCurrentlyParkedIdle(): Boolean =
+        lastKnownGear.equals("P", ignoreCase = true) && lastKnownSpeed == 0
+
     /**
      * 初始化比亚迪特征索引与 `auto` 系统服务通道，并联动初始化 Rust 微内核数据源模式。
      */
     fun initialize(): BridgeOperatingMode {
         featureIdMap.clear()
+        lastKnownGear = "P"
+        lastKnownSpeed = 0
         var scanError: Throwable? = null
 
         try {
@@ -132,11 +144,15 @@ class BydRawBridge(
      */
     fun sampleRealTelemetryOnWorker(elapsedMs: Long = SystemClock.elapsedRealtime()): String {
         if (operatingMode != BridgeOperatingMode.BYD_HARDWARE_REFLECTION) {
-            return RustCoreBridge.getBydTelemetry()
+            val snapJson = RustCoreBridge.getBydTelemetry()
+            syncParkedIdleFromSnapshotJson(snapJson)
+            return snapJson
         }
         val autoSvc = runCatching { autoServiceProvider() }.getOrNull()
         val patchObj = poller.pollBatchSignals(autoSvc, elapsedMs)
-        return RustCoreBridge.applyRealSignalsPatch(patchObj.toString())
+        val mergedJson = RustCoreBridge.applyRealSignalsPatch(patchObj.toString())
+        syncParkedIdleState(patchObj, mergedJson)
+        return mergedJson
     }
 
     /**
@@ -147,11 +163,47 @@ class BydRawBridge(
         force: Boolean = false
     ): TelemetryPollDelta? {
         if (operatingMode != BridgeOperatingMode.BYD_HARDWARE_REFLECTION) {
-            return RustCoreBridge.pollTelemetryIfChanged(force)
+            val mockDelta = RustCoreBridge.pollTelemetryIfChanged(force)
+            if (mockDelta != null) {
+                syncParkedIdleFromSnapshotJson(mockDelta.telemetryJson)
+            }
+            return mockDelta
         }
         val autoSvc = runCatching { autoServiceProvider() }.getOrNull()
         val patchObj = poller.pollBatchSignals(autoSvc, elapsedMs)
-        return RustCoreBridge.applyRealSignalsPatchIfChanged(patchObj.toString(), force)
+        val delta = RustCoreBridge.applyRealSignalsPatchIfChanged(patchObj.toString(), force)
+        syncParkedIdleState(patchObj, delta?.telemetryJson)
+        return delta
+    }
+
+    /**
+     * 优先直接从本次反射批次补丁提取 `gear`/`speed`（零额外 JNI/JSON 开销）；仅当裁剪服务未上报挡位或车速时回退快照同步。
+     */
+    private fun syncParkedIdleState(patchObj: JSONObject, snapshotJson: String?) {
+        val hasGear = patchObj.has("gear")
+        val hasSpeed = patchObj.has("speed")
+        if (hasGear) {
+            lastKnownGear = patchObj.optString("gear", lastKnownGear).trim()
+        }
+        if (hasSpeed) {
+            lastKnownSpeed = patchObj.optInt("speed", lastKnownSpeed)
+        }
+        if (!hasGear || !hasSpeed) {
+            val fallbackJson = snapshotJson ?: RustCoreBridge.getBydTelemetry()
+            runCatching {
+                val snap = JSONObject(fallbackJson)
+                if (!hasGear) lastKnownGear = snap.optString("gear", lastKnownGear).trim()
+                if (!hasSpeed) lastKnownSpeed = snap.optInt("speed", lastKnownSpeed)
+            }
+        }
+    }
+
+    private fun syncParkedIdleFromSnapshotJson(snapshotJson: String) {
+        runCatching {
+            val snap = JSONObject(snapshotJson)
+            lastKnownGear = snap.optString("gear", lastKnownGear).trim()
+            lastKnownSpeed = snap.optInt("speed", lastKnownSpeed)
+        }
     }
 
     /**
@@ -184,6 +236,8 @@ class BydRawBridge(
 
     private fun degradeToMock(reason: String): BridgeOperatingMode {
         featureIdMap.clear()
+        lastKnownGear = "P"
+        lastKnownSpeed = 0
         operatingMode = BridgeOperatingMode.RUST_MOCK_FALLBACK
         lastFallbackReason = reason
         RustCoreBridge.initKernel(

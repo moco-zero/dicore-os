@@ -20,6 +20,7 @@ import cc.dicore.caros.ffi.RustCoreBridge
 import cc.dicore.caros.ffi.TelemetryPollDelta
 import cc.dicore.caros.hardware.BridgeOperatingMode
 import cc.dicore.caros.hardware.BydRawBridge
+import cc.dicore.caros.hardware.RealCarPollCadenceController
 import cc.dicore.caros.pip.PipDisplayHost
 import cc.dicore.caros.service.CarAccessibilityService
 import cc.dicore.caros.service.MediaNotificationService
@@ -48,9 +49,11 @@ import kotlin.math.hypot
 class MainActivity : Activity(), HostEventEmitter {
 
     companion object {
-        /** 车况遥测轮询周期（真车高频 500ms / 模拟态低开销 1500ms，切后台/STR 立即零功耗挂起）。 */
-        private const val REAL_CAR_POLL_INTERVAL_MS = 500L
-        private const val SIM_CAR_POLL_INTERVAL_MS = 1500L
+        /** 车况遥测轮询周期（真车高频 500ms / P 挡静止满 3s 自适应退避 1500ms / 模拟态 1500ms，切后台/STR 立即零功耗挂起）。 */
+        internal const val REAL_CAR_POLL_INTERVAL_MS = RealCarPollCadenceController.FAST_POLL_INTERVAL_MS
+        internal const val REAL_CAR_PARKED_BACKOFF_INTERVAL_MS =
+            RealCarPollCadenceController.PARKED_IDLE_POLL_INTERVAL_MS
+        internal const val SIM_CAR_POLL_INTERVAL_MS = 1500L
         private const val STUDIO_ESCAPE_HOLD_MS = 850L
 
         @Volatile
@@ -72,6 +75,7 @@ class MainActivity : Activity(), HostEventEmitter {
         /** 供 `SimDebugReceiver` 收到 ADB 仿真广播后实时刷新前端仪表与外设卡片（直接复用 Rust 增量签名，零主线程 JSON 解析）。 */
         fun pushTelemetryToActiveWebView(telemetryJson: String) {
             val active = activeRef?.get() ?: return
+            active.restoreFastRealCarPollingOnWakeup()
             val delta = RustCoreBridge.pollTelemetryIfChanged(force = true)
             if (delta != null) {
                 active.emitTelemetryDelta(delta)
@@ -95,9 +99,11 @@ class MainActivity : Activity(), HostEventEmitter {
         private set
 
     val touchController = TouchPassThroughController()
+    internal val realCarPollCadence = RealCarPollCadenceController()
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    /** 独立后台单线程池：在可见期 (onStart~onStop) 每 500ms 批量反射读取真车 auto 服务，严禁阻塞 UI 主线程。 */
+    private val telemetryScheduleLock = Any()
+    /** 独立后台单线程池：在可见期 (onStart~onStop) 执行真车 auto 服务反射读取（500ms 高频 / P 挡静止自适应退避 1500ms），严禁阻塞 UI 主线程。 */
     private val telemetryWorker: ScheduledExecutorService =
         Executors.newSingleThreadScheduledExecutor { r ->
             Thread(r, "dicore-byd-telemetry").apply { isDaemon = true }
@@ -108,6 +114,13 @@ class MainActivity : Activity(), HostEventEmitter {
 
     @Volatile
     private var telemetryLoopActive = false
+
+    @Volatile
+    internal var currentTelemetryPollIntervalMs: Long = REAL_CAR_POLL_INTERVAL_MS
+        private set
+
+    @Volatile
+    private var autoScheduleOnTelemetryWorker: Boolean = true
     private var hideSystemNavBar = true
 
     // 顶部居中长按 850ms 呼出 StudioWindow 原生逃生手势跟踪状态
@@ -212,52 +225,138 @@ class MainActivity : Activity(), HostEventEmitter {
     }
 
     private fun startBackgroundTelemetryLoop() {
+        synchronized(telemetryScheduleLock) {
+            telemetryLoopActive = true
+            realCarPollCadence.resetToFast()
+            val intervalMs = if (bydRawBridge.operatingMode == BridgeOperatingMode.BYD_HARDWARE_REFLECTION) {
+                realCarPollCadence.currentIntervalMs
+            } else {
+                SIM_CAR_POLL_INTERVAL_MS
+            }
+            rescheduleTelemetryLocked(initialDelayMs = 0L, intervalMs = intervalMs)
+        }
+    }
+
+    private fun rescheduleTelemetryLocked(initialDelayMs: Long, intervalMs: Long) {
         telemetrySchedule?.cancel(false)
-        telemetryLoopActive = true
-        val intervalMs = if (bydRawBridge.operatingMode == BridgeOperatingMode.BYD_HARDWARE_REFLECTION) {
-            REAL_CAR_POLL_INTERVAL_MS
-        } else {
-            SIM_CAR_POLL_INTERVAL_MS
+        if (!telemetryLoopActive) {
+            telemetrySchedule = null
+            return
+        }
+        currentTelemetryPollIntervalMs = intervalMs
+        if (!autoScheduleOnTelemetryWorker) {
+            telemetrySchedule = null
+            return
         }
         telemetrySchedule = runCatching {
             telemetryWorker.scheduleWithFixedDelay(
-                {
-                    if (!telemetryLoopActive) return@scheduleWithFixedDelay
-                    // 后台线程执行 Rust 语义指纹增量短路：P 挡静止无变化时直接返回 null，
-                    // 不向 UI 主线程 post、不调 evaluateJavascript、也不在主线程做任何 JSONObject 二次解析
-                    val delta = runCatching {
-                        if (bydRawBridge.operatingMode == BridgeOperatingMode.BYD_HARDWARE_REFLECTION) {
-                            bydRawBridge.sampleRealTelemetryDeltaOnWorker(force = false)
-                        } else {
-                            RustCoreBridge.pollTelemetryIfChanged(force = false)
-                        }
-                    }.getOrNull() ?: return@scheduleWithFixedDelay
-                    mainHandler.post {
-                        if (telemetryLoopActive) {
-                            emitTelemetryDelta(delta)
-                        }
-                    }
-                },
-                0L,
+                { executeSingleTelemetryPollTick() },
+                initialDelayMs,
                 intervalMs,
                 TimeUnit.MILLISECONDS
             )
         }.getOrNull()
     }
 
+    /**
+     * 执行单拍后台车况遥测增量轮询，并在真车反射模式下驱动 `500ms <-> 1500ms` 驻车静止自适应退避与增量即时唤醒。
+     */
+    internal fun executeSingleTelemetryPollTick() {
+        if (!telemetryLoopActive) return
+        val isRealReflection =
+            bydRawBridge.operatingMode == BridgeOperatingMode.BYD_HARDWARE_REFLECTION
+
+        // 后台线程执行 Rust 语义指纹增量短路：P 挡静止无变化时直接返回 null，
+        // 不向 UI 主线程 post、不调 evaluateJavascript、也不在主线程做任何 JSONObject 二次解析
+        val delta = runCatching {
+            if (isRealReflection) {
+                bydRawBridge.sampleRealTelemetryDeltaOnWorker(force = false)
+            } else {
+                RustCoreBridge.pollTelemetryIfChanged(force = false)
+            }
+        }.getOrNull()
+
+        if (isRealReflection) {
+            val parkedIdle = bydRawBridge.isCurrentlyParkedIdle()
+            synchronized(telemetryScheduleLock) {
+                if (telemetryLoopActive) {
+                    val targetIntervalMs = realCarPollCadence.recordSampleAndResolveIntervalMs(
+                        hasDelta = delta != null,
+                        isParkedIdle = parkedIdle
+                    )
+                    if (targetIntervalMs != currentTelemetryPollIntervalMs) {
+                        rescheduleTelemetryLocked(
+                            initialDelayMs = targetIntervalMs,
+                            intervalMs = targetIntervalMs
+                        )
+                    }
+                }
+            }
+        }
+
+        if (delta != null) {
+            mainHandler.post {
+                if (telemetryLoopActive) {
+                    emitTelemetryDelta(delta)
+                }
+            }
+        }
+    }
+
+    /** 仅供 L3 单元测试替换真车反射模式 [BydRawBridge] 并控制后台线程自动调度开关。 */
+    internal fun replaceBydRawBridgeForTesting(
+        bridge: BydRawBridge,
+        autoScheduleWorker: Boolean = false
+    ) {
+        synchronized(telemetryScheduleLock) {
+            autoScheduleOnTelemetryWorker = autoScheduleWorker
+            bydRawBridge = bridge
+            if (telemetryLoopActive) {
+                realCarPollCadence.resetToFast()
+                val intervalMs = if (bridge.operatingMode == BridgeOperatingMode.BYD_HARDWARE_REFLECTION) {
+                    REAL_CAR_POLL_INTERVAL_MS
+                } else {
+                    SIM_CAR_POLL_INTERVAL_MS
+                }
+                rescheduleTelemetryLocked(initialDelayMs = 0L, intervalMs = intervalMs)
+            }
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         activeRef = WeakReference(this)
+        restoreFastRealCarPollingOnWakeup()
         CarAccessibilityService.notifyHostResumed(packageName)
         applyImmersiveSystemUi()
         dispatchEventToJs("host.resumed", "{}")
         dispatchEventToJs("music.state", MediaNotificationService.latestMusicStateJson())
     }
 
+    /** 宿主 `onResume` 或外部遥测唤醒时，若真车轮询处于 `1500ms` 驻车退避态则立即切回 `500ms` 高频采样。 */
+    internal fun restoreFastRealCarPollingOnWakeup() {
+        if (!::bydRawBridge.isInitialized) return
+        synchronized(telemetryScheduleLock) {
+            if (telemetryLoopActive &&
+                bydRawBridge.operatingMode == BridgeOperatingMode.BYD_HARDWARE_REFLECTION
+            ) {
+                val wasBackedOff = realCarPollCadence.resetToFast()
+                if (wasBackedOff || currentTelemetryPollIntervalMs != REAL_CAR_POLL_INTERVAL_MS) {
+                    rescheduleTelemetryLocked(
+                        initialDelayMs = 0L,
+                        intervalMs = REAL_CAR_POLL_INTERVAL_MS
+                    )
+                }
+            }
+        }
+    }
+
     override fun onStop() {
-        telemetryLoopActive = false
-        telemetrySchedule?.cancel(false)
-        telemetrySchedule = null
+        synchronized(telemetryScheduleLock) {
+            telemetryLoopActive = false
+            telemetrySchedule?.cancel(false)
+            telemetrySchedule = null
+        }
         mainHandler.removeCallbacks(triggerStudioEscapeRunnable)
         RustCoreBridge.setTelemetryActive(false)
         // 切入后台或车机 STR 熄火待机前立即同步刷盘所有待防抖落盘的 KV 键值，确保零丢数据
@@ -266,9 +365,11 @@ class MainActivity : Activity(), HostEventEmitter {
     }
 
     override fun onDestroy() {
-        telemetryLoopActive = false
-        telemetrySchedule?.cancel(true)
-        telemetrySchedule = null
+        synchronized(telemetryScheduleLock) {
+            telemetryLoopActive = false
+            telemetrySchedule?.cancel(true)
+            telemetrySchedule = null
+        }
         runCatching { telemetryWorker.shutdownNow() }
         runCatching { RustCoreBridge.flushStorage() }
         mainHandler.removeCallbacksAndMessages(null)
