@@ -1,0 +1,21 @@
+# dicore-ffi：JNI 唯一跨语言安全出口（统一 catch_unwind 防崩溃），产出 libdicore_jni.so
+
+[package]
+name = "dicore-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "DiCore JNI 跨语言安全桥接层，统一 catch_unwind 隔离异常并导出 libdicore_jni.so"
+
+[lib]
+# 指定动态库产出名称为 dicore_jni，对应 Android 端 libdicore_jni.so
+name = "dicore_jni"
+crate-type = ["cdylib", "rlib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+dicore-protocol.workspace = true

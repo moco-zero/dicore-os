@@ -1,0 +1,16 @@
+# dicore-plugin：7 域细粒度插件能力权限网关（Capability Broker）与清单校验
+
+[package]
+name = "dicore-plugin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "DiCore 7 域细粒度能力权限网关与热重载插件清单校验器"
+
+[lints]
+workspace = true
+
+[dependencies]
+dicore-protocol.workspace = true

@@ -1,0 +1,33 @@
+# ==============================================================================
+# DiCore（迪核桌面 / dicore-os）Git 忽略规则配置
+# ==============================================================================
+
+# Rust 编译输出与中间产物
+/target/
+**/*.rs.bk
+
+# Android / Gradle 构建缓存与本地环境配置
+android-host/.gradle/
+android-host/build/
+android-host/app/build/
+android-host/app/release/
+android-host/local.properties
+android-host/.cxx/
+
+# 交叉编译动态库注入目录（由 cargo-ndk 构建阶段自动生成）
+android-host/app/src/main/jniLibs/
+
+# 保留 Gradle Wrapper 核心引导包以支持离线与 CI 一键构建
+!android-host/gradle/wrapper/gradle-wrapper.jar
+
+# 签名密钥与临时证书（严禁入库明文私钥）
+*.jks
+*.keystore
+*.p12
+
+# IDE 与操作系统临时文件
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db

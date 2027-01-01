@@ -1,0 +1,16 @@
+# dicore-auto：虚拟时钟驱动的零 GC 条件联动状态机与控车安全门禁
+
+[package]
+name = "dicore-auto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "DiCore 虚拟时钟驱动的条件联动状态机与写特征白名单防火墙"
+
+[lints]
+workspace = true
+
+[dependencies]
+dicore-protocol.workspace = true

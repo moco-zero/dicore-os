@@ -1,0 +1,17 @@
+# dicore-protocol：DiCore 跨语言领域模型、车辆状态契约与统一错误定义
+
+[package]
+name = "dicore-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "DiCore 微内核跨语言协议模型、车辆状态结构体与错误契约"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true

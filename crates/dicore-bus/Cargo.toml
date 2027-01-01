@@ -1,0 +1,16 @@
+# dicore-bus：比亚迪特征信号总线、脏值过滤防火墙、增量节流器与模拟车况引擎
+
+[package]
+name = "dicore-bus"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "DiCore 车况信号总线、脏值清洗、增量节流与模拟车况数据源"
+
+[lints]
+workspace = true
+
+[dependencies]
+dicore-protocol.workspace = true

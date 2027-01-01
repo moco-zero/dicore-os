@@ -1,0 +1,42 @@
+# ==============================================================================
+# DiCore（迪核桌面 / dicore-os）Rust 微内核 Workspace 根配置
+# 架构理念：Android 极薄双层宿主做壳与桥，Rust 微内核接管一切脑与脉
+# ==============================================================================
+
+[workspace]
+resolver = "2"
+members = [
+    "crates/dicore-protocol",
+    "crates/dicore-bus",
+    "crates/dicore-auto",
+    "crates/dicore-plugin",
+    "crates/dicore-ffi",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["DiCore Contributors"]
+repository = "https://github.com/moco-zero/dicore-os"
+
+[workspace.dependencies]
+# 内部微内核基础协议 Crate
+dicore-protocol = { path = "crates/dicore-protocol" }
+
+# 第三方基础依赖（保持极简零膨胀，严格控制最终 .so 体积）
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "1.0"
+
+[workspace.lints.clippy]
+# 严禁在业务代码中使用 unwrap()，从编译期根除运行时野蛮 Panic
+unwrap_used = "deny"
+
+# Release 性能与极致体积红线配置：
+# 保持默认 panic = "unwind" 以配合 dicore-ffi 边界 std::panic::catch_unwind 100% 拦截隔离异常，
+# 避免任何未预期异常穿透至 Android JVM 引发 SIGABRT 黑屏重启。
+[profile.release]
+opt-level = "z"       # 极致最小二进制体积优化，提升骁龙 625/665 老款车机指令缓存命中率
+lto = true            # 开启全局链接时优化（Fat LTO），跨 Crate 消除冗余代码
+codegen-units = 1     # 单编译单元最大化跨模块内联优化
+strip = "symbols"     # 自动剥离调试符号表，严控双架构 APK 总体积 <= 6.5 MB 红线

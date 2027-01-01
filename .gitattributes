@@ -1,0 +1,6 @@
+# 统一跨平台换行符规范，防止 Windows CRLF 破坏 Linux CI 中 gradlew 等脚本执行权限
+* text=auto eol=lf
+*.bat text eol=crlf
+*.jar binary
+*.png binary
+*.webp binary
