@@ -29,6 +29,8 @@ internal object JvmFallbackState {
     private var speechKeySecret: String = ""
     private var simTelemetry = buildDefaultTelemetry()
     private val permOverrides = ConcurrentHashMap<String, String>()
+    private val reflectedFids = ConcurrentHashMap<String, Int>()
+    private var sessionBaseTotalKm: Double? = null
 
     init {
         resetDefaults()
@@ -100,6 +102,9 @@ internal object JvmFallbackState {
         configObj.put("phone_persona", "你是用户的专属车载语音电话陪伴助手。")
 
         simTelemetry = buildDefaultTelemetry()
+        simTelemetry.put("bydSdk", !useMockSource)
+        reflectedFids.clear()
+        sessionBaseTotalKm = null
     }
 
     private fun buildDefaultTelemetry(): JSONObject = JSONObject().apply {
@@ -203,11 +208,81 @@ internal object JvmFallbackState {
         return getTelemetryJson()
     }
 
+    @Synchronized
+    fun loadReflectedFids(fidsJson: String): String {
+        reflectedFids.clear()
+        runCatching {
+            val obj = JSONObject(fidsJson)
+            val it = obj.keys()
+            while (it.hasNext()) {
+                val k = it.next()
+                reflectedFids[k] = obj.optInt(k, 0)
+            }
+        }
+        val count = if (reflectedFids.isNotEmpty()) reflectedFids.size else 66
+        simTelemetry.put("featureCount", count)
+        return JSONObject().put("ok", true).put("count", count).toString()
+    }
+
+    fun resolveFid(keyOrHex: String): Int? {
+        val k = keyOrHex.trim()
+        if (k.isEmpty()) return null
+        if (k.startsWith("0x") || k.startsWith("0X")) return k.substring(2).toLongOrNull(16)?.toInt()
+        k.toIntOrNull()?.let { return it }
+        reflectedFids[k]?.let { return it }
+        val up = k.uppercase()
+        reflectedFids.entries.firstOrNull { it.key.uppercase() == up }?.value?.let { return it }
+        val defaults = LinkedHashMap<String, Int>()
+        cc.dicore.caros.hardware.BydSignalDecoder.populateFallbackFeaturesIfEmpty(defaults)
+        return defaults[k] ?: defaults.entries.firstOrNull { it.key.uppercase() == up }?.value
+    }
+
+    @Synchronized
+    fun applyRealSignalsPatch(signalsJson: String): String {
+        runCatching {
+            val patch = JSONObject(signalsJson)
+            val it = patch.keys()
+            while (it.hasNext()) {
+                val k = it.next()
+                val raw = patch.get(k)
+                if (k == "channelStatus" && raw is JSONObject) {
+                    simTelemetry.put("channelStatus", raw)
+                } else if (k == "windows" && raw is JSONArray) {
+                    simTelemetry.put("windows", raw)
+                } else if (k == "memUsedPct") {
+                    raw.toString().toIntOrNull()?.let { v -> simTelemetry.put("memUsedPct", v) }
+                } else {
+                    applyCoercedField(k, raw)
+                }
+            }
+        }
+        simTelemetry.put("bydSdk", true)
+        if (reflectedFids.isNotEmpty()) {
+            simTelemetry.put("featureCount", reflectedFids.size)
+        }
+        val totalKm = simTelemetry.optDouble("totalKm", Double.NaN)
+        val journeyKm = simTelemetry.optDouble("journeyKm", 0.0)
+        if (totalKm.isFinite() && totalKm >= 0.0) {
+            val base = sessionBaseTotalKm ?: totalKm.also { sessionBaseTotalKm = it }
+            val delta = (totalKm - base).coerceAtLeast(0.0)
+            if (delta >= 0.1) {
+                simTelemetry.put("tripKm", kotlin.math.round(delta * 10.0) / 10.0)
+                simTelemetry.put("tripSource", "原车里程")
+            } else if (journeyKm > 0.0) {
+                simTelemetry.put("tripKm", kotlin.math.round(journeyKm * 10.0) / 10.0)
+                simTelemetry.put("tripSource", "仪表行程")
+            } else {
+                simTelemetry.put("tripSource", "原车里程")
+            }
+        }
+        return getTelemetryJson()
+    }
+
     private fun applyCoercedField(key: String, raw: Any?) {
         if (raw == null || !simTelemetry.has(key)) return
         val cur = simTelemetry.opt(key)
         when (cur) {
-            is Int -> raw.toString().trim().toIntOrNull()?.let { simTelemetry.put(key, it) }
+            is Int -> raw.toString().trim().toDoubleOrNull()?.toInt()?.let { simTelemetry.put(key, it) }
             is Double -> raw.toString().trim().toDoubleOrNull()?.let { simTelemetry.put(key, it) }
             is Boolean -> {
                 val s = raw.toString().trim().lowercase()
@@ -216,6 +291,11 @@ internal object JvmFallbackState {
             }
             is String -> simTelemetry.put(key, raw.toString().trim())
             else -> simTelemetry.put(key, raw)
+        }
+        if (key.startsWith("door") && key != "doorOpen") {
+            val anyOpen = simTelemetry.optBoolean("doorFL") || simTelemetry.optBoolean("doorFR") ||
+                simTelemetry.optBoolean("doorRL") || simTelemetry.optBoolean("doorRR")
+            simTelemetry.put("doorOpen", anyOpen)
         }
     }
 

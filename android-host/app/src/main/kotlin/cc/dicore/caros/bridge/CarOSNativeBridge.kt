@@ -151,13 +151,26 @@ class CarOSNativeBridge(
             paramsJson.orEmpty(),
             isRealCar
         )
-        runCatching {
-            val obj = JSONObject(outStr)
-            if (obj.optBoolean("ok", false)) {
-                val snap = obj.optJSONObject("telemetry")?.toString() ?: RustCoreBridge.getBydTelemetry()
-                emitter.dispatchEventToJs("car.telemetry", snap)
-            }
+        val rustObj = runCatching { JSONObject(outStr) }.getOrNull() ?: return outStr
+        if (!rustObj.optBoolean("ok", false)) {
+            return outStr
         }
+        if (isRealCar) {
+            val hwOut = bydRawBridge.controller.executeQuickAction(
+                action.orEmpty(),
+                paramsJson.orEmpty(),
+                rustObj
+            )
+            if (hwOut.optBoolean("ok", false)) {
+                ioExecutor.execute {
+                    val snap = bydRawBridge.sampleRealTelemetryOnWorker()
+                    emitter.dispatchEventToJs("car.telemetry", snap)
+                }
+            }
+            return hwOut.toString()
+        }
+        val snap = rustObj.optJSONObject("telemetry")?.toString() ?: RustCoreBridge.getBydTelemetry()
+        emitter.dispatchEventToJs("car.telemetry", snap)
         return outStr
     }
 
@@ -166,16 +179,44 @@ class CarOSNativeBridge(
         bydReadFor("__dashboard__", device, fid, "auto")
 
     @JavascriptInterface
-    fun bydReadFor(pluginId: String?, device: String?, fid: String?, @Suppress("UNUSED_PARAMETER") kind: String?): String =
-        RustCoreBridge.bydReadFor(pluginId.orEmpty(), device.orEmpty(), fid.orEmpty())
+    fun bydReadFor(pluginId: String?, device: String?, fid: String?, kind: String?): String {
+        val preStr = RustCoreBridge.bydReadFor(pluginId.orEmpty(), device.orEmpty(), fid.orEmpty())
+        if (bydRawBridge.operatingMode != BridgeOperatingMode.BYD_HARDWARE_REFLECTION) {
+            return preStr
+        }
+        val preObj = runCatching { JSONObject(preStr) }.getOrNull() ?: return preStr
+        if (!preObj.optBoolean("ok", false)) {
+            return preStr
+        }
+        return bydRawBridge.controller.readFeature(
+            deviceAlias = device.orEmpty(),
+            featureKeyOrHex = fid.orEmpty(),
+            preResolvedFid = preObj.optInt("fid", 0),
+            kind = kind.orEmpty()
+        ).toString()
+    }
 
     @JavascriptInterface
     fun bydWrite(device: String?, fid: String?, value: Int): String =
         bydWriteFor("__dashboard__", device, fid, value)
 
     @JavascriptInterface
-    fun bydWriteFor(pluginId: String?, device: String?, fid: String?, value: Int): String =
-        RustCoreBridge.bydWriteFor(pluginId.orEmpty(), device.orEmpty(), fid.orEmpty(), value)
+    fun bydWriteFor(pluginId: String?, device: String?, fid: String?, value: Int): String {
+        val preStr = RustCoreBridge.bydWriteFor(pluginId.orEmpty(), device.orEmpty(), fid.orEmpty(), value)
+        if (bydRawBridge.operatingMode != BridgeOperatingMode.BYD_HARDWARE_REFLECTION) {
+            return preStr
+        }
+        val preObj = runCatching { JSONObject(preStr) }.getOrNull() ?: return preStr
+        if (!preObj.optBoolean("ok", false)) {
+            return preStr
+        }
+        return bydRawBridge.controller.writeFeature(
+            deviceAlias = device.orEmpty(),
+            featureKeyOrHex = fid.orEmpty(),
+            preResolvedFid = preObj.optInt("fid", 0),
+            value = value
+        ).toString()
+    }
 
     @JavascriptInterface
     fun bydWriteArrayFor(pluginId: String?, device: String?, fidsJson: String?, valuesJson: String?): String {
@@ -189,11 +230,22 @@ class CarOSNativeBridge(
         if (fids.length() == 0 || fids.length() != vals.length()) {
             return """{"ok":false,"error":"特征数组与数值数组长度不匹配"}"""
         }
+        if (bydRawBridge.operatingMode == BridgeOperatingMode.BYD_HARDWARE_REFLECTION) {
+            val fidInts = IntArray(fids.length())
+            val valInts = IntArray(vals.length())
+            for (i in 0 until fids.length()) {
+                val resolved = bydRawBridge.controller.resolveFeatureId(fids.optString(i, ""))
+                    ?: return JSONObject().put("ok", false).put("error", "未找到 FeatureId: ${fids.optString(i)}").toString()
+                fidInts[i] = resolved
+                valInts[i] = vals.optInt(i, 0)
+            }
+            return bydRawBridge.controller.writeFeatureArray(device.orEmpty(), fidInts, valInts).toString()
+        }
         return JSONObject()
             .put("device", device.orEmpty())
             .put("count", fids.length())
             .put("ok", true)
-            .put("simulated", bydRawBridge.operatingMode != BridgeOperatingMode.BYD_HARDWARE_REFLECTION)
+            .put("simulated", true)
             .put("channel", "Sim")
             .toString()
     }

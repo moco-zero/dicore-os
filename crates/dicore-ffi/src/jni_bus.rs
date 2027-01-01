@@ -3,7 +3,10 @@
 use dicore_auto::{lyric_window_at, parse_lrc, resolve_bound_action, resolve_byd_steering_key};
 use dicore_bus::{coerce_and_apply, execute_quick_action};
 use dicore_plugin::{is_bundled_core_plugin, CapabilityDomain};
-use dicore_protocol::DiCoreError;
+use dicore_protocol::{
+    DiCoreError, FORBIDDEN_FEATURE_BRAKE_TORQUE, FORBIDDEN_FEATURE_POWERTRAIN_REQUEST,
+    FORBIDDEN_FEATURE_STEERING_TORQUE,
+};
 use jni::objects::{JClass, JString};
 use jni::sys::{jboolean, jint, jlong, jstring, JNI_TRUE};
 use jni::JNIEnv;
@@ -233,7 +236,23 @@ pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeBydWriteFor
                 }));
             };
             #[allow(clippy::cast_sign_loss)]
-            let hex = format!("0x{:x}", fid as u32);
+            let code_u32 = fid as u32;
+            if matches!(
+                code_u32,
+                FORBIDDEN_FEATURE_BRAKE_TORQUE
+                    | FORBIDDEN_FEATURE_STEERING_TORQUE
+                    | FORBIDDEN_FEATURE_POWERTRAIN_REQUEST
+            ) {
+                return Ok(json!({
+                    "device": dev,
+                    "feature": fk,
+                    "fid": fid,
+                    "value": value,
+                    "ok": false,
+                    "error": "安全防火墙已硬拦截底盘制动/转向/动力域写入请求",
+                }));
+            }
+            let hex = format!("0x{code_u32:x}");
             Ok(json!({
                 "device": dev,
                 "feature": fk,

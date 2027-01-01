@@ -1,109 +1,173 @@
 package cc.dicore.caros.hardware
 
 import android.content.Context
+import android.os.SystemClock
 import cc.dicore.caros.ffi.RustCoreBridge
-import java.lang.reflect.Method
+import org.json.JSONObject
+import java.lang.reflect.Modifier
 
 /**
  * 比亚迪车况桥接运行模式枚举。
  */
 enum class BridgeOperatingMode {
-    /** 已成功连接比亚迪系统 `BYDAutoDeviceManager` 隐藏硬件服务。 */
+    /** 已成功识别比亚迪 `BYDAutoFeatureIds` 或连接 `context.getSystemService("auto")` 真车总线服务。 */
     BYD_HARDWARE_REFLECTION,
 
-    /** 非比亚迪设备、模拟器或缺少系统签名权限，已安全降级至 Rust `MockVehicleEngine` 模拟车况源。 */
+    /** 非比亚迪设备、模拟器或缺少系统硬件接口，已安全降级至 Rust `SimCar` / `MockVehicleEngine` 模拟车况源。 */
     RUST_MOCK_FALLBACK
 }
 
 /**
- * 极薄 `BYDAutoDeviceManager` 反射读写桩（自身不含任何业务判断，异常 100% 安全降级）。
+ * 比亚迪 DiLink 4.0 真车总线协调器（负责反射扫描 2860+ 项 `BYDAutoFeatureIds`、托管 [BydAutoPoller] 与 [BydAutoController]）。
  *
  * 设计要点：
- * 1. 通过可注入的 [classResolver] 动态探测 `android.hardware.bydauto.BYDAutoDeviceManager`；
- * 2. 若类不存在或反射调用抛出 `SecurityException` 等异常，立即切换为 [BridgeOperatingMode.RUST_MOCK_FALLBACK]，
- *    通知 Rust 微内核无缝启用 `MockVehicleEngine`，杜绝在平板、手机或模拟器上闪退；
- * 3. 当 `getInt` 返回 `-10013`（信号类型不匹配）时，自动回退反射调用 `getDouble` 并一并送入 Rust 脏值防火墙。
+ * 1. 初始化时扫描 `android.hardware.bydauto.BYDAutoFeatureIds` 全量静态 `int` 常量（自动补齐 `AC_TEMP_INSIDE`/`AC_TEMP_OUT`），
+ *    调用 [RustCoreBridge.loadReflectedFids] 注入 Rust 特征索引，并探测 `appContext.getSystemService("auto")`；
+ * 2. 只要 `auto != null` 或 `fids.isNotEmpty()` 即进入 [BridgeOperatingMode.BYD_HARDWARE_REFLECTION] 真车模式；
+ * 3. 非比亚迪环境下 100% 捕获异常并安全降级至 [BridgeOperatingMode.RUST_MOCK_FALLBACK]，杜绝在手机/平板/无头单测中崩溃。
  */
 class BydRawBridge(
     private val appContext: Context,
+    private val autoServiceProvider: () -> Any? = {
+        runCatching { appContext.getSystemService("auto") }.getOrNull()
+    },
     private val classResolver: (String) -> Class<*> = { name -> Class.forName(name) }
 ) {
 
     companion object {
-        /** 比亚迪车机特征设备管理类全限定名。 */
+        /** 比亚迪车机特征 ID 常量类全限定名。 */
+        const val BYD_FEATURE_IDS_CLASS = "android.hardware.bydauto.BYDAutoFeatureIds"
+
+        /** 兼容旧版设备管理器类名。 */
         const val BYD_MANAGER_CLASS = "android.hardware.bydauto.BYDAutoDeviceManager"
 
-        /** 比亚迪总线类型不匹配哨兵值（触发 `getDouble` 双类型回退）。 */
+        /** 比亚迪总线类型不匹配哨兵值。 */
         const val SENTINEL_TYPE_MISMATCH = -10013
+
+        private const val FALLBACK_AC_TEMP_INSIDE = 0x3D800030
+        private const val FALLBACK_AC_TEMP_OUT = 0x40400038
     }
 
     /** 当前硬件桥实际所处的运行模式。 */
     var operatingMode: BridgeOperatingMode = BridgeOperatingMode.RUST_MOCK_FALLBACK
         private set
 
-    /** 最近一次安全降级的中文诊断说明（便于工程调试面板查看）。 */
+    /** 最近一次初始化或安全降级的中文诊断说明。 */
     var lastFallbackReason: String = "尚未初始化"
         private set
 
-    private var managerInstance: Any? = null
-    private var getIntMethod: Method? = null
-    private var getDoubleMethod: Method? = null
+    private val featureIdMap = LinkedHashMap<String, Int>()
+
+    /** 真车 14 组批量后台采样器。 */
+    var poller: BydAutoPoller = BydAutoPoller(appContext, featureIdMap)
+        private set
+
+    /** 真车 16+ 项车控写入与通用特征读写器。 */
+    var controller: BydAutoController = BydAutoController(appContext, featureIdMap, autoServiceProvider, classResolver)
+        private set
+
+    /** 返回当前已注册的 `BYDAutoFeatureIds` 总数（模拟模式下返回内置 66+ 特征数）。 */
+    val reflectedFeatureCount: Int
+        get() = if (featureIdMap.isNotEmpty()) featureIdMap.size else 66
 
     /**
-     * 初始化比亚迪反射通道并联动初始化 Rust 微内核数据源模式。
+     * 初始化比亚迪特征索引与 `auto` 系统服务通道，并联动初始化 Rust 微内核数据源模式。
      */
     fun initialize(): BridgeOperatingMode {
-        return try {
-            val clazz = classResolver(BYD_MANAGER_CLASS)
-            val getInstance = clazz.getMethod("getInstance", Context::class.java)
-            val instance = getInstance.invoke(null, appContext)
-                ?: throw IllegalStateException("BYDAutoDeviceManager.getInstance 返回空引用")
+        featureIdMap.clear()
+        var scanError: Throwable? = null
 
-            getIntMethod = clazz.getMethod("getInt", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
-            getDoubleMethod = clazz.getMethod("getDouble", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
-            managerInstance = instance
-            operatingMode = BridgeOperatingMode.BYD_HARDWARE_REFLECTION
-            lastFallbackReason = "比亚迪原生硬件总线连接成功"
-            RustCoreBridge.initKernel(
-                useMockSource = false,
-                filesDir = appContext.filesDir?.absolutePath.orEmpty()
-            )
-            operatingMode
+        try {
+            val fidsClass = classResolver(BYD_FEATURE_IDS_CLASS)
+            val allFields = LinkedHashSet((fidsClass.declaredFields + fidsClass.fields).toList())
+            for (field in allFields) {
+                if (field.type == Int::class.javaPrimitiveType && Modifier.isStatic(field.modifiers)) {
+                    runCatching {
+                        field.isAccessible = true
+                        featureIdMap[field.name] = field.getInt(null)
+                    }
+                }
+            }
         } catch (t: Throwable) {
-            degradeToMock("非比亚迪环境或权限受限(${t.javaClass.simpleName}): ${t.message ?: "已启用离线仿真引擎"}")
+            scanError = t
         }
+
+        val autoSvc = if (scanError is SecurityException) {
+            null
+        } else {
+            runCatching { autoServiceProvider() }.getOrNull()
+        }
+
+        if (autoSvc == null && featureIdMap.isEmpty()) {
+            val cause = scanError ?: ClassNotFoundException(BYD_FEATURE_IDS_CLASS)
+            return degradeToMock(
+                "非比亚迪环境或权限受限(${cause.javaClass.simpleName}): ${cause.message ?: "已启用离线仿真引擎"}"
+            )
+        }
+
+        val scannedCount = featureIdMap.size
+        if (scannedCount == 0 && autoSvc != null) {
+            // 无头单测或裁剪固件仅存在 auto 服务时，载入标准特征映射
+            BydSignalDecoder.populateFallbackFeaturesIfEmpty(featureIdMap)
+        }
+        // 真车固件若缺失内外温常量则补齐宋PLUS DM-i / DiLink 4.0 实车固定编码
+        if (!featureIdMap.containsKey("AC_TEMP_INSIDE")) featureIdMap["AC_TEMP_INSIDE"] = FALLBACK_AC_TEMP_INSIDE
+        if (!featureIdMap.containsKey("AC_TEMP_OUT")) featureIdMap["AC_TEMP_OUT"] = FALLBACK_AC_TEMP_OUT
+
+        val filesPath = appContext.filesDir?.absolutePath.orEmpty()
+        RustCoreBridge.initKernel(useMockSource = false, filesDir = filesPath)
+        val fidsJson = JSONObject(featureIdMap as Map<*, *>).toString()
+        RustCoreBridge.loadReflectedFids(fidsJson)
+
+        poller = BydAutoPoller(appContext, featureIdMap)
+        controller = BydAutoController(appContext, featureIdMap, autoServiceProvider, classResolver)
+        operatingMode = BridgeOperatingMode.BYD_HARDWARE_REFLECTION
+        lastFallbackReason = "比亚迪 DiLink auto 真车总线已就绪 (features=${featureIdMap.size})"
+        return operatingMode
     }
 
     /**
-     * 采集单个特征信号并送入 Rust 微内核；若处于降级模拟模式或反射中途异常则平滑回退。
+     * 在独立后台单线程工作器上执行一次真车 14 组批量反射采样，合并进 Rust 会话行程状态树并返回最新 `car.telemetry` JSON。
+     */
+    fun sampleRealTelemetryOnWorker(elapsedMs: Long = SystemClock.elapsedRealtime()): String {
+        if (operatingMode != BridgeOperatingMode.BYD_HARDWARE_REFLECTION) {
+            return RustCoreBridge.getBydTelemetry()
+        }
+        val autoSvc = runCatching { autoServiceProvider() }.getOrNull()
+        val patchObj = poller.pollBatchSignals(autoSvc, elapsedMs)
+        return RustCoreBridge.applyRealSignalsPatch(patchObj.toString())
+    }
+
+    /**
+     * 兼容单特征采集或推进离线模拟引擎时钟。
      */
     fun pollFeatureOrTickMock(deviceType: Int, featureCode: Int, deltaMs: Long): String {
         if (operatingMode == BridgeOperatingMode.RUST_MOCK_FALLBACK) {
             return RustCoreBridge.tickMockAndAuto(deltaMs)
         }
-
-        return try {
-            val mgr = managerInstance ?: return fallbackAndTick("反射实例丢失", deltaMs)
-            val intFn = getIntMethod ?: return fallbackAndTick("getInt 方法句柄丢失", deltaMs)
-            val rawInt = (intFn.invoke(mgr, deviceType, featureCode) as? Number)?.toInt()
-                ?: SENTINEL_TYPE_MISMATCH
-
-            if (rawInt == SENTINEL_TYPE_MISMATCH) {
-                val dblFn = getDoubleMethod
-                val rawDouble = (dblFn?.invoke(mgr, deviceType, featureCode) as? Number)?.toDouble() ?: Double.NaN
-                RustCoreBridge.injectRawSignal(featureCode, rawInt, rawDouble, hasDouble = true)
-            } else {
-                RustCoreBridge.injectRawSignal(featureCode, rawInt, 0.0, hasDouble = false)
-            }
-        } catch (t: Throwable) {
-            fallbackAndTick("运行时反射读取异常(${t.javaClass.simpleName})", deltaMs)
+        val readRes = controller.readFeature(deviceType.toString(), featureCode.toString(), featureCode, "auto")
+        if (!readRes.optBoolean("ok", false)) {
+            return RustCoreBridge.pollStateDiff()
+        }
+        return if (readRes.optString("type") == "double") {
+            RustCoreBridge.injectRawSignal(
+                featureCode = featureCode,
+                rawInt = SENTINEL_TYPE_MISMATCH,
+                doubleVal = readRes.optDouble("value", Double.NaN),
+                hasDouble = true
+            )
+        } else {
+            RustCoreBridge.injectRawSignal(
+                featureCode = featureCode,
+                rawInt = readRes.optInt("value", 0),
+                doubleVal = 0.0,
+                hasDouble = false
+            )
         }
     }
 
     private fun degradeToMock(reason: String): BridgeOperatingMode {
-        managerInstance = null
-        getIntMethod = null
-        getDoubleMethod = null
+        featureIdMap.clear()
         operatingMode = BridgeOperatingMode.RUST_MOCK_FALLBACK
         lastFallbackReason = reason
         RustCoreBridge.initKernel(
@@ -111,10 +175,5 @@ class BydRawBridge(
             filesDir = appContext.filesDir?.absolutePath.orEmpty()
         )
         return operatingMode
-    }
-
-    private fun fallbackAndTick(reason: String, deltaMs: Long): String {
-        degradeToMock(reason)
-        return RustCoreBridge.tickMockAndAuto(deltaMs)
     }
 }

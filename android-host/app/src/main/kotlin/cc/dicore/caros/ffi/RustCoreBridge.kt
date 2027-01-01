@@ -107,7 +107,7 @@ object RustCoreBridge {
     fun loadReflectedFids(fidsJson: String): String = if (isNativeLoaded) {
         nativeLoadReflectedFids(fidsJson)
     } else {
-        """{"ok":true,"count":66}"""
+        JvmFallbackState.loadReflectedFids(fidsJson)
     }
 
     fun searchBydFids(keyword: String, limit: Int): String = if (isNativeLoaded) {
@@ -150,14 +150,70 @@ object RustCoreBridge {
     fun bydReadFor(pluginId: String, device: String, fidOrKey: String): String = if (isNativeLoaded) {
         nativeBydReadFor(pluginId, device, fidOrKey)
     } else {
-        """{"device":"$device","feature":"$fidOrKey","ok":true,"simulated":true,"source":"Sim","value":0}"""
+        val caller = pluginId.trim()
+        if (caller.isNotEmpty() && caller != "__dashboard__") {
+            val chk = JSONObject(JvmFallbackState.checkDomain(caller, "byd.read"))
+            if (!chk.optBoolean("ok", false)) return chk.toString()
+        }
+        val fid = JvmFallbackState.resolveFid(fidOrKey)
+            ?: return JSONObject()
+                .put("device", device)
+                .put("feature", fidOrKey)
+                .put("ok", false)
+                .put("error", "未找到 FeatureId: $fidOrKey")
+                .toString()
+        val sim = JvmFallbackState.useMockSource
+        JSONObject()
+            .put("device", device)
+            .put("feature", fidOrKey)
+            .put("fid", fid)
+            .put("fidHex", "0x" + Integer.toHexString(fid))
+            .put("ok", true)
+            .put("simulated", sim)
+            .put("source", if (sim) "Sim" else "SDK")
+            .put("value", 0)
+            .toString()
     }
 
     fun bydWriteFor(pluginId: String, device: String, fidOrKey: String, value: Int): String =
         if (isNativeLoaded) {
             nativeBydWriteFor(pluginId, device, fidOrKey, value)
         } else {
-            """{"device":"$device","feature":"$fidOrKey","value":$value,"ok":true,"simulated":true,"channel":"Sim"}"""
+            val caller = pluginId.trim()
+            if (caller.isNotEmpty() && caller != "__dashboard__") {
+                val chk = JSONObject(JvmFallbackState.checkDomain(caller, "byd.write"))
+                if (!chk.optBoolean("ok", false)) return chk.toString()
+            }
+            val fid = JvmFallbackState.resolveFid(fidOrKey)
+                ?: return JSONObject()
+                    .put("device", device)
+                    .put("feature", fidOrKey)
+                    .put("value", value)
+                    .put("ok", false)
+                    .put("error", "未找到 FeatureId: $fidOrKey")
+                    .toString()
+            val forbidden = setOf(0x90010001L.toInt(), 0x90020001L.toInt(), 0x90030001L.toInt())
+            if (fid in forbidden) {
+                return JSONObject()
+                    .put("device", device)
+                    .put("feature", fidOrKey)
+                    .put("fid", fid)
+                    .put("value", value)
+                    .put("ok", false)
+                    .put("error", "安全防火墙已硬拦截底盘制动/转向/动力域写入请求")
+                    .toString()
+            }
+            val sim = JvmFallbackState.useMockSource
+            JSONObject()
+                .put("device", device)
+                .put("feature", fidOrKey)
+                .put("fid", fid)
+                .put("fidHex", "0x" + Integer.toHexString(fid))
+                .put("value", value)
+                .put("ok", true)
+                .put("simulated", sim)
+                .put("channel", if (sim) "Sim" else "SDK")
+                .toString()
         }
 
     fun simApplyCommand(op: String, keyOrState: String, valueStr: String = ""): String =
@@ -170,7 +226,7 @@ object RustCoreBridge {
     fun applyRealSignalsPatch(signalsJson: String): String = if (isNativeLoaded) {
         nativeApplyRealSignalsPatch(signalsJson)
     } else {
-        JvmFallbackState.applySimOp("patch", signalsJson, "")
+        JvmFallbackState.applyRealSignalsPatch(signalsJson)
     }
 
     fun parseLrcWindow(lrcRaw: String, posMs: Long): String = if (isNativeLoaded) {

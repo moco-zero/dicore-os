@@ -117,7 +117,7 @@ class SystemMediaDelegate(
             put("rootAvailable", false)
             put("suBinary", suExists)
             put("bydSdkAvailable", bydReady)
-            put("bydFeatureCount", if (bydReady) 2860 else 66)
+            put("bydFeatureCount", if (bydReady) bydRawBridge.reflectedFeatureCount else 66)
             // 1:1 顶层扁平特权底座字段（直接供 core-settings-studio renderPrivilegeCard 读取）
             put("shizukuConnected", privCore.optBoolean("shizukuConnected", false))
             put("localAdbReady", privCore.optBoolean("localAdbReady", false))

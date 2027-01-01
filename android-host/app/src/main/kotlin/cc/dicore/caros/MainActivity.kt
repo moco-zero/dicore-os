@@ -27,6 +27,10 @@ import cc.dicore.caros.ui.StudioWindow
 import cc.dicore.caros.ui.TouchPassThroughController
 import org.json.JSONObject
 import java.lang.ref.WeakReference
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.hypot
 
@@ -86,6 +90,16 @@ class MainActivity : Activity(), HostEventEmitter {
     val touchController = TouchPassThroughController()
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    /** 独立后台单线程池：在可见期 (onStart~onStop) 每 500ms 批量反射读取真车 auto 服务，严禁阻塞 UI 主线程。 */
+    private val telemetryWorker: ScheduledExecutorService =
+        Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, "dicore-byd-telemetry").apply { isDaemon = true }
+        }
+
+    @Volatile
+    private var telemetrySchedule: ScheduledFuture<*>? = null
+
+    @Volatile
     private var telemetryLoopActive = false
     private var hideSystemNavBar = true
     private var lastPeripheralSignature = ""
@@ -99,20 +113,6 @@ class MainActivity : Activity(), HostEventEmitter {
         if (gestureArmed && !studioWindow.isVisibleWindow()) {
             gestureTriggered = true
             studioWindow.showStudio()
-        }
-    }
-
-    private val telemetryPollRunnable = object : Runnable {
-        override fun run() {
-            if (!telemetryLoopActive) return
-            val snapJson = RustCoreBridge.getBydTelemetry()
-            emitTelemetryWithPeripheralCheck(snapJson)
-            val interval = if (bydRawBridge.operatingMode == BridgeOperatingMode.BYD_HARDWARE_REFLECTION) {
-                REAL_CAR_POLL_INTERVAL_MS
-            } else {
-                SIM_CAR_POLL_INTERVAL_MS
-            }
-            mainHandler.postDelayed(this, interval)
         }
     }
 
@@ -200,10 +200,39 @@ class MainActivity : Activity(), HostEventEmitter {
     override fun onStart() {
         super.onStart()
         RustCoreBridge.setTelemetryActive(true)
-        if (!telemetryLoopActive) {
-            telemetryLoopActive = true
-            mainHandler.post(telemetryPollRunnable)
+        startBackgroundTelemetryLoop()
+    }
+
+    private fun startBackgroundTelemetryLoop() {
+        telemetrySchedule?.cancel(false)
+        telemetryLoopActive = true
+        val intervalMs = if (bydRawBridge.operatingMode == BridgeOperatingMode.BYD_HARDWARE_REFLECTION) {
+            REAL_CAR_POLL_INTERVAL_MS
+        } else {
+            SIM_CAR_POLL_INTERVAL_MS
         }
+        telemetrySchedule = runCatching {
+            telemetryWorker.scheduleWithFixedDelay(
+                {
+                    if (!telemetryLoopActive) return@scheduleWithFixedDelay
+                    val snapJson = runCatching {
+                        if (bydRawBridge.operatingMode == BridgeOperatingMode.BYD_HARDWARE_REFLECTION) {
+                            bydRawBridge.sampleRealTelemetryOnWorker()
+                        } else {
+                            RustCoreBridge.getBydTelemetry()
+                        }
+                    }.getOrNull() ?: return@scheduleWithFixedDelay
+                    mainHandler.post {
+                        if (telemetryLoopActive) {
+                            emitTelemetryWithPeripheralCheck(snapJson)
+                        }
+                    }
+                },
+                0L,
+                intervalMs,
+                TimeUnit.MILLISECONDS
+            )
+        }.getOrNull()
     }
 
     override fun onResume() {
@@ -217,7 +246,8 @@ class MainActivity : Activity(), HostEventEmitter {
 
     override fun onStop() {
         telemetryLoopActive = false
-        mainHandler.removeCallbacks(telemetryPollRunnable)
+        telemetrySchedule?.cancel(false)
+        telemetrySchedule = null
         mainHandler.removeCallbacks(triggerStudioEscapeRunnable)
         RustCoreBridge.setTelemetryActive(false)
         super.onStop()
@@ -225,6 +255,9 @@ class MainActivity : Activity(), HostEventEmitter {
 
     override fun onDestroy() {
         telemetryLoopActive = false
+        telemetrySchedule?.cancel(true)
+        telemetrySchedule = null
+        runCatching { telemetryWorker.shutdownNow() }
         mainHandler.removeCallbacksAndMessages(null)
         layer0PipHost.releaseVirtualDisplay()
         if (activeRef?.get() === this) activeRef = null

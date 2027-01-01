@@ -170,8 +170,40 @@ pub fn coerce_and_apply(snap: &mut TelemetrySnapshot, key: &str, raw: &Value) ->
         "slope" => parse_int_in(raw, -60, 60).map(|v| snap.slope = v).is_some(),
         "tsrOn" => parse_bool(raw).map(|v| snap.tsr_on = v).is_some(),
         "screenOn" => parse_bool(raw).map(|v| snap.screen_on = v).is_some(),
+        "wifiSsid" => raw
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 96)
+            .map(|s| snap.wifi_ssid = s.to_string())
+            .is_some(),
+        "brightnessPct" => parse_int_in(raw, 1, 100)
+            .map(|v| snap.brightness_pct = v)
+            .is_some(),
+        "memUsedPct" => parse_int_in(raw, 1, 99)
+            .map(|v| snap.mem_used_pct = Some(v))
+            .is_some(),
+        "channelStatus" => apply_channel_status(snap, raw),
         _ => false,
     }
+}
+
+fn apply_channel_status(snap: &mut TelemetrySnapshot, raw: &Value) -> bool {
+    let Some(obj) = raw.as_object() else {
+        return false;
+    };
+    let mut updated = false;
+    for (k, v) in obj {
+        if let Some(status_text) = v.as_str() {
+            let clean_key = k.trim();
+            let clean_val = status_text.trim();
+            if !clean_key.is_empty() && !clean_val.is_empty() {
+                snap.channel_status
+                    .insert(clean_key.to_string(), clean_val.to_string());
+                updated = true;
+            }
+        }
+    }
+    updated
 }
 
 fn sync_door_summary(snap: &mut TelemetrySnapshot) {
