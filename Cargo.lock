@@ -7,6 +7,7 @@ name = "dicore-auto"
 version = "0.1.0"
 dependencies = [
  "dicore-protocol",
+ "serde",
 ]
 
 [[package]]
@@ -27,7 +28,10 @@ dependencies = [
 name = "dicore-plugin"
 version = "0.1.0"
 dependencies = [
+ "dicore-auto",
  "dicore-protocol",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
