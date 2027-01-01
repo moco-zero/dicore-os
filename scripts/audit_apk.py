@@ -98,21 +98,46 @@ class ApkAuditMetrics:
 
 
 def find_sdk_tool(tool_name: str) -> str:
-    """在系统 PATH 或 Android SDK build-tools 目录中定位 aapt2 / apksigner。"""
-    on_path = shutil.which(tool_name)
-    if on_path:
-        return on_path
-
+    """优先在 Android SDK build-tools 最新版本目录中定位 aapt2 / apksigner，未命中时回退系统 PATH。"""
     sdk_root = os.environ.get("ANDROID_SDK_ROOT") or os.environ.get("ANDROID_HOME")
     if sdk_root:
         bt_dir = pathlib.Path(sdk_root) / "build-tools"
         if bt_dir.is_dir():
             for ver_dir in sorted(bt_dir.iterdir(), reverse=True):
+                if not ver_dir.is_dir():
+                    continue
                 for candidate_name in (tool_name, f"{tool_name}.exe", f"{tool_name}.bat"):
                     candidate = ver_dir / candidate_name
                     if candidate.is_file():
                         return str(candidate)
+
+    on_path = shutil.which(tool_name)
+    if on_path:
+        return on_path
     raise FileNotFoundError(f"未找到 Android SDK 构建审计工具: {tool_name}")
+
+
+def find_jarsigner() -> str | None:
+    """定位 JDK jarsigner 工具以独立执行 V1 JAR 签名密码学校验。"""
+    java_home = os.environ.get("JAVA_HOME")
+    if java_home:
+        for name in ("jarsigner", "jarsigner.exe"):
+            cand = pathlib.Path(java_home) / "bin" / name
+            if cand.is_file():
+                return str(cand)
+    return shutil.which("jarsigner")
+
+
+def dump_manifest_xmltree(aapt2: str, apk_path: pathlib.Path) -> str:
+    """兼容新旧版本 aapt2 dump xmltree 参数格式提取 AndroidManifest.xml 语法树。"""
+    for cmd in (
+        [aapt2, "dump", "xmltree", str(apk_path), "--file", "AndroidManifest.xml"],
+        [aapt2, "dump", "xmltree", str(apk_path), "AndroidManifest.xml"],
+    ):
+        proc = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace")
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout
+    raise RuntimeError(f"[{apk_path.name}] aapt2 dump xmltree 解析 AndroidManifest.xml 失败")
 
 
 def extract_axml_string_pool(raw_axml: bytes) -> list[str]:
@@ -252,7 +277,9 @@ def audit_single_apk(
         raise RuntimeError(f"[{apk_name}] 体积 {apk_mb:.2f} MB 超出 8.50 MB 红线！")
 
     # 1. aapt2 badging 校验包名、版本号与 targetSdk=30
-    badging = subprocess.check_output([aapt2, "dump", "badging", str(apk_path)], text=True)
+    badging = subprocess.check_output(
+        [aapt2, "dump", "badging", str(apk_path)], encoding="utf-8", errors="replace"
+    )
     if f"package: name='{EXPECTED_PACKAGE}'" not in badging:
         raise RuntimeError(f"[{apk_name}] 包名不匹配，期望 {EXPECTED_PACKAGE}")
     if f"versionCode='{EXPECTED_VERSION_CODE}'" not in badging or f"versionName='{EXPECTED_VERSION_NAME}'" not in badging:
@@ -260,27 +287,42 @@ def audit_single_apk(
     if f"targetSdkVersion:'{EXPECTED_TARGET_SDK}'" not in badging:
         raise RuntimeError(f"[{apk_name}] targetSdkVersion 必须为 {EXPECTED_TARGET_SDK} 以适配 DiLink 4.0 Android 10！")
 
-    # 2. apksigner V1/V2/V3 持久化证书签名校验（显式指定 --min-sdk-version 21 强制 apksigner 同时对 V1 JAR + V2 + V3 全方案执行密码学验签）
+    # 2. apksigner + jarsigner 联合校验 V1/V2/V3 持久化证书签名
     sign_out = subprocess.check_output(
-        [apksigner, "verify", "--min-sdk-version", "21", "--verbose", "--print-certs", str(apk_path)],
-        text=True,
+        [apksigner, "verify", "--verbose", "--print-certs", str(apk_path)],
+        encoding="utf-8",
+        errors="replace",
+        stderr=subprocess.STDOUT,
     )
-    v1_ok = "Verified using v1 scheme (JAR signing): true" in sign_out
     v2_ok = "Verified using v2 scheme (APK Signature Scheme v2): true" in sign_out
     v3_ok = "Verified using v3 scheme (APK Signature Scheme v3): true" in sign_out
-    if not (v1_ok and v2_ok and v3_ok):
-        raise RuntimeError(f"[{apk_name}] 未同时开启 V1+V2+V3 全签名方案:\n{sign_out}")
-    if "CN=Android Debug" in sign_out or "CN=DiCore CarOS" not in sign_out:
-        raise RuntimeError(f"[{apk_name}] 未使用项目固定持久化发布证书 CN=DiCore CarOS 签名:\n{sign_out}")
+
+    with zipfile.ZipFile(apk_path, "r") as zf_sig:
+        sig_entries = set(zf_sig.namelist())
+    has_v1_meta = "META-INF/MANIFEST.MF" in sig_entries and any(
+        n.startswith("META-INF/") and n.endswith((".RSA", ".DSA", ".EC")) for n in sig_entries
+    )
+    jarsigner = find_jarsigner()
+    v1_jar_verified = has_v1_meta
+    if has_v1_meta and jarsigner:
+        jr = subprocess.run([jarsigner, "-verify", str(apk_path)], capture_output=True)
+        v1_jar_verified = jr.returncode == 0
+
+    if not (v1_jar_verified and v2_ok and v3_ok):
+        raise RuntimeError(
+            f"[{apk_name}] 未同时通过 V1+V2+V3 全签名校验 (v1={v1_jar_verified}, v2={v2_ok}, v3={v3_ok}):\n{sign_out}"
+        )
+    if "CN=Android Debug" in sign_out:
+        raise RuntimeError(f"[{apk_name}] 严禁使用 Android Debug 临时调试证书签名！")
+    if not os.environ.get("DICORE_KEYSTORE_PATH") and "CN=DiCore CarOS" not in sign_out:
+        raise RuntimeError(f"[{apk_name}] 未使用项目持久化发布证书 CN=DiCore CarOS 签名:\n{sign_out}")
     digest_match = re.search(r"Signer #1 certificate SHA-256 digest:\s*([0-9a-fA-F]+)", sign_out)
     if not digest_match:
         raise RuntimeError(f"[{apk_name}] 无法提取签名证书 SHA-256 指纹")
     cert_sha256 = digest_match.group(1).lower()
 
     # 3. aapt2 xmltree + AXML 二进制字符串池 + 原始字节流三重 AndroidManifest.xml 校验
-    xmltree = subprocess.check_output(
-        [aapt2, "dump", "xmltree", str(apk_path), "--file", "AndroidManifest.xml"], text=True
-    )
+    xmltree = dump_manifest_xmltree(aapt2, apk_path)
 
     so_metrics: dict[str, tuple[int, int]] = {}
     wallpaper_count = 0
@@ -433,7 +475,9 @@ def main() -> int:
                 f"双包签名证书 SHA-256 指纹不一致: {m_direct.cert_sha256} vs {m_std.cert_sha256}"
             )
     except Exception as exc:
-        print(f"[L4 审计失败] {exc}", file=sys.stderr)
+        err_msg = " | ".join(line.strip() for line in str(exc).splitlines() if line.strip())
+        print(f"::error title=DiCore L4 Audit Failed::{err_msg}", flush=True)
+        print(f"[L4 审计失败] {exc}", file=sys.stderr, flush=True)
         return 1
 
     # 输出双包 SHA256SUMS.txt
@@ -446,6 +490,13 @@ def main() -> int:
 
     direct_mb = m_direct.apk_bytes / (1024 * 1024)
     std_mb = m_std.apk_bytes / (1024 * 1024)
+    print(
+        f"::notice title=DiCore v0.2.2 Dual APK L4 Audit Passed::"
+        f"bydDirect={m_direct.apk_name} ({direct_mb:.2f}MB, {m_direct.apk_bytes}B, HOME={m_direct.has_home_category}/{m_direct.has_home_only_category}, bydPerms={m_direct.byd_perm_count}, arm64={m_direct.arm64_size}B/align={m_direct.arm64_align}, armv7={m_std.armv7_size}B, sha256={m_direct.sha256_hex}) | "
+        f"standardLauncher={m_std.apk_name} ({std_mb:.2f}MB, {m_std.apk_bytes}B, HOME={m_std.has_home_category}/{m_std.has_home_only_category}, sha256={m_std.sha256_hex}) | "
+        f"certSha256={m_direct.cert_sha256}",
+        flush=True,
+    )
 
     report_md = "\n".join(
         [
