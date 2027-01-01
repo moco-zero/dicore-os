@@ -420,3 +420,54 @@ fn test_l2_ffi_adb_signer_handshake_and_failure_code_json_contract() {
         .contains("exitCode=126"));
     h2.join().expect("线程 2 退出");
 }
+
+struct CountingForbiddenSigner {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl AdbTokenSigner for CountingForbiddenSigner {
+    fn sign_digest_info(&self, _digest_info: &[u8; 35]) -> Result<Vec<u8>, DiCoreError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(vec![0u8; 256])
+    }
+}
+
+#[test]
+fn test_l2_jni_adb_rejects_non_loopback_socket_addrs_without_touching_network_or_signer() {
+    let signer = CountingForbiddenSigner {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let rejected_targets = [
+        "192.168.43.1:5555",
+        "10.0.0.9:5555",
+        "172.16.1.2:5555",
+        "0.0.0.0:5555",
+        "[::]:5555",
+        "8.8.8.8:5555",
+        "[::ffff:192.168.1.1]:5555",
+    ];
+    for target in rejected_targets {
+        let out = exec_local_adb_with_signer(target, "id", 2_500, &signer);
+        assert_eq!(
+            out.get("ok"),
+            Some(&json!(false)),
+            "非回环目标必须被 jni_adb 硬拒绝: {target}"
+        );
+        assert_eq!(out.get("exitCode"), Some(&json!(-1)));
+        assert_eq!(
+            out.get("error_code"),
+            Some(&json!("PERMISSION_DENIED")),
+            "非回环越界必须返回 PERMISSION_DENIED: {target}"
+        );
+        assert!(out
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .contains("adb.loopback_only"));
+    }
+    assert_eq!(
+        signer.calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "非回环目标被拦截时严禁触发任何一次 KeyStore 签名回调"
+    );
+}

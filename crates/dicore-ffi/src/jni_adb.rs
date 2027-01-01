@@ -1,11 +1,10 @@
 //! 纯 Rust 本机 `127.0.0.1:5555` ADB 握手执行与一键自授权脚本生成的 JNI 安全出口。
 
-use std::net::SocketAddr;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use dicore_adb::{
-    build_default_dicore_authorize_script, build_toggle_wireless_adb_script, probe_local_adb_port,
-    AdbTokenSigner, LocalAdbClient, DEFAULT_LOCAL_ADB_ADDR,
+    build_default_dicore_authorize_script, build_toggle_wireless_adb_script,
+    parse_loopback_adb_addr, probe_local_adb_port, AdbTokenSigner, LocalAdbClient,
 };
 use jni::objects::{JClass, JObject, JString};
 use jni::sys::{jboolean, jint, jstring, JNI_FALSE, JNI_TRUE};
@@ -15,7 +14,7 @@ use serde_json::{json, Value};
 use crate::adb_keystore_signer::JniKeyStoreAdbSigner;
 use crate::guard::{into_jstring, read_jstring, run_guarded_direct_json, run_guarded_raw_string};
 
-/// 快速探测本机 `127.0.0.1:5555` 无线 ADB 守护进程是否在线。
+/// 快速探测本机回环 `127.0.0.1:5555`（或指定回环端口）无线 ADB 守护进程是否在线；非回环地址一律拒绝并返回 `false`。
 #[no_mangle]
 pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeProbeLocalAdb(
     mut env: JNIEnv<'_>,
@@ -25,13 +24,11 @@ pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeProbeLocalA
 ) -> jboolean {
     let res = catch_unwind(AssertUnwindSafe(|| {
         let raw_addr = read_jstring(&mut env, &addr).unwrap_or_default();
-        let target = if raw_addr.trim().is_empty() {
-            DEFAULT_LOCAL_ADB_ADDR
-        } else {
-            raw_addr.trim()
-        };
+        if parse_loopback_adb_addr(&raw_addr).is_err() {
+            return false;
+        }
         let timeout = u64::try_from(timeout_ms.max(100)).unwrap_or(350);
-        probe_local_adb_port(target, timeout)
+        probe_local_adb_port(&raw_addr, timeout)
     }));
     if matches!(res, Ok(true)) {
         JNI_TRUE
@@ -66,27 +63,22 @@ pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeExecLocalAd
     into_jstring(&env, &out)
 }
 
-/// 执行本机 ADB Shell 命令并将握手拒绝、超时或非零退出码完整编码为前端契约一致的 JSON（零掩盖透传）。
+/// 执行本机回环 ADB Shell 命令并将非回环越界拒绝、握手拒绝、超时或非零退出码完整编码为前端契约一致的 JSON。
 pub fn exec_local_adb_with_signer(
     raw_addr: &str,
     cmd: &str,
     timeout_ms: i32,
     signer: &dyn AdbTokenSigner,
 ) -> Value {
-    let target_str = if raw_addr.trim().is_empty() {
-        DEFAULT_LOCAL_ADB_ADDR
-    } else {
-        raw_addr.trim()
-    };
-    let sock_addr = match target_str.parse::<SocketAddr>() {
+    let sock_addr = match parse_loopback_adb_addr(raw_addr) {
         Ok(a) => a,
-        Err(e) => {
+        Err(err) => {
             return json!({
                 "ok": false,
                 "mode": "local_adb",
                 "exitCode": -1,
-                "error_code": "INVALID_PAYLOAD",
-                "error": format!("非法本机 ADB 地址 '{target_str}': {e}"),
+                "error_code": err.error_code(),
+                "error": err.to_string(),
                 "output": "",
             });
         }

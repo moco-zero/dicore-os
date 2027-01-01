@@ -13,8 +13,8 @@ pub use authorize::{
     build_toggle_wireless_adb_script, DICORE_PACKAGE_NAME,
 };
 pub use client::{
-    probe_local_adb_port, AdbExecResult, AdbTokenSigner, LocalAdbClient, NoAuthSigner,
-    DEFAULT_LOCAL_ADB_ADDR,
+    ensure_loopback_adb_addr, parse_loopback_adb_addr, probe_local_adb_port, AdbExecResult,
+    AdbTokenSigner, LocalAdbClient, NoAuthSigner, DEFAULT_LOCAL_ADB_ADDR,
 };
 pub use protocol::{
     build_sha1_digest_info, payload_checksum, AdbPacket, ADB_MAX_PAYLOAD, ADB_PROTOCOL_VERSION,

@@ -1,6 +1,6 @@
 //! 对齐原版 `LocalAdbShell.java` 的本机 `127.0.0.1:5555` ADB 握手与 Shell 命令执行器。
 
-use std::net::{SocketAddr, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
 use dicore_protocol::DiCoreError;
@@ -59,9 +59,47 @@ impl AdbTokenSigner for NoAuthSigner {
     }
 }
 
-/// 快速探测本机 `127.0.0.1:5555`（或指定地址）ADB 端口是否在 `timeout_ms`（默认 350ms）内可达。
+/// 强制校验目标套接字地址严格位于本机回环边界（仅允许 IPv4 `127.0.0.0/8` 或 IPv6 `[::1]`，且端口非 `0`）。
+///
+/// 硬拦截未指定地址（`0.0.0.0` / `[::]`）、局域网私网、链路本地、公网地址以及 IPv4-mapped IPv6（`[::ffff:...]`），
+/// 杜绝 `jni_adb` 或 `LocalAdbClient` 被滥用于向外部主机发起 TCP 探测或发送 `AndroidKeyStore` RSA 认证签名。
+pub fn ensure_loopback_adb_addr(addr: SocketAddr) -> Result<SocketAddr, DiCoreError> {
+    let is_strict_loopback = match addr.ip() {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => v6.is_loopback(),
+    };
+    if !is_strict_loopback {
+        return Err(DiCoreError::PermissionDenied {
+            plugin_id: "local_adb".to_string(),
+            required_domain: format!("adb.loopback_only(rejected={addr})"),
+        });
+    }
+    if addr.port() == 0 {
+        return Err(DiCoreError::InvalidPayload {
+            reason: format!("非法本机 ADB 端口 0: '{addr}'"),
+        });
+    }
+    Ok(addr)
+}
+
+/// 解析并校验本机回环 ADB 目标地址（空串自动回退为默认 `127.0.0.1:5555`）。
+pub fn parse_loopback_adb_addr(raw_addr: &str) -> Result<SocketAddr, DiCoreError> {
+    let target_str = if raw_addr.trim().is_empty() {
+        DEFAULT_LOCAL_ADB_ADDR
+    } else {
+        raw_addr.trim()
+    };
+    let parsed = target_str
+        .parse::<SocketAddr>()
+        .map_err(|e| DiCoreError::InvalidPayload {
+            reason: format!("非法本机 ADB 地址 '{target_str}': {e}"),
+        })?;
+    ensure_loopback_adb_addr(parsed)
+}
+
+/// 快速探测本机回环 `127.0.0.1:5555`（或指定回环端口）ADB 是否在 `timeout_ms`（默认 350ms）内可达；非回环地址直接返回 `false`。
 pub fn probe_local_adb_port(addr_str: &str, timeout_ms: u64) -> bool {
-    let Ok(addr) = addr_str.parse::<SocketAddr>() else {
+    let Ok(addr) = parse_loopback_adb_addr(addr_str) else {
         return false;
     };
     TcpStream::connect_timeout(&addr, Duration::from_millis(timeout_ms.clamp(50, 3_000))).is_ok()
@@ -85,21 +123,18 @@ impl LocalAdbClient {
 
     /// 创建连接默认 `127.0.0.1:5555` 的客户端。
     pub fn localhost_default() -> Result<Self, DiCoreError> {
-        let addr = DEFAULT_LOCAL_ADB_ADDR.parse::<SocketAddr>().map_err(|e| {
-            DiCoreError::InvalidPayload {
-                reason: format!("解析默认 ADB 地址失败: {e}"),
-            }
-        })?;
+        let addr = parse_loopback_adb_addr(DEFAULT_LOCAL_ADB_ADDR)?;
         Ok(Self::new(addr))
     }
 
-    /// 执行一条本机 ADB Shell 命令并解析真实退出码（超时钳位 `2000..=25000 ms`）。
+    /// 执行一条本机 ADB Shell 命令并解析真实退出码（强制校验回环地址，超时钳位 `2000..=25000 ms`）。
     pub fn exec_shell(
         &self,
         command: &str,
         timeout_ms: u64,
         signer: &dyn AdbTokenSigner,
     ) -> Result<AdbExecResult, DiCoreError> {
+        let loopback_addr = ensure_loopback_adb_addr(self.target_addr)?;
         let cmd_trimmed = command.trim();
         if cmd_trimmed.is_empty() {
             return Err(DiCoreError::InvalidPayload {
@@ -108,9 +143,11 @@ impl LocalAdbClient {
         }
 
         let safe_timeout = Duration::from_millis(timeout_ms.clamp(2_000, 25_000));
-        let mut stream = TcpStream::connect_timeout(&self.target_addr, self.connect_timeout)
-            .map_err(|e| DiCoreError::IoFailure {
-                reason: format!("连接本机 adbd ({}) 失败: {e}", self.target_addr),
+        let mut stream =
+            TcpStream::connect_timeout(&loopback_addr, self.connect_timeout).map_err(|e| {
+                DiCoreError::IoFailure {
+                    reason: format!("连接本机 adbd ({loopback_addr}) 失败: {e}"),
+                }
             })?;
         let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(Duration::from_millis(3_000)));

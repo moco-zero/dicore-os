@@ -361,3 +361,49 @@ fn test_l1_truncated_32kb_output_preserves_rc_and_missing_marker_returns_minus_o
     assert_eq!(res2.exit_code, -1);
     server2.join().expect("Mock adbd 提前断开线程应正常退出");
 }
+
+#[test]
+fn test_l1_local_adb_enforces_strict_loopback_boundary_on_parse_probe_and_exec() {
+    use crate::client::{ensure_loopback_adb_addr, parse_loopback_adb_addr};
+    use std::net::SocketAddr;
+
+    // 1. 合法本机回环地址（空串默认 127.0.0.1:5555、IPv4 127.0.0.0/8、IPv6 [::1]）均应通过解析校验
+    for allowed in ["", "   ", "127.0.0.1:5555", "127.0.0.2:5555", "[::1]:5555"] {
+        assert!(
+            parse_loopback_adb_addr(allowed).is_ok(),
+            "合法回环地址应通过边界核验: '{allowed}'"
+        );
+    }
+
+    // 2. 非回环地址（未指定 0.0.0.0/[::]、局域网 RFC1918、链路本地、公网 IP、IPv4-mapped IPv6）与 0 端口必须 100% 拦截
+    let forbidden_addrs = [
+        "0.0.0.0:5555",
+        "[::]:5555",
+        "192.168.1.50:5555",
+        "10.0.0.8:5555",
+        "172.16.0.1:5555",
+        "169.254.10.20:5555",
+        "8.8.8.8:5555",
+        "[::ffff:192.168.1.50]:5555",
+        "[::ffff:127.0.0.1]:5555",
+        "127.0.0.1:0",
+    ];
+
+    for bad in forbidden_addrs {
+        assert!(
+            parse_loopback_adb_addr(bad).is_err(),
+            "非回环或 0 端口地址必须被拒绝: '{bad}'"
+        );
+        assert!(
+            !probe_local_adb_port(bad, 100),
+            "probe_local_adb_port 严禁探测非回环目标: '{bad}'"
+        );
+        let sock: SocketAddr = bad.parse().expect("测试集均为语法合法的 SocketAddr");
+        assert!(ensure_loopback_adb_addr(sock).is_err());
+        let exec_res = LocalAdbClient::new(sock).exec_shell("id", 2_000, &NoAuthSigner);
+        assert!(
+            exec_res.is_err(),
+            "LocalAdbClient::exec_shell 必须在发起 TCP 连接前阻断非回环目标: '{bad}'"
+        );
+    }
+}
