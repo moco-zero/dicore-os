@@ -119,6 +119,14 @@ class NetworkAiDelegate(
                 .trim()
                 .trimEnd('/')
             val targetBase = customUrl.ifEmpty { savedBase }
+            if (targetBase.contains('?') || targetBase.contains('#')) {
+                return JSONObject().put("ok", false).put("error", "模型接口基础地址不允许包含 ? 查询参数或 # 锚点")
+            }
+            val typedRawSecret = req.optString("api_key", "").ifBlank { req.optString("key", "") }.trim()
+            val baseSsrfErr = validateSafePublicHttpUrl(targetBase, dnsResolver)
+            if (baseSsrfErr != null) {
+                return JSONObject().put("ok", false).put("error", scrubSecret(baseSsrfErr, typedRawSecret))
+            }
             val apiKey = resolveScopedApiKey(req, cred, targetBase)
 
             val endpoints = cred.optJSONArray("modelsEndpoints") ?: JSONArray()
@@ -194,7 +202,7 @@ class NetworkAiDelegate(
             .ifEmpty { "https://api.deepseek.com/chat/completions" }
 
         val endpointOrigin = extractNormalizedOrigin(endpoint)
-        val configuredBase = cred?.optString("baseUrl", cred?.optString("url", "").orEmpty())?.trim().orEmpty()
+        val configuredBase = cred?.let { it.optString("baseUrl", it.optString("url", "")) }?.trim().orEmpty()
         if (endpointOrigin != null && configuredBase.isNotEmpty()) {
             val baseOrigin = extractNormalizedOrigin(configuredBase)
             if (baseOrigin == null || baseOrigin != endpointOrigin) {

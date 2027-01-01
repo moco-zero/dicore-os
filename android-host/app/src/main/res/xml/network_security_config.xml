@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  DiCore（迪核 CarOS / cc.dicore.caros）全局网络安全策略配置（适配 minSdk 24 ~ Android 15+）
+  职责：
+  1. 全局硬禁用明文 HTTP 流量（cleartextTrafficPermitted="false"），仅信任系统级根证书锚点；
+  2. 与 SafePublicHttpsTransport 及 CarDashboardWebView MIXED_CONTENT_NEVER_ALLOW 协同防止车载 Wi-Fi 环境下 Bearer 密钥明文泄漏。
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>
