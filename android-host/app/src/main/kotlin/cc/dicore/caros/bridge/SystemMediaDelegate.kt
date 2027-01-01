@@ -9,6 +9,7 @@ import android.os.Build
 import android.provider.Settings
 import android.view.KeyEvent
 import cc.dicore.caros.BuildConfig
+import cc.dicore.caros.adb.AndroidKeyStoreAdbSigner
 import cc.dicore.caros.ffi.RustCoreBridge
 import cc.dicore.caros.hardware.BridgeOperatingMode
 import cc.dicore.caros.hardware.BydRawBridge
@@ -29,8 +30,21 @@ class SystemMediaDelegate(
     private val bydRawBridge: BydRawBridge,
     private val pipHostProvider: () -> PipDisplayHost?,
     private val emitter: HostEventEmitter,
-    private val isBydDirectProvider: () -> Boolean = { BuildConfig.BYD_DIRECT_INSTALL }
+    private val isBydDirectProvider: () -> Boolean = { BuildConfig.BYD_DIRECT_INSTALL },
+    private val localAdbProber: () -> Boolean = { RustCoreBridge.probeLocalAdb() },
+    private val adbIdentityChecker: () -> Boolean = { AndroidKeyStoreAdbSigner.hasExistingIdentity() },
+    private val localAdbExecutor: (cmd: String, timeoutMs: Int, allowEnroll: Boolean) -> String = { cmd, timeoutMs, allowEnroll ->
+        RustCoreBridge.execLocalAdb(cmd, timeoutMs, allowEnroll = allowEnroll)
+    }
 ) {
+
+    /**
+     * 记录最近一次本机 `127.0.0.1:5555` `CMD_AUTH` 握手是否遭遇鉴权拒绝
+     * （`adb.key_not_trusted` / `adb.enroll_rejected` / `adb.keystore_*`）。
+     * 鉴权拒绝置 `true` 以消除 `ro.adb.secure=1` 端口监听但未授权时的 `uid2000Ready` 假阳；鉴权通过执行后置 `false`。
+     */
+    @Volatile
+    private var lastAdbAuthRejected: Boolean = false
 
     companion object {
         @Volatile
@@ -51,6 +65,22 @@ class SystemMediaDelegate(
                 return accServices.contains("$pkg/") || accServices.contains(pkg)
             }
             return CarAccessibilityService.isConnected()
+        }
+
+        /** 判定 `execLocalAdb` 返回 JSON 是否属于 `CMD_AUTH` 密钥未授信、用户拒绝弹窗或 KeyStore 签名失败。 */
+        internal fun isAdbAuthRejection(adbResult: JSONObject): Boolean {
+            val combined = buildString {
+                append(adbResult.optString("error_code", ""))
+                append(' ')
+                append(adbResult.optString("error", ""))
+                append(' ')
+                append(adbResult.optString("required_domain", ""))
+                append(' ')
+                append(adbResult.optString("output", ""))
+            }
+            return combined.contains("adb.key_not_trusted") ||
+                combined.contains("adb.enroll_rejected") ||
+                combined.contains("adb.keystore_")
         }
     }
 
@@ -84,7 +114,7 @@ class SystemMediaDelegate(
         val adbGlobalFlag = runCatching {
             Settings.Global.getInt(context.contentResolver, Settings.Global.ADB_ENABLED, 0)
         }.getOrDefault(0)
-        val localAdbReady = RustCoreBridge.probeLocalAdb()
+        val (localAdbReady, uid2000Ready) = resolveAdbPrivilegeReadiness()
         val propAdbPort = readSystemProperty("service.adb.tcp.port")
         val adbTcpPort = when {
             propAdbPort.isNotBlank() -> propAdbPort
@@ -97,7 +127,7 @@ class SystemMediaDelegate(
             File("/sbin/su").exists()
 
         val bydReady = bydRawBridge.operatingMode == BridgeOperatingMode.BYD_HARDWARE_REFLECTION
-        val privCore = buildPrivilegeCoreObj(localAdbReady, bydReady)
+        val privCore = buildPrivilegeCoreObj(localAdbReady, uid2000Ready, bydReady)
 
         return JSONObject().apply {
             put("ok", true)
@@ -132,20 +162,48 @@ class SystemMediaDelegate(
 
     /** 构造供 `privilegeStatus` / `privilegeMatrix` / `bydCapabilities` 注入的 `privilegeCore` JSON。 */
     fun buildPrivilegeCoreJson(): String {
-        val localAdb = RustCoreBridge.probeLocalAdb()
+        val (localAdbReady, uid2000Ready) = resolveAdbPrivilegeReadiness()
         val bydReady = bydRawBridge.operatingMode == BridgeOperatingMode.BYD_HARDWARE_REFLECTION
-        return buildPrivilegeCoreObj(localAdb, bydReady).toString()
+        return buildPrivilegeCoreObj(localAdbReady, uid2000Ready, bydReady).toString()
     }
 
-    private fun buildPrivilegeCoreObj(localAdb: Boolean, bydReady: Boolean): JSONObject =
+    /**
+     * 严格拆分本机无线 ADB 端口可达态 (`localAdbReady`) 与 `UID 2000` 特权 Shell 已授信就绪态 (`uid2000Ready`)：
+     * - `localAdbReady`：`127.0.0.1:5555` TCP 端口监听可达；
+     * - `uid2000Ready`：端口可达 **且** `AndroidKeyStore` 已存在 RSA 密钥身份 **且** 最近一次 `execLocalAdb` 未发生鉴权拒绝。
+     */
+    private fun resolveAdbPrivilegeReadiness(): Pair<Boolean, Boolean> {
+        val localAdbReady = localAdbProber()
+        val uid2000Ready = localAdbReady && adbIdentityChecker() && !lastAdbAuthRejected
+        return localAdbReady to uid2000Ready
+    }
+
+    /** 根据最近一次本机 ADB 执行结果刷新 `CMD_AUTH` 鉴权通过/拒绝状态。 */
+    internal fun recordAdbExecAuthOutcome(adbResult: JSONObject) {
+        if (isAdbAuthRejection(adbResult)) {
+            lastAdbAuthRejected = true
+            return
+        }
+        val errorCode = adbResult.optString("error_code", "")
+        val exitCode = adbResult.optInt("exitCode", -1)
+        if (adbResult.optBoolean("ok", false) || (errorCode.isEmpty() && exitCode >= 0)) {
+            lastAdbAuthRejected = false
+        }
+    }
+
+    private fun buildPrivilegeCoreObj(
+        localAdbReady: Boolean,
+        uid2000Ready: Boolean,
+        bydReady: Boolean
+    ): JSONObject =
         JSONObject().apply {
             put("ok", true)
             put("shizukuConnected", false)
-            put("localAdbReady", localAdb)
-            put("uid2000Ready", localAdb)
-            put("channel", if (localAdb) "LocalADB" else "App")
-            put("bydGenericReadReady", !bydReady || localAdb)
-            put("bydGenericWriteReady", !bydReady || localAdb)
+            put("localAdbReady", localAdbReady)
+            put("uid2000Ready", uid2000Ready)
+            put("channel", if (uid2000Ready) "LocalADB" else "App")
+            put("bydGenericReadReady", !bydReady || uid2000Ready)
+            put("bydGenericWriteReady", !bydReady || uid2000Ready)
         }
 
     private fun resolveCurrentDefaultLauncher(selfPkg: String): Pair<Boolean, String> {
@@ -202,10 +260,10 @@ class SystemMediaDelegate(
         emitter.dispatchRpcResult(reqId, ok = ok, data = result, error = result.optString("error", "").ifEmpty { null })
     }
 
-    /** 开启或关闭车机本机无线 ADB（附带 `enabled`、`ip`、`port` 与最新 `status`）。 */
+    /** 开启或关闭车机本机无线 ADB（用户主动交互入口传入 `allowEnroll = true` 允许首次配对弹窗，附带 `enabled`、`ip`、`port` 与最新 `status`）。 */
     fun toggleWirelessAdb(reqId: String, enable: Boolean) {
         val script = RustCoreBridge.getToggleWirelessAdbScript(enable)
-        val result = execShellInternal(script, usePrivileged = true, timeoutMs = 8_000)
+        val result = execShellInternal(script, usePrivileged = true, timeoutMs = 8_000, allowEnroll = true)
         runCatching {
             result.put("enabled", enable)
             result.put("ip", resolveLocalIpv4())
@@ -280,7 +338,7 @@ class SystemMediaDelegate(
     ): JSONObject {
         if (cmd.isBlank()) return JSONObject().put("ok", false).put("error", "命令不能为空")
         if (usePrivileged) {
-            if (!RustCoreBridge.probeLocalAdb()) {
+            if (!localAdbProber()) {
                 return JSONObject()
                     .put("ok", false)
                     .put("mode", "local_adb")
@@ -288,9 +346,13 @@ class SystemMediaDelegate(
                     .put("error", "本机无线 ADB (127.0.0.1:5555) 未开启或未就绪，已拒绝降级至非特权 Shell")
             }
             val adbOut = runCatching {
-                JSONObject(RustCoreBridge.execLocalAdb(cmd, timeoutMs, allowEnroll = allowEnroll))
+                JSONObject(localAdbExecutor(cmd, timeoutMs, allowEnroll))
             }.getOrNull()
-            return adbOut ?: JSONObject()
+            if (adbOut != null) {
+                recordAdbExecAuthOutcome(adbOut)
+                return adbOut
+            }
+            return JSONObject()
                 .put("ok", false)
                 .put("mode", "local_adb")
                 .put("exitCode", -1)
