@@ -87,7 +87,7 @@ jobs:
 
       # 7. 配置 JDK 17 与 Gradle 构建缓存
       - name: 配置 Temurin JDK 17 环境
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"

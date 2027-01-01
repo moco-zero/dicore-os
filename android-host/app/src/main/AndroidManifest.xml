@@ -27,7 +27,7 @@
         <!-- 双层桌面主容器：支持车机 HOME 默认桌面启动与横屏多分辨率自适应 -->
         <activity
             android:name=".MainActivity"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|density"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode"
             android:exported="true"
             android:launchMode="singleTask"
             android:screenOrientation="sensorLandscape"
