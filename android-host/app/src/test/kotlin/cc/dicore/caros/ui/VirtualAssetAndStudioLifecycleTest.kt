@@ -2,6 +2,7 @@ package cc.dicore.caros.ui
 
 import android.content.Context
 import android.net.Uri
+import android.webkit.WebSettings
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -98,7 +99,7 @@ class VirtualAssetAndStudioLifecycleTest {
         assertNull(VirtualAssetLoader.interceptDashboardRequest(context, externalCover))
         assertEquals(403, VirtualAssetLoader.interceptStudioOfflineRequest(context, externalCover).statusCode)
 
-        // 4. CarDashboardWebView 已彻底禁用 file / content 本地访问
+        // 4. CarDashboardWebView 已彻底禁用 file / content 本地访问、多窗口弹窗与明文混合内容
         val dashboardWebView = CarDashboardWebView(context)
         assertEquals(
             "https://appassets.androidplatform.net/assets/dashboard/index.html",
@@ -106,6 +107,88 @@ class VirtualAssetAndStudioLifecycleTest {
         )
         assertFalse(dashboardWebView.settings.allowFileAccess)
         assertFalse(dashboardWebView.settings.allowContentAccess)
+        assertFalse(dashboardWebView.settings.javaScriptCanOpenWindowsAutomatically)
+        assertEquals(WebSettings.MIXED_CONTENT_NEVER_ALLOW, dashboardWebView.settings.mixedContentMode)
+    }
+
+    @Test
+    fun testCarDashboardWebViewLocksTopLevelAndIframeNavigationAgainstEscape() {
+        val context: Context = RuntimeEnvironment.getApplication()
+
+        // 1. 仅允许顶层主框架导航至唯一桌面首页 dashboard/index.html（含同页 hash/query）
+        assertFalse(
+            CarDashboardWebView.shouldBlockNavigation(
+                Uri.parse("https://appassets.androidplatform.net/assets/dashboard/index.html"),
+                isForMainFrame = true
+            )
+        )
+        assertFalse(
+            CarDashboardWebView.shouldBlockNavigation(
+                Uri.parse("https://appassets.androidplatform.net/assets/dashboard/index.html#settings"),
+                isForMainFrame = true
+            )
+        )
+        assertFalse(
+            CarDashboardWebView.shouldBlockNavigationUrl(
+                "https://appassets.androidplatform.net/assets/dashboard/index.html"
+            )
+        )
+
+        // 2. 任何子框架（iframe）导航以及任何跳往外网、studio.html、intent://、javascript:、file:// 的顶层外跳必须 100% 拦截
+        assertTrue(
+            "子框架 iframe 即使指向 index.html 也必须被硬拦截",
+            CarDashboardWebView.shouldBlockNavigation(
+                Uri.parse("https://appassets.androidplatform.net/assets/dashboard/index.html"),
+                isForMainFrame = false
+            )
+        )
+        val maliciousNavTargets = listOf(
+            "https://evil.attacker.example/steal_bridge",
+            "http://192.168.1.1/router",
+            "https://appassets.androidplatform.net/assets/dashboard/studio.html",
+            "https://user@appassets.androidplatform.net/assets/dashboard/index.html",
+            "intent://scan/#Intent;scheme=zxing;package=com.google.zxing.client.android;end",
+            "javascript:window.CarOS&&alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "file:///data/data/cc.dicore.caros/files/core_config.json",
+            "content://com.android.contacts/contacts",
+            "tel:10086",
+            "mailto:test@example.com",
+            "about:blank"
+        )
+        for (target in maliciousNavTargets) {
+            assertTrue(
+                "顶层非法外跳必须返回 true 阻断: $target",
+                CarDashboardWebView.shouldBlockNavigation(Uri.parse(target), isForMainFrame = true)
+            )
+            assertTrue(
+                "旧版字符串导航回调同样必须阻断: $target",
+                CarDashboardWebView.shouldBlockNavigationUrl(target)
+            )
+        }
+
+        // 3. shouldInterceptRequest 纵深防御：主框架或 iframe 请求非 index.html 地址时直接硬返回 403
+        val blockedMainFrameExternal = VirtualAssetLoader.interceptDashboardRequest(
+            context = context,
+            uri = Uri.parse("https://evil.attacker.example/phish.html"),
+            isMainFrame = true
+        )
+        assertEquals(403, blockedMainFrameExternal?.statusCode)
+
+        val blockedMainFrameStudio = VirtualAssetLoader.interceptDashboardRequest(
+            context = context,
+            uri = Uri.parse("https://appassets.androidplatform.net/assets/dashboard/studio.html"),
+            isMainFrame = true
+        )
+        assertEquals(403, blockedMainFrameStudio?.statusCode)
+
+        val blockedIframeHeader = VirtualAssetLoader.interceptDashboardRequest(
+            context = context,
+            uri = Uri.parse("https://evil.attacker.example/embed.html"),
+            isMainFrame = false,
+            requestHeaders = mapOf("Sec-Fetch-Dest" to "iframe")
+        )
+        assertEquals(403, blockedIframeHeader?.statusCode)
     }
 
     @Test

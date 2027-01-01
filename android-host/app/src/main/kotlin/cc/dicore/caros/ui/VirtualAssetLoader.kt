@@ -31,6 +31,11 @@ object VirtualAssetLoader {
     /** 独立受信插件工作室首页虚拟安全域地址。 */
     const val STUDIO_HOME_URL = "https://$VIRTUAL_HOST${ASSETS_PATH_PREFIX}dashboard/studio.html"
 
+    /** 桌面主框架唯一允许加载的顶层 HTML 文档相对资产路径。 */
+    const val DASHBOARD_HOME_REL_PATH = "dashboard/index.html"
+
+    private val DOCUMENT_FETCH_DESTS: Set<String> = setOf("document", "iframe", "frame", "embed", "object")
+
     private val STATIC_CACHE_HEADERS: Map<String, String> = mapOf(
         "Cache-Control" to "public, max-age=3600",
         "X-Content-Type-Options" to "nosniff"
@@ -42,16 +47,55 @@ object VirtualAssetLoader {
     )
 
     /**
+     * 校验指定 [Uri] 是否为桌面顶层容器唯一允许导航的首页文档地址（`https://appassets.androidplatform.net/assets/dashboard/index.html`）。
+     *
+     * 严禁导航至外部 HTTP/HTTPS 站点、`studio.html`、`file://`、`content://`、`intent://`、`javascript:` 或携带 `@` 用户信息的伪造地址。
+     */
+    fun isAllowedDashboardDocumentUri(uri: Uri?): Boolean {
+        val target = uri ?: return false
+        if (!target.userInfo.isNullOrEmpty()) return false
+        val scheme = target.scheme?.lowercase(Locale.ROOT).orEmpty()
+        val host = target.host?.lowercase(Locale.ROOT).orEmpty()
+        if (scheme != "https" || host != VIRTUAL_HOST) return false
+        return normalizeSafeAssetPath(target) == DASHBOARD_HOME_REL_PATH
+    }
+
+    /** 校验字符串 URL 是否为桌面顶层容器唯一允许加载的首页文档地址。 */
+    fun isAllowedDashboardDocumentUrl(rawUrl: String?): Boolean {
+        val trimmed = rawUrl?.trim().orEmpty()
+        if (trimmed.isEmpty() || trimmed.contains('\\')) return false
+        val parsed = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return false
+        return isAllowedDashboardDocumentUri(parsed)
+    }
+
+    /**
      * 桌面主容器 [CarDashboardWebView] 请求拦截策略：
+     * - 顶层主文档（`isMainFrame == true`）或子框架（`Sec-Fetch-Dest: document/iframe/frame`）：仅允许加载 `dashboard/index.html`（且禁止一切子框架 `iframe`），其余一律硬返回 `403 Forbidden`；
      * - 命中 `https://appassets.androidplatform.net/assets/...`：校验防穿越后返回 APK 静态资源（非法路径返回 `403`，不存在返回 `404`）；
      * - 命中 `file://` 或 `content://`：一律返回 `403 Forbidden` 空响应；
-     * - 其余外部 HTTPS/HTTP 请求（如音乐专辑封面图）：返回 `null` 交由 Chromium 常规网络栈处理。
+     * - 其余非文档外部子资源请求（如音乐专辑封面图 `<img>`）：返回 `null` 交由 Chromium 网络栈处理。
      */
-    fun interceptDashboardRequest(context: Context, uri: Uri?): WebResourceResponse? {
-        val target = uri ?: return null
+    fun interceptDashboardRequest(
+        context: Context,
+        uri: Uri?,
+        isMainFrame: Boolean = false,
+        requestHeaders: Map<String, String>? = null
+    ): WebResourceResponse? {
+        val target = uri ?: return if (isMainFrame) forbiddenResponse() else null
         val scheme = target.scheme?.lowercase(Locale.ROOT).orEmpty()
         if (scheme == "file" || scheme == "content") {
             return forbiddenResponse()
+        }
+        val fetchDest = requestHeaders?.entries
+            ?.firstOrNull { it.key.equals("Sec-Fetch-Dest", ignoreCase = true) }
+            ?.value?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        if (!isMainFrame && (fetchDest == "iframe" || fetchDest == "frame" || fetchDest == "embed" || fetchDest == "object")) {
+            return forbiddenResponse()
+        }
+        if (isMainFrame || fetchDest in DOCUMENT_FETCH_DESTS) {
+            if (!isAllowedDashboardDocumentUri(target)) {
+                return forbiddenResponse()
+            }
         }
         val host = target.host?.lowercase(Locale.ROOT).orEmpty()
         if (host == VIRTUAL_HOST) {

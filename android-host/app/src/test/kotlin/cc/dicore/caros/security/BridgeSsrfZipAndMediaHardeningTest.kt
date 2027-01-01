@@ -10,6 +10,7 @@ import cc.dicore.caros.bridge.CarOSNativeBridge
 import cc.dicore.caros.bridge.HostEventEmitter
 import cc.dicore.caros.bridge.NetworkAiDelegate
 import cc.dicore.caros.bridge.PluginAssetUnpacker
+import cc.dicore.caros.bridge.SystemMediaDelegate
 import cc.dicore.caros.ffi.RustCoreBridge
 import cc.dicore.caros.hardware.BydAutoPoller
 import cc.dicore.caros.hardware.BydRawBridge
@@ -270,5 +271,43 @@ class BridgeSsrfZipAndMediaHardeningTest {
         } finally {
             bridge.shutdown()
         }
+    }
+
+    @Test
+    fun testSystemMediaDelegateBlocksUnprivilegedShellBypassAndRefusesPrivilegedDowngrade() {
+        val context: Context = RuntimeEnvironment.getApplication()
+        RustCoreBridge.initKernel(useMockSource = true, filesDir = context.filesDir.absolutePath)
+        val rawBridge = BydRawBridge(context)
+        rawBridge.initialize()
+        val emitter = CapturingRpcEmitter()
+        val sysDelegate = SystemMediaDelegate(context, rawBridge, { null }, emitter)
+
+        // 1. 空主体、`__dashboard__`、非设置内置插件与第三方插件调用 shellExecFor（含 usePrivileged=false 非特权模式）一律被 sys.shell 网关硬拦截
+        val unauthorizedCallers = listOf("", "   ", "__dashboard__", "core-music-card", "thirdparty-shell-bypass")
+        for ((idx, caller) in unauthorizedCallers.withIndex()) {
+            for (privFlag in listOf(false, true)) {
+                val reqId = "deny_sh_${idx}_$privFlag"
+                sysDelegate.shellExecFor(reqId, caller, "cat files/core_config.json", usePrivileged = privFlag, timeoutMs = 3_000)
+                val resp = emitter.events.lastOrNull { it.first == "rpc.result" && it.second.optString("reqId") == reqId }?.second
+                assertNotNull("越权 Shell 请求必须收到拒绝回包: caller=$caller, priv=$privFlag", resp)
+                assertFalse(resp!!.optBoolean("ok", true))
+                assertTrue("越权 Shell 必须标记 denied=true: caller=$caller, priv=$privFlag", resp.optBoolean("denied", false))
+            }
+        }
+
+        // 2. 当本机无线 ADB (127.0.0.1:5555) 未就绪时，特权调用（oneClickAuthorize / toggleWirelessAdb / usePrivileged=true）
+        // 严禁静默降级至宿主自身 UID 的 ProcessBuilder("sh", "-c", ...)，必须诚实返回 ok=false 与 exitCode=-1
+        sysDelegate.oneClickAuthorize("auth_no_adb")
+        val authResp = emitter.events.lastOrNull { it.first == "rpc.result" && it.second.optString("reqId") == "auth_no_adb" }?.second
+        assertNotNull(authResp)
+        assertFalse("LocalADB 未在线时一键自授权严禁伪报成功", authResp!!.optBoolean("ok", true))
+        assertEquals("local_adb", authResp.optJSONObject("data")?.optString("mode"))
+        assertEquals(-1, authResp.optJSONObject("data")?.optInt("exitCode", 0))
+
+        sysDelegate.shellExecFor("priv_no_downgrade", "core-settings-studio", "id", usePrivileged = true, timeoutMs = 3_000)
+        val privResp = emitter.events.lastOrNull { it.first == "rpc.result" && it.second.optString("reqId") == "priv_no_downgrade" }?.second
+        assertNotNull(privResp)
+        assertFalse("特权 Shell 在 LocalADB 离线时严禁降级为非特权 sh 执行", privResp!!.optBoolean("ok", true))
+        assertEquals("local_adb", privResp.optJSONObject("data")?.optString("mode"))
     }
 }

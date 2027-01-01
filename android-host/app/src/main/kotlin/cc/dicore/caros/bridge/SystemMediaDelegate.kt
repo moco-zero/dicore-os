@@ -231,8 +231,13 @@ class SystemMediaDelegate(
                     .put("path", logCollectPath)
                     .put("diagnostics", diag)
             } else {
-                val cmd = "mkdir -p /sdcard/Download; echo '=== dicore_caros log start' >> $outPath; exec logcat -v threadtime -T 300 >> $outPath 2>&1"
-                val proc = runCatching { ProcessBuilder("sh", "-c", cmd).redirectErrorStream(true).start() }.getOrNull()
+                val outFile = File(outPath)
+                runCatching { outFile.parentFile?.mkdirs() }
+                val proc = runCatching {
+                    ProcessBuilder("logcat", "-v", "threadtime", "-T", "300", "-f", outPath)
+                        .redirectErrorStream(true)
+                        .start()
+                }.getOrNull()
                 logCollectProcess = proc
                 logCollectPath = outPath
                 JSONObject()
@@ -274,24 +279,35 @@ class SystemMediaDelegate(
         allowEnroll: Boolean = false
     ): JSONObject {
         if (cmd.isBlank()) return JSONObject().put("ok", false).put("error", "命令不能为空")
-        if (usePrivileged && RustCoreBridge.probeLocalAdb()) {
+        if (usePrivileged) {
+            if (!RustCoreBridge.probeLocalAdb()) {
+                return JSONObject()
+                    .put("ok", false)
+                    .put("mode", "local_adb")
+                    .put("exitCode", -1)
+                    .put("error", "本机无线 ADB (127.0.0.1:5555) 未开启或未就绪，已拒绝降级至非特权 Shell")
+            }
             val adbOut = runCatching {
                 JSONObject(RustCoreBridge.execLocalAdb(cmd, timeoutMs, allowEnroll = allowEnroll))
             }.getOrNull()
-            if (adbOut != null && adbOut.has("exitCode")) return adbOut
+            return adbOut ?: JSONObject()
+                .put("ok", false)
+                .put("mode", "local_adb")
+                .put("exitCode", -1)
+                .put("error", "本机 ADB 执行结果解析失败")
         }
         return try {
             val proc = ProcessBuilder("sh", "-c", cmd).redirectErrorStream(true).start()
             val finished = proc.waitFor(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
             if (!finished) {
                 proc.destroyForcibly()
-                return JSONObject().put("ok", false).put("mode", "sh").put("error", "命令执行超时")
+                return JSONObject().put("ok", false).put("mode", "sh").put("exitCode", -1).put("error", "命令执行超时")
             }
             val output = proc.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }.take(32_000)
             val rc = proc.exitValue()
             JSONObject().put("ok", rc == 0).put("mode", "sh").put("exitCode", rc).put("output", output)
         } catch (t: Throwable) {
-            JSONObject().put("ok", false).put("mode", "sh").put("error", t.message ?: "Shell 执行失败")
+            JSONObject().put("ok", false).put("mode", "sh").put("exitCode", -1).put("error", t.message ?: "Shell 执行失败")
         }
     }
 
