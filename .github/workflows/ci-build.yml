@@ -107,7 +107,7 @@ jobs:
           ./gradlew testBydDirectDebugUnitTest testStandardLauncherDebugUnitTest --no-daemon --stacktrace
 
       # 9. 双轨安全签名隔离：优先加载 GitHub Secret 持久化证书，未配置 Secret 时在 RUNNER_TEMP 生成单次临时证书（绝不入库）
-      - name: 双轨安全签名隔离并组装 v0.2.3 双 Flavor Release 签名 APK
+      - name: 双轨安全签名隔离并组装 v0.2.4 双 Flavor Release 签名 APK
         working-directory: android-host
         env:
           SECRET_KEYSTORE_B64: ${{ secrets.DICORE_KEYSTORE_BASE64 }}
@@ -158,13 +158,13 @@ jobs:
         run: python3 scripts/audit_apk.py
 
       # 11. 上传双版本签名 APK 与 SHA256 清单至 GitHub Actions Artifacts
-      - name: 上传 v0.2.3 双版本签名 APK 与审计报告至 Actions Artifacts
+      - name: 上传 v0.2.4 双版本签名 APK 与审计报告至 Actions Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: dicore-caros-release-apk
           path: |
-            dist/cc.dicore.caros-v0.2.3-byd-direct-release.apk
-            dist/cc.dicore.caros-v0.2.3-standard-launcher-release.apk
+            dist/cc.dicore.caros-v0.2.4-byd-direct-release.apk
+            dist/cc.dicore.caros-v0.2.4-standard-launcher-release.apk
             dist/SHA256SUMS.txt
             dist/audit-report.md
           if-no-files-found: error
@@ -177,7 +177,7 @@ jobs:
         with:
           body_path: dist/audit-report.md
           files: |
-            dist/cc.dicore.caros-v0.2.3-byd-direct-release.apk
-            dist/cc.dicore.caros-v0.2.3-standard-launcher-release.apk
+            dist/cc.dicore.caros-v0.2.4-byd-direct-release.apk
+            dist/cc.dicore.caros-v0.2.4-standard-launcher-release.apk
             dist/SHA256SUMS.txt
           generate_release_notes: true

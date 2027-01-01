@@ -19,8 +19,8 @@ android {
         minSdk = 24
         // 对齐小迪原版 targetSdk=30，规避 DiLink 4.0 (Android 10) 高 targetSdk 隐藏 API 反射与后台拉起限制
         targetSdk = 30
-        versionCode = 203
-        versionName = "0.2.3"
+        versionCode = 204
+        versionName = "0.2.4"
 
         // 仅打包车机主流 64 位与 32 位 ARM 双架构动态库，严控含 12 主题高清壁纸的通用 APK 体积 <= 8.5 MB
         ndk {
