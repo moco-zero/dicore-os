@@ -157,7 +157,9 @@ class BydFallbackAndPipDegradeTest {
             }
             @Suppress("DEPRECATION")
             shadowPm.addResolveInfoForIntent(
-                Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER),
+                Intent(Intent.ACTION_MAIN)
+                    .addCategory(Intent.CATEGORY_LAUNCHER)
+                    .setPackage(amapPkg),
                 ResolveInfo().apply { activityInfo = actInfo }
             )
 

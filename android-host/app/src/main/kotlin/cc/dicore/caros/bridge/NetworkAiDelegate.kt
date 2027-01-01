@@ -119,8 +119,8 @@ class NetworkAiDelegate(
                 .trim()
                 .trimEnd('/')
             val targetBase = customUrl.ifEmpty { savedBase }
-            if (targetBase.contains('?') || targetBase.contains('#')) {
-                return JSONObject().put("ok", false).put("error", "模型接口基础地址不允许包含 ? 查询参数或 # 锚点")
+            if (targetBase.contains('?') || targetBase.contains('#') || targetBase.contains('@')) {
+                return JSONObject().put("ok", false).put("error", "模型接口基础地址不允许包含 ? 查询参数、# 锚点或 @ 用户凭据")
             }
             val typedRawSecret = req.optString("api_key", "").ifBlank { req.optString("key", "") }.trim()
             val baseSsrfErr = validateSafePublicHttpUrl(targetBase, dnsResolver)

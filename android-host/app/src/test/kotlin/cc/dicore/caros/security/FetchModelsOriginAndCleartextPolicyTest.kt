@@ -103,7 +103,7 @@ class FetchModelsOriginAndCleartextPolicyTest {
                     )
                     "::1" -> arrayOf(InetAddress.getByName("::1"))
                     "rebind-lan.example" -> arrayOf(
-                        InetAddress.getByAddress(byteArrayOf(192.toByte(), 168.toByte(), 1, 254))
+                        InetAddress.getByAddress(byteArrayOf(192.toByte(), 168.toByte(), 1, 254.toByte()))
                     )
                     else -> arrayOf(publicIp1)
                 }
