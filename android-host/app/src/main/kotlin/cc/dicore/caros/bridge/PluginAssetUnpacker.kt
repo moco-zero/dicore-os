@@ -60,8 +60,8 @@ object PluginAssetUnpacker {
         if (safeId.isEmpty() || safeId.contains("..") || safeId.contains("/")) return null
         val assetMgr = context.assets ?: return null
         val basePath = "builtin_plugins/$safeId"
-        val entries = runCatching { assetMgr.list(basePath)?.toList() }.getOrNull().orEmpty()
-        if (entries.isEmpty()) return null
+        val listed = runCatching { assetMgr.list(basePath)?.toList() }.getOrNull().orEmpty()
+        val entries = listed.ifEmpty { listOf("manifest.json", "plugin.js", "plugin.css") }
 
         val fileMap = JSONObject()
         for (entryName in entries) {

@@ -4,8 +4,8 @@
 #   - 架构门禁：极简门面（lib.rs/mod.rs <= 60 行零业务堆砌）+ Rustfmt + Clippy 零 unwrap
 #   - L1 & L2 & L4（Rust 侧）：脏值过滤、虚拟时钟状态机、7 域权限网关、FFI Panic 隔离与完整驾驶剧本回放
 #   - 双架构交叉编译：cargo-ndk 编译 arm64-v8a (16KB 页对齐) 与 armeabi-v7a libdicore_jni.so
-#   - L3（Android 侧）：Robolectric + JUnit 触摸空洞穿透几何矩阵与非比亚迪环境反射降级测试
-#   - 签名打包与 L4 产物静态审计：校验包名 cc.dicore.caros、双 ABI、16KB 对齐、<= 6.5 MB 体积红线与 SHA256SUMS
+#   - L3（Android 侧）：Robolectric + JUnit 双层 WebView 空洞穿透、CarOSNative 14 插件解包与 SimDebugReceiver 仿真测试
+#   - 签名打包与 L4 产物静态审计：校验包名 cc.dicore.caros、双 ABI、16KB 对齐、1:1 原版前端 14 插件完整性与 <= 8.5 MB 红线
 # ==============================================================================
 
 name: DiCore CI & Signed APK Build
@@ -130,7 +130,7 @@ jobs:
           export DICORE_KEY_PASSWORD="${KEYSTORE_PASS}"
           ./gradlew assembleRelease --no-daemon --stacktrace
 
-      # 10. 执行 L4 APK 产物静态审计（包名、签名、双 ABI、strip、16KB 页对齐、<= 6.5MB 红线与 SHA256SUMS）
+      # 10. 执行 L4 APK 产物静态审计（包名、签名、双 ABI、strip、16KB 页对齐、前端 14 插件完整性、<= 8.5MB 红线与 SHA256SUMS）
       - name: 执行 L4 APK 静态合规审计与 SHA-256 清单生成
         run: python3 scripts/audit_apk.py
 
@@ -140,7 +140,7 @@ jobs:
         with:
           name: dicore-caros-release-apk
           path: |
-            dist/cc.dicore.caros-v0.1.0-universal-release.apk
+            dist/cc.dicore.caros-v0.2.0-universal-release.apk
             dist/SHA256SUMS.txt
             dist/audit-report.md
           if-no-files-found: error
@@ -153,6 +153,6 @@ jobs:
         with:
           body_path: dist/audit-report.md
           files: |
-            dist/cc.dicore.caros-v0.1.0-universal-release.apk
+            dist/cc.dicore.caros-v0.2.0-universal-release.apk
             dist/SHA256SUMS.txt
           generate_release_notes: true

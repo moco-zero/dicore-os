@@ -227,7 +227,7 @@ class CarOSNativeBridge(
         ioExecutor.execute {
             val res = JSONObject(RustCoreBridge.pluginWrite(id.orEmpty(), file.orEmpty(), content.orEmpty()))
             val ok = res.optBoolean("ok", false)
-            emitter.dispatchRpcResult(rid, ok = ok, data = if (ok) res else null, error = res.optString("error", null))
+            emitter.dispatchRpcResult(rid, ok = ok, data = if (ok) res else null, error = res.optString("error", "").ifEmpty { null })
         }
     }
 
@@ -258,7 +258,7 @@ class CarOSNativeBridge(
         ioExecutor.execute {
             val res = PluginAssetUnpacker.installZipFromUrl(url.orEmpty())
             val ok = res.optBoolean("ok", false)
-            emitter.dispatchRpcResult(rid, ok = ok, data = if (ok) res else null, error = res.optString("error", null))
+            emitter.dispatchRpcResult(rid, ok = ok, data = if (ok) res else null, error = res.optString("error", "").ifEmpty { null })
         }
     }
 

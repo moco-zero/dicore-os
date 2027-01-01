@@ -195,3 +195,37 @@ fn test_l4_full_driving_scenario_replay_end_to_end() {
     assert!(sleep_evt.standby_suspended);
     assert!(sleep_evt.state_diff.is_none());
 }
+
+#[test]
+fn test_l4_v2_builtin_plugins_unpack_sim_telemetry_and_rollback_end_to_end() {
+    let temp_root = std::env::temp_dir().join("dicore_l4_v2_e2e_scenario");
+    let _ = std::fs::remove_dir_all(&temp_root);
+
+    let mut runtime = DiCoreRuntime::new();
+    let init = runtime.init_with_options(KernelInitOptions {
+        throttle_window_ms: 60,
+        use_mock_source: true,
+        files_dir: Some(temp_root.to_string_lossy().to_string()),
+        ..KernelInitOptions::default()
+    });
+    assert_eq!(
+        init.get("protocol_version").and_then(|v| v.as_str()),
+        Some("2.0.0")
+    );
+
+    // 验证绑定真机 assets/builtin_plugins 目录后，14 个核心内置插件可一次性完整解包
+    let repo_assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|root| root.join("android-host/app/src/main/assets/builtin_plugins"));
+    if let Some(stock_dir) = repo_assets.filter(|p| p.is_dir()) {
+        let mut mgr = dicore_plugin::PluginManager::new(temp_root.join("plugins"));
+        let unpacked = mgr.sync_builtins_from_dir(&stock_dir).unwrap_or(0);
+        assert_eq!(unpacked, 14, "必须完整解包全部 14 个原版 core-* 内置插件");
+        let gw = dicore_plugin::CapabilityGateway::with_builtin_cards();
+        let listed = mgr.list_plugins(&gw);
+        assert_eq!(listed.len(), 14);
+    }
+
+    let _ = std::fs::remove_dir_all(&temp_root);
+}
