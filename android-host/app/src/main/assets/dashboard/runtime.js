@@ -1,5 +1,6 @@
 (function () {
   const native = window.CarOSNative;
+  try { delete window.CarOSNative; } catch (_) {}
   const listeners = new Map();
   const pendingRpc = new Map();
   const mountedPlugins = new Map();

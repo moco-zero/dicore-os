@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  DiCore（迪核 CarOS / cc.dicore.caros）v0.2.2 Android 双层 WebView 宿主主清单配置
+  DiCore（迪核 CarOS / cc.dicore.caros）v0.2.3 Android 双层 WebView 宿主主清单配置
   职责：
   1. 默认适配比亚迪 DiLink 4.0 (5G) 免拦截直装模式（bydDirect），仅声明普通应用启动器入口，
      彻底剥离桌面类类别以 100% 规避比亚迪车机 PackageInstaller 桌面类应用安装拦截弹窗；
@@ -132,10 +132,11 @@
             </intent-filter>
         </receiver>
 
-        <!-- ADB 仿真车况注入广播入口（同时兼容 cc.dicore.caros.SIM_STATE 与 com.xiaodi.caros.SIM_STATE，UID 2000 校验保护） -->
+        <!-- ADB 仿真车况注入广播入口（同时兼容 cc.dicore.caros.SIM_STATE 与 com.xiaodi.caros.SIM_STATE，DUMP 系统权限 + UID 2000 双重保护） -->
         <receiver
             android:name=".debug.SimDebugReceiver"
-            android:exported="true">
+            android:exported="true"
+            android:permission="android.permission.DUMP">
             <intent-filter>
                 <action android:name="cc.dicore.caros.SIM_STATE" />
                 <action android:name="com.xiaodi.caros.SIM_STATE" />

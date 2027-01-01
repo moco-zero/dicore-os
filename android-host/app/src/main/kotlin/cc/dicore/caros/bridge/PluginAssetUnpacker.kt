@@ -1,17 +1,33 @@
 package cc.dicore.caros.bridge
 
 import android.content.Context
+import cc.dicore.caros.BuildConfig
 import cc.dicore.caros.ffi.RustCoreBridge
 import org.json.JSONObject
 import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.zip.ZipInputStream
 
 /**
- * APK `assets/builtin_plugins/` 14 个核心内置插件解包同步与远程 ZIP 插件安装辅助器。
+ * APK `assets/builtin_plugins/` 14 个核心内置插件解包同步与远程 ZIP 插件有界流安全安装辅助器。
  */
 object PluginAssetUnpacker {
+
+    /** 内置插件版本解包完成标记文件名（存放于 `<filesDir>/plugins/.builtin_unpacked_vc`）。 */
+    const val BUILTIN_UNPACKED_MARKER = ".builtin_unpacked_vc"
+
+    /** 远程 ZIP 安装单文件最大解压字节上限（512 KB）。 */
+    const val MAX_SINGLE_FILE_BYTES = 512 * 1024
+
+    /** 远程 ZIP 安装整包累计最大解压字节上限（4 MB，根绝 ZIP 内存炸弹）。 */
+    const val MAX_TOTAL_UNPACK_BYTES = 4 * 1024 * 1024
+
+    /** 远程 ZIP 安装允许包含的最大文件条目数。 */
+    const val MAX_ZIP_FILE_ENTRIES = 32
 
     /** 全部 14 个原版核心内置插件标准目录名清单。 */
     val CORE_BUILTIN_IDS: List<String> = listOf(
@@ -32,9 +48,29 @@ object PluginAssetUnpacker {
     )
 
     /**
-     * 首次启动时将 APK `assets/builtin_plugins/core-*` 解包至 `<filesDir>/plugins/`（交由 Rust `PluginManager` 原子落盘，保留用户已有编辑）。
+     * 首次启动或 APK 升级时将 `assets/builtin_plugins/core-*` 解包至 `<filesDir>/plugins/`。
+     *
+     * 性能优化：当 `<filesDir>/plugins/.builtin_unpacked_vc` 记录的 `VERSION_CODE` 与当前包版本一致，
+     * 且全部 14 个核心内置插件 `manifest.json` 均已就绪时，冷启动 `0ms` 直接短路返回，跳过主线程重复读取 APK Assets。
      */
-    fun ensureAllBuiltinsExtracted(context: Context): Int {
+    fun ensureAllBuiltinsExtracted(
+        context: Context,
+        currentVersionCode: Int = BuildConfig.VERSION_CODE
+    ): Int {
+        val filesDir = context.filesDir
+        val pluginsRoot = filesDir?.let { File(it, "plugins") }
+        val markerFile = pluginsRoot?.let { File(it, BUILTIN_UNPACKED_MARKER) }
+        val expectedStamp = currentVersionCode.toString()
+
+        if (pluginsRoot != null && markerFile != null) {
+            val stampMatched = runCatching {
+                markerFile.isFile && markerFile.readText(Charsets.UTF_8).trim() == expectedStamp
+            }.getOrDefault(false)
+            if (stampMatched && hasAllCorePluginManifests(pluginsRoot)) {
+                return 0
+            }
+        }
+
         val assetMgr = context.assets
         val fromAssets = runCatching {
             assetMgr?.list("builtin_plugins")?.toList()
@@ -50,8 +86,18 @@ object PluginAssetUnpacker {
                 unpacked++
             }
         }
+
+        if (pluginsRoot != null && markerFile != null && hasAllCorePluginManifests(pluginsRoot)) {
+            runCatching {
+                pluginsRoot.mkdirs()
+                markerFile.writeText(expectedStamp, Charsets.UTF_8)
+            }
+        }
         return unpacked
     }
+
+    private fun hasAllCorePluginManifests(pluginsRoot: File): Boolean =
+        CORE_BUILTIN_IDS.all { id -> File(File(pluginsRoot, id), "manifest.json").isFile }
 
     /**
      * 读取指定内置插件在 APK `assets/builtin_plugins/<id>/` 下的出厂原始文件映射 JSON（用于解包与恢复出厂）。
@@ -96,38 +142,78 @@ object PluginAssetUnpacker {
     }
 
     /**
-     * 从 HTTPS ZIP 地址下载并安全安装第三方插件（强制扁平路径防穿越，安装后默认置 `enabled = false`）。
+     * 从 HTTPS ZIP 地址下载并有界安全安装第三方插件（单文件上限 `512 KB`、整包累计上限 `4 MB`、防目录穿越，安装后默认置 `enabled = false`）。
      */
     fun installZipFromUrl(urlStr: String): JSONObject {
         val trimmed = urlStr.trim()
         if (!trimmed.startsWith("https://", ignoreCase = true)) {
             return JSONObject().put("ok", false).put("error", "插件 ZIP 安装仅允许安全的 https:// 地址")
         }
+        val ssrfErr = NetworkAiDelegate.validateSafePublicHttpUrl(trimmed)
+        if (ssrfErr != null) {
+            return JSONObject().put("ok", false).put("error", ssrfErr)
+        }
         val conn = (URL(trimmed).openConnection() as HttpURLConnection).apply {
             connectTimeout = 15_000
             readTimeout = 30_000
-            instanceFollowRedirects = true
+            instanceFollowRedirects = false
             requestMethod = "GET"
         }
         return try {
+            conn.inputStream.use { stream -> installZipFromStream(stream) }
+        } catch (t: Throwable) {
+            JSONObject().put("ok", false).put("error", t.message ?: "ZIP 插件下载安装失败")
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    /**
+     * 对输入 ZIP 字节流执行有界缓冲读取与安全校验（单文件 > 512 KB 或累计 > 4 MB 立即抛错中止，根绝 `readBytes()` 内存炸弹）。
+     */
+    internal fun installZipFromStream(rawStream: InputStream): JSONObject {
+        return try {
             val extractedFiles = linkedMapOf<String, String>()
-            ZipInputStream(BufferedInputStream(conn.inputStream)).use { zis ->
+            var totalUnpackedBytes = 0
+            val chunkBuffer = ByteArray(8 * 1024)
+
+            ZipInputStream(BufferedInputStream(rawStream)).use { zis ->
                 var entry = zis.nextEntry
                 while (entry != null) {
-                    val rawName = entry.name ?: ""
-                    if (!entry.isDirectory && !rawName.contains("..")) {
-                        val flatName = rawName.substringAfterLast('/')
-                        if (flatName.isNotBlank() && extractedFiles.size < 32) {
-                            val bytes = zis.readBytes()
-                            if (bytes.size <= 512 * 1024) {
-                                extractedFiles[flatName] = String(bytes, Charsets.UTF_8)
+                    val rawName = entry.name.orEmpty()
+                    if (!entry.isDirectory) {
+                        if (rawName.contains("..") || rawName.contains('\\')) {
+                            throw IllegalArgumentException("ZIP 包含非法路径穿越条目: $rawName")
+                        }
+                        val flatName = rawName.substringAfterLast('/').trim()
+                        if (flatName.isNotEmpty()) {
+                            if (extractedFiles.size >= MAX_ZIP_FILE_ENTRIES) {
+                                throw IllegalArgumentException("ZIP 包文件条目数超过安全上限 ($MAX_ZIP_FILE_ENTRIES)")
                             }
+                            val baos = ByteArrayOutputStream()
+                            var singleEntryBytes = 0
+                            while (true) {
+                                val readLen = zis.read(chunkBuffer)
+                                if (readLen < 0) break
+                                if (readLen == 0) continue
+                                singleEntryBytes += readLen
+                                totalUnpackedBytes += readLen
+                                if (singleEntryBytes > MAX_SINGLE_FILE_BYTES) {
+                                    throw IllegalArgumentException("ZIP 单文件解压体积超过 512KB 安全上限: $flatName")
+                                }
+                                if (totalUnpackedBytes > MAX_TOTAL_UNPACK_BYTES) {
+                                    throw IllegalArgumentException("ZIP 整包累计解压体积超过 4MB 安全上限")
+                                }
+                                baos.write(chunkBuffer, 0, readLen)
+                            }
+                            extractedFiles[flatName] = baos.toString(Charsets.UTF_8.name())
                         }
                     }
                     zis.closeEntry()
                     entry = zis.nextEntry
                 }
             }
+
             val manifestRaw = extractedFiles["manifest.json"]
                 ?: return JSONObject().put("ok", false).put("error", "ZIP 包缺少 manifest.json")
             val manifest = JSONObject(manifestRaw)
@@ -141,13 +227,14 @@ object PluginAssetUnpacker {
             manifest.put("builtin", false)
             extractedFiles["manifest.json"] = manifest.toString(2)
             for ((fname, content) in extractedFiles) {
-                RustCoreBridge.pluginWrite(id, fname, content)
+                val writeRes = JSONObject(RustCoreBridge.pluginWrite(id, fname, content))
+                if (!writeRes.optBoolean("ok", false)) {
+                    return writeRes
+                }
             }
             JSONObject().put("ok", true).put("id", id).put("manifest", manifest)
         } catch (t: Throwable) {
-            JSONObject().put("ok", false).put("error", t.message ?: "ZIP 插件下载安装失败")
-        } finally {
-            conn.disconnect()
+            JSONObject().put("ok", false).put("error", t.message ?: "ZIP 插件解析失败")
         }
     }
 }

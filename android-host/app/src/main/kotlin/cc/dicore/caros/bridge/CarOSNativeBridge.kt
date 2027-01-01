@@ -10,8 +10,12 @@ import cc.dicore.caros.hardware.BydRawBridge
 import cc.dicore.caros.pip.PipDisplayHost
 import org.json.JSONArray
 import org.json.JSONObject
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * 100% 兼容原版 `HostJsBridge.java` 全部 `@JavascriptInterface` 方法签名的 `window.CarOSNative` 同名桥接器。
@@ -27,9 +31,43 @@ class CarOSNativeBridge(
     private val emitter: HostEventEmitter
 ) {
 
-    private val ioExecutor: ExecutorService = Executors.newCachedThreadPool()
+    private val ioThreadSeq = AtomicInteger(1)
+
+    /** 有界守护 I/O 线程池（core=2, max=4, keepAlive=60s, queue=64, CallerRunsPolicy），杜绝无界线程膨胀与泄漏。 */
+    private val ioExecutor: ThreadPoolExecutor = ThreadPoolExecutor(
+        2,
+        4,
+        60L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue(64),
+        ThreadFactory { r ->
+            Thread(r, "dicore-bridge-io-${ioThreadSeq.getAndIncrement()}").apply {
+                isDaemon = true
+            }
+        },
+        ThreadPoolExecutor.CallerRunsPolicy()
+    ).apply {
+        allowCoreThreadTimeOut(true)
+    }
+
     val networkDelegate = NetworkAiDelegate(emitter)
     val systemDelegate = SystemMediaDelegate(context, bydRawBridge, pipHostProvider, emitter)
+
+    /** 释放桥接后台 I/O 线程池（由 `MainActivity.onDestroy()` 统一调用）。 */
+    fun shutdown() {
+        runCatching { ioExecutor.shutdownNow() }
+    }
+
+    internal fun isIoShutdown(): Boolean = ioExecutor.isShutdown
+
+    private fun submitIo(task: () -> Unit) {
+        if (ioExecutor.isShutdown) return
+        try {
+            ioExecutor.execute(task)
+        } catch (_: RejectedExecutionException) {
+            // 宿主销毁期静默忽略已拒绝的异步任务
+        }
+    }
 
     // ==================== 1. 双层视图、空洞穿透与系统导航 ====================
 
@@ -110,7 +148,7 @@ class CarOSNativeBridge(
     @JavascriptInterface
     fun saveAiApiSettingsAsync(reqId: String?, payloadJson: String?) {
         val id = reqId.orEmpty()
-        ioExecutor.execute {
+        submitIo {
             val res = runCatching {
                 JSONObject(RustCoreBridge.saveAiApiSettings(payloadJson.orEmpty()))
             }.getOrElse { JSONObject().put("ok", false).put("error", it.message ?: "保存失败") }
@@ -122,7 +160,7 @@ class CarOSNativeBridge(
     @JavascriptInterface
     fun fetchLlmModelsAsync(reqId: String?, payloadJson: String?) {
         val id = reqId.orEmpty()
-        ioExecutor.execute { networkDelegate.fetchLlmModels(id, payloadJson.orEmpty()) }
+        submitIo { networkDelegate.fetchLlmModels(id, payloadJson.orEmpty()) }
     }
 
     // ==================== 3. 比亚迪车况遥测、特征检索与快捷车控 ====================
@@ -162,15 +200,26 @@ class CarOSNativeBridge(
                 rustObj
             )
             if (hwOut.optBoolean("ok", false)) {
-                ioExecutor.execute {
-                    val snap = bydRawBridge.sampleRealTelemetryOnWorker()
-                    emitter.dispatchEventToJs("car.telemetry", snap)
+                submitIo {
+                    val delta = bydRawBridge.sampleRealTelemetryDeltaOnWorker(force = true)
+                    if (delta != null) {
+                        emitter.dispatchEventToJs("car.telemetry", delta.telemetryJson)
+                        if (delta.peripheralChanged) {
+                            emitter.dispatchEventToJs("car.peripherals", delta.telemetryJson)
+                        }
+                    }
                 }
             }
             return hwOut.toString()
         }
-        val snap = rustObj.optJSONObject("telemetry")?.toString() ?: RustCoreBridge.getBydTelemetry()
+        val delta = RustCoreBridge.pollTelemetryIfChanged(force = true)
+        val snap = delta?.telemetryJson
+            ?: rustObj.optJSONObject("telemetry")?.toString()
+            ?: RustCoreBridge.getBydTelemetry()
         emitter.dispatchEventToJs("car.telemetry", snap)
+        if (delta?.peripheralChanged == true) {
+            emitter.dispatchEventToJs("car.peripherals", snap)
+        }
         return outStr
     }
 
@@ -220,29 +269,34 @@ class CarOSNativeBridge(
 
     @JavascriptInterface
     fun bydWriteArrayFor(pluginId: String?, device: String?, fidsJson: String?, valuesJson: String?): String {
-        val caller = pluginId?.trim().orEmpty()
-        if (caller.isNotEmpty() && caller != "__dashboard__") {
-            val chk = JSONObject(RustCoreBridge.checkPluginDomain(caller, "byd.write"))
-            if (!chk.optBoolean("ok", false)) return chk.toString()
-        }
         val fids = runCatching { JSONArray(fidsJson.orEmpty()) }.getOrNull() ?: JSONArray()
         val vals = runCatching { JSONArray(valuesJson.orEmpty()) }.getOrNull() ?: JSONArray()
         if (fids.length() == 0 || fids.length() != vals.length()) {
             return """{"ok":false,"error":"特征数组与数值数组长度不匹配"}"""
         }
-        if (bydRawBridge.operatingMode == BridgeOperatingMode.BYD_HARDWARE_REFLECTION) {
-            val fidInts = IntArray(fids.length())
-            val valInts = IntArray(vals.length())
-            for (i in 0 until fids.length()) {
-                val resolved = bydRawBridge.controller.resolveFeatureId(fids.optString(i, ""))
-                    ?: return JSONObject().put("ok", false).put("error", "未找到 FeatureId: ${fids.optString(i)}").toString()
-                fidInts[i] = resolved
-                valInts[i] = vals.optInt(i, 0)
+        val caller = pluginId.orEmpty()
+        val dev = device.orEmpty()
+        val fidInts = IntArray(fids.length())
+        val valInts = IntArray(vals.length())
+
+        // 逐项调用 RustCoreBridge.bydWriteFor 预检，确保批量写同样 100% 经过 byd.write 权限域与底盘禁写特征码硬防火墙
+        for (i in 0 until fids.length()) {
+            val fidKey = fids.optString(i, "")
+            val itemVal = vals.optInt(i, 0)
+            val preStr = RustCoreBridge.bydWriteFor(caller, dev, fidKey, itemVal)
+            val preObj = runCatching { JSONObject(preStr) }.getOrNull() ?: return preStr
+            if (!preObj.optBoolean("ok", false)) {
+                return preStr
             }
-            return bydRawBridge.controller.writeFeatureArray(device.orEmpty(), fidInts, valInts).toString()
+            fidInts[i] = preObj.optInt("fid", 0)
+            valInts[i] = itemVal
+        }
+
+        if (bydRawBridge.operatingMode == BridgeOperatingMode.BYD_HARDWARE_REFLECTION) {
+            return bydRawBridge.controller.writeFeatureArray(dev, fidInts, valInts).toString()
         }
         return JSONObject()
-            .put("device", device.orEmpty())
+            .put("device", dev)
             .put("count", fids.length())
             .put("ok", true)
             .put("simulated", true)
@@ -262,7 +316,7 @@ class CarOSNativeBridge(
     @JavascriptInterface
     fun readPluginAsync(reqId: String?, id: String?, file: String?) {
         val rid = reqId.orEmpty()
-        ioExecutor.execute {
+        submitIo {
             val res = JSONObject(RustCoreBridge.pluginReadResult(id.orEmpty(), file.orEmpty()))
             res.put("reqId", rid)
             emitter.dispatchEventToJs("rpc.result", res.toString())
@@ -276,7 +330,7 @@ class CarOSNativeBridge(
     @JavascriptInterface
     fun writePluginAsync(reqId: String?, id: String?, file: String?, content: String?) {
         val rid = reqId.orEmpty()
-        ioExecutor.execute {
+        submitIo {
             val res = JSONObject(RustCoreBridge.pluginWrite(id.orEmpty(), file.orEmpty(), content.orEmpty()))
             val ok = res.optBoolean("ok", false)
             emitter.dispatchRpcResult(rid, ok = ok, data = if (ok) res else null, error = res.optString("error", "").ifEmpty { null })
@@ -307,7 +361,7 @@ class CarOSNativeBridge(
     @JavascriptInterface
     fun pluginInstallZipUrlAsync(reqId: String?, url: String?) {
         val rid = reqId.orEmpty()
-        ioExecutor.execute {
+        submitIo {
             val res = PluginAssetUnpacker.installZipFromUrl(url.orEmpty())
             val ok = res.optBoolean("ok", false)
             emitter.dispatchRpcResult(rid, ok = ok, data = if (ok) res else null, error = res.optString("error", "").ifEmpty { null })
@@ -355,19 +409,19 @@ class CarOSNativeBridge(
     @JavascriptInterface
     fun oneClickAuthorizeAsync(reqId: String?) {
         val rid = reqId.orEmpty()
-        ioExecutor.execute { systemDelegate.oneClickAuthorize(rid) }
+        submitIo { systemDelegate.oneClickAuthorize(rid) }
     }
 
     @JavascriptInterface
     fun toggleAdbAsync(reqId: String?, enable: Boolean) {
         val rid = reqId.orEmpty()
-        ioExecutor.execute { systemDelegate.toggleWirelessAdb(rid, enable) }
+        submitIo { systemDelegate.toggleWirelessAdb(rid, enable) }
     }
 
     @JavascriptInterface
     fun collectLogsAsync(reqId: String?) {
         val rid = reqId.orEmpty()
-        ioExecutor.execute { systemDelegate.collectLogs(rid) }
+        submitIo { systemDelegate.collectLogs(rid) }
     }
 
     @JavascriptInterface
@@ -378,7 +432,7 @@ class CarOSNativeBridge(
     @JavascriptInterface
     fun shellExecForAsync(reqId: String?, pluginId: String?, cmd: String?, usePrivileged: Boolean, timeoutMs: Int) {
         val rid = reqId.orEmpty()
-        ioExecutor.execute {
+        submitIo {
             systemDelegate.shellExecFor(rid, pluginId.orEmpty(), cmd.orEmpty(), usePrivileged, timeoutMs)
         }
     }
@@ -405,11 +459,11 @@ class CarOSNativeBridge(
         @Suppress("UNUSED_PARAMETER") limit: Int
     ) {
         val rid = reqId.orEmpty()
-        ioExecutor.execute {
+        submitIo {
             val chk = JSONObject(RustCoreBridge.checkPluginDomain(pluginId.orEmpty(), "car.provider"))
             if (!chk.optBoolean("ok", false)) {
                 emitter.dispatchEventToJs("rpc.result", chk.put("reqId", rid).toString())
-                return@execute
+                return@submitIo
             }
             emitter.dispatchRpcResult(rid, ok = true, data = JSONObject().put("uri", uri.orEmpty()).put("rows", JSONArray()))
         }
@@ -418,12 +472,12 @@ class CarOSNativeBridge(
     @JavascriptInterface
     fun sysSettingAsync(reqId: String?, pluginId: String?, op: String?, ns: String?, key: String?, value: String?) {
         val rid = reqId.orEmpty()
-        ioExecutor.execute {
+        submitIo {
             val domain = if (op.equals("put", true)) "sys.control" else "car.provider"
             val chk = JSONObject(RustCoreBridge.checkPluginDomain(pluginId.orEmpty(), domain))
             if (!chk.optBoolean("ok", false)) {
                 emitter.dispatchEventToJs("rpc.result", chk.put("reqId", rid).toString())
-                return@execute
+                return@submitIo
             }
             val k = key?.trim().orEmpty()
             val cur = runCatching {
@@ -494,7 +548,7 @@ class CarOSNativeBridge(
     @JavascriptInterface
     fun pipLocationAsync(reqId: String?) {
         val rid = reqId.orEmpty()
-        ioExecutor.execute {
+        submitIo {
             val loc = systemDelegate.getLastLocationJson().put("reqId", rid)
             emitter.dispatchEventToJs("rpc.result", loc.toString())
         }
@@ -503,7 +557,7 @@ class CarOSNativeBridge(
     @JavascriptInterface
     fun pipSearchPoiAsync(reqId: String?, keyword: String?, city: String?) {
         val rid = reqId.orEmpty()
-        ioExecutor.execute {
+        submitIo {
             val out = JSONObject()
                 .put("reqId", rid)
                 .put("ok", true)
@@ -563,19 +617,19 @@ class CarOSNativeBridge(
     @JavascriptInterface
     fun llmChatAsync(reqId: String?, bodyJson: String?) {
         val rid = reqId.orEmpty()
-        ioExecutor.execute { networkDelegate.llmChat(rid, bodyJson.orEmpty()) }
+        submitIo { networkDelegate.llmChat(rid, bodyJson.orEmpty()) }
     }
 
     @JavascriptInterface
     fun webSearchAsync(reqId: String?, query: String?) {
         val rid = reqId.orEmpty()
-        ioExecutor.execute { networkDelegate.webSearch(rid, query.orEmpty()) }
+        submitIo { networkDelegate.webSearch(rid, query.orEmpty()) }
     }
 
     @JavascriptInterface
     fun httpFetchAsync(reqId: String?, url: String?, method: String?, headers: String?, body: String?) {
         val rid = reqId.orEmpty()
-        ioExecutor.execute {
+        submitIo {
             networkDelegate.httpFetch(rid, url.orEmpty(), method.orEmpty(), headers.orEmpty(), body.orEmpty())
         }
     }

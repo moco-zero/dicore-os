@@ -4,18 +4,109 @@ import cc.dicore.caros.ffi.RustCoreBridge
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
+import java.net.InetAddress
 import java.net.URL
 import java.net.URLEncoder
+import java.util.Locale
 
 /**
  * 大模型对话代理、模型列表探测、通用 HTTP 请求与实时联网搜索委托器。
  *
  * 所有 API 密钥均通过 [RustCoreBridge.getHostLlmCredentials] 在宿主内部按同源规则读取，
- * 绝不向前端不可信插件暴露明文密钥，且在错误消息回传前自动脱敏。
+ * 绝不向前端不可信插件暴露明文密钥，且在错误消息回传前自动脱敏；
+ * 通用 HTTP 请求内置 SSRF 主机与私网/回环 IP 硬拦截，防止插件探测车机本机 `127.0.0.1:5555` ADB 或局域网设备。
  */
 class NetworkAiDelegate(
-    private val emitter: HostEventEmitter
+    private val emitter: HostEventEmitter,
+    private val dnsResolver: (String) -> Array<InetAddress> = { host -> InetAddress.getAllByName(host) }
 ) {
+
+    companion object {
+        /**
+         * 校验通用插件 HTTP 请求目标 URL 是否为安全的公网 HTTP/HTTPS 地址。
+         *
+         * 硬拦截 `localhost`、回环地址（`127.0.0.0/8`、`::1`）、未指定地址（`0.0.0.0`、`::`）、
+         * 链路本地地址（`169.254.0.0/16`、`fe80::/10`）以及 RFC1918 / IPv6 站点私网地址
+         * （`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`fc00::/7`），安全通过返回 `null`，违规返回中文拦截原因。
+         */
+        internal fun validateSafePublicHttpUrl(
+            urlStr: String,
+            resolver: (String) -> Array<InetAddress> = { host -> InetAddress.getAllByName(host) }
+        ): String? {
+            val trimmed = urlStr.trim()
+            if (!trimmed.startsWith("https://", ignoreCase = true) &&
+                !trimmed.startsWith("http://", ignoreCase = true)
+            ) {
+                return "仅支持 HTTP/HTTPS 请求"
+            }
+            val parsed = runCatching { URL(trimmed) }.getOrNull() ?: return "URL 解析失败"
+            val rawHost = parsed.host?.trim().orEmpty()
+            val cleanHost = rawHost.trim('[', ']').lowercase(Locale.ROOT)
+            if (cleanHost.isEmpty()) {
+                return "URL 缺少有效主机名"
+            }
+            if (cleanHost == "localhost" || cleanHost.endsWith(".localhost") || cleanHost.endsWith(".local")) {
+                return "安全沙箱已拦截本机回环或局域网主机访问: $cleanHost"
+            }
+
+            val addresses = try {
+                resolver(rawHost)
+            } catch (_: Throwable) {
+                return "目标域名解析失败: $cleanHost"
+            }
+            if (addresses.isEmpty()) {
+                return "目标域名无可用地址: $cleanHost"
+            }
+            for (addr in addresses) {
+                if (isForbiddenPrivateOrLocalAddress(addr)) {
+                    return "安全沙箱已拦截本机回环或内网地址访问 (SSRF 防护): $cleanHost"
+                }
+            }
+            return null
+        }
+
+        internal fun isForbiddenPrivateOrLocalAddress(addr: InetAddress): Boolean {
+            if (addr.isLoopbackAddress ||
+                addr.isAnyLocalAddress ||
+                addr.isLinkLocalAddress ||
+                addr.isSiteLocalAddress ||
+                addr.isMulticastAddress
+            ) {
+                return true
+            }
+            val bytes = addr.address ?: return true
+            if (bytes.size == 4) {
+                return isPrivateOrReservedIpv4(bytes, 0)
+            }
+            if (bytes.size == 16) {
+                val b0 = bytes[0].toInt() and 0xFF
+                val b1 = bytes[1].toInt() and 0xFF
+                // IPv6 Unique Local Address fc00::/7 或 Link-Local fe80::/10
+                if ((b0 and 0xFE) == 0xFC || (b0 == 0xFE && (b1 and 0xC0) == 0x80)) {
+                    return true
+                }
+                // IPv4-mapped IPv6 ::ffff:a.b.c.d
+                val isV4Mapped = (0 until 10).all { bytes[it].toInt() == 0 } &&
+                    (bytes[10].toInt() and 0xFF) == 0xFF &&
+                    (bytes[11].toInt() and 0xFF) == 0xFF
+                if (isV4Mapped && isPrivateOrReservedIpv4(bytes, 12)) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        private fun isPrivateOrReservedIpv4(bytes: ByteArray, offset: Int): Boolean {
+            val b0 = bytes[offset].toInt() and 0xFF
+            val b1 = bytes[offset + 1].toInt() and 0xFF
+            return b0 == 0 ||                          // 0.0.0.0/8
+                b0 == 10 ||                            // 10.0.0.0/8
+                b0 == 127 ||                           // 127.0.0.0/8
+                (b0 == 169 && b1 == 254) ||            // 169.254.0.0/16
+                (b0 == 172 && b1 in 16..31) ||         // 172.16.0.0/12
+                (b0 == 192 && b1 == 168)               // 192.168.0.0/16
+        }
+    }
 
     /** 探测当前配置网关支持的模型列表（对应 `CarOSNative.fetchLlmModelsAsync`）。 */
     fun fetchLlmModels(reqId: String, payloadJson: String) {
@@ -135,11 +226,12 @@ class NetworkAiDelegate(
         }
     }
 
-    /** 通用宿主 HTTP 代理（用于天气卡片拉取免密钥天气与歌词接口，对应 `httpFetchAsync`）。 */
+    /** 通用宿主 HTTP 代理（用于天气卡片拉取免密钥天气与歌词接口，内置 SSRF 回环/内网硬拦截，对应 `httpFetchAsync`）。 */
     fun httpFetch(reqId: String, urlStr: String, method: String, headersJson: String, body: String) {
         val trimmed = urlStr.trim()
-        if (!trimmed.startsWith("https://") && !trimmed.startsWith("http://")) {
-            emitter.dispatchRpcResult(reqId, ok = false, error = "仅支持 HTTP/HTTPS 请求")
+        val ssrfErr = validateSafePublicHttpUrl(trimmed, dnsResolver)
+        if (ssrfErr != null) {
+            emitter.dispatchRpcResult(reqId, ok = false, error = ssrfErr)
             return
         }
         val conn = runCatching { URL(trimmed).openConnection() as HttpURLConnection }.getOrNull()
@@ -151,6 +243,7 @@ class NetworkAiDelegate(
             val m = method.trim().uppercase().ifEmpty { "GET" }
             conn.connectTimeout = 8_000
             conn.readTimeout = 12_000
+            conn.instanceFollowRedirects = false
             conn.requestMethod = m
             runCatching {
                 if (headersJson.isNotBlank()) {
