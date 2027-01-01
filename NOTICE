@@ -1,0 +1,15 @@
+DiCore（迪核 CarOS / dicore-os）开源声明与资源来源说明 (NOTICE)
+================================================================
+
+1. 底层微内核与双层宿主实现（Apache License 2.0）
+   本仓库下的 Rust 微内核引擎（`crates/*`：车况信号清洗与特征检索、SimCar 仿真持久化、
+   插件文件快照回滚管理器、7 域能力权限网关、核心配置/KV/API 脱敏引擎、本机 127.0.0.1:5555
+   ADB 协议栈、条件联动与 LRC/方控解析引擎）以及 Android Kotlin 极薄宿主桥接层与全链路测试脚本
+   均由 DiCore 开源研发团队基于 Apache License, Version 2.0 全新设计与重构。
+
+2. 前端表现层与内置卡片资源来源致谢
+   `android-host/app/src/main/assets/` 目录下的 WebView 桌面布局、12 套主题壁纸图标、
+   插件工作室前端界面及 14 个 `core-*` 内置插件卡片前端资源源自小迪 CarOS `v1.2.0` 公开源码包，
+   DiCore 保持 1:1 视觉表现与前端插件桥接协议（`window.CarOSNative` / `window.Studio` /
+   `car.telemetry`）完全兼容，仅对品牌展示名称（`DiCore / 迪核 CarOS`）与宿主包名引用
+   （`cc.dicore.caros`）进行了适配替换。

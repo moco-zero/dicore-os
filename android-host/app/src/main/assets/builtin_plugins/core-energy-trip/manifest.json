@@ -1,0 +1,1 @@
+{"id":"core-energy-trip","name":"电油能耗与本次行程卡片","version":"1.0.0","slot":"bottom-2","enabled":true,"builtin":true,"entry":"plugin.js","description":"1:1 复刻底部第 2 卡：用电进度条、用油进度条、能耗汇总、本次行程里程与行驶时长"}

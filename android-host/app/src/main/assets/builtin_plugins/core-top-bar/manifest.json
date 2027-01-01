@@ -1,0 +1,1 @@
+{"id":"core-top-bar","name":"顶部状态栏与大肥鱼胶囊","version":"1.0.0","slot":"top-bar","enabled":true,"builtin":true,"entry":"plugin.js","description":"左上角大肥鱼 AI 胶囊（短按唤醒、长按进设置）+ 亮度百分比 + 海拔 + 右侧 WiFi 名称"}

@@ -1,0 +1,10 @@
+{
+  "id": "core-steering-keys",
+  "name": "方控按键引擎",
+  "version": "1.0.0",
+  "slot": "background",
+  "entry": "plugin.js",
+  "enabled": true,
+  "builtin": true,
+  "description": "方向盘与中控实体按键自定义引擎：实时按键学习、单击/双击/长按动作派发、音量随速动态补偿"
+}

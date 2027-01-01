@@ -1,0 +1,10 @@
+{
+  "id": "core-trip-reports",
+  "name": "行程能耗报表引擎",
+  "version": "1.0.0",
+  "slot": "background",
+  "entry": "plugin.js",
+  "enabled": true,
+  "builtin": true,
+  "description": "自动记录每次行车里程、电耗、油耗、补能充电/加油明细与电池健康趋势，持久化本地供报表统计展示"
+}

@@ -1,0 +1,1 @@
+{"id":"core-music-card","name":"右侧音乐黑胶与滚动歌词卡片","version":"1.0.0","slot":"right-music","enabled":true,"builtin":true,"entry":"plugin.js","description":"1:1 复刻黑胶唱片+歌名歌手+多行高亮绿字歌词+底部极简切歌按钮，打通酷狗官方语音点歌"}

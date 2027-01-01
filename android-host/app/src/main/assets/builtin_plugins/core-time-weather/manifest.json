@@ -1,0 +1,1 @@
+{"id":"core-time-weather","name":"右上角时间与实时天气卡片","version":"1.0.0","slot":"right-top","enabled":true,"builtin":true,"entry":"plugin.js","description":"1:1 复刻右上角大字体时钟 + 城市/天气/温度/湿度显示"}

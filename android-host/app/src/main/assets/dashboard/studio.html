@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'self' file:; base-uri 'none'; form-action 'none'">
+<title>插件工作室</title><link rel="stylesheet" href="studio.css"></head>
+<body>
+<svg class="waves" aria-hidden="true" viewBox="0 0 1200 600" preserveAspectRatio="none">
+<defs>
+<linearGradient id="sweep"><stop stop-color="#9877ff" stop-opacity=".35"/><stop offset=".33" stop-color="#af8dfb" stop-opacity="0"/><stop offset=".67" stop-color="#78acff" stop-opacity="0"/><stop offset="1" stop-color="#779cff" stop-opacity=".42"/></linearGradient>
+<linearGradient id="fade" x2="0" y2="1"><stop stop-color="#b7a1ff" stop-opacity=".22"/><stop offset="1" stop-color="white" stop-opacity="0"/></linearGradient>
+</defs>
+<path d="M0 234C156 251 177 421 528 359S993 160 1200 263V600H0Z" fill="url(#fade)"/>
+<g fill="none" stroke="url(#sweep)" stroke-width=".9">
+<path d="M-10 190 C220 240 210 486 600 348 S1024 132 1210 258"/>
+<path d="M-10 195 C220 248 210 480 600 348 S1024 140 1210 261"/>
+<path d="M-10 200 C220 256 210 474 600 348 S1024 148 1210 264"/>
+<path d="M-10 205 C220 264 210 468 600 348 S1024 156 1210 267"/>
+<path d="M-10 210 C220 272 210 462 600 348 S1024 164 1210 270"/>
+<path d="M-10 215 C220 280 210 456 600 348 S1024 172 1210 273"/>
+<path d="M-10 220 C220 288 210 450 600 348 S1024 180 1210 276"/>
+<path d="M-10 225 C220 296 210 444 600 348 S1024 188 1210 279"/>
+<path d="M-10 230 C220 304 210 438 600 348 S1024 196 1210 282"/>
+<path d="M-10 235 C220 312 210 432 600 348 S1024 204 1210 285"/>
+<path d="M-10 240 C220 320 210 426 600 348 S1024 212 1210 288"/>
+<path d="M-10 245 C220 328 210 420 600 348 S1024 220 1210 291"/>
+<path d="M-10 250 C220 336 210 414 600 348 S1024 228 1210 294"/>
+<path d="M-10 255 C220 344 210 408 600 348 S1024 236 1210 297"/>
+<path d="M-10 260 C220 352 210 402 600 348 S1024 244 1210 300"/>
+<path d="M-10 265 C220 360 210 396 600 348 S1024 252 1210 303"/>
+<path d="M-10 270 C220 368 210 390 600 348 S1024 260 1210 306"/>
+<path d="M-10 275 C220 376 210 384 600 348 S1024 268 1210 309"/>
+<path d="M-10 280 C220 384 210 378 600 348 S1024 276 1210 312"/>
+<path d="M-10 285 C220 392 210 372 600 348 S1024 284 1210 315"/>
+<path d="M-10 290 C220 400 210 366 600 348 S1024 292 1210 318"/>
+<path d="M-10 295 C220 408 210 360 600 348 S1024 300 1210 321"/>
+<path d="M-10 300 C220 416 210 354 600 348 S1024 308 1210 324"/>
+<path d="M-10 305 C220 424 210 348 600 348 S1024 316 1210 327"/>
+<path d="M-10 310 C220 432 210 342 600 348 S1024 324 1210 330"/>
+<path d="M-10 315 C220 440 210 336 600 348 S1024 332 1210 333"/></g></svg>
+<header>
+<button class="circle" id="close" aria-label="返回"><svg class="ic" aria-hidden="true" viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button><strong>插件工作室</strong>
+<button id="model" aria-label="模型设置"><svg class="ic" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 2 3 7l9 5 9-5zM3 12l9 5 9-5M3 17l9 5 9-5"/></svg><span id="modelName"></span><svg class="ic" aria-hidden="true" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg></button>
+<span class="spacer"></span>
+<button id="clear"><svg class="ic" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></svg>新对话</button>
+<button id="library"><svg class="ic" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 4h6v6H4zM4 14h6v6H4zM14 14h6v6h-6zM17 2l4 4-4 4-4-4z"/></svg>插件管理</button>
+<button id="source"><svg class="ic" aria-hidden="true" viewBox="0 0 24 24"><path d="M7 6l-6 6 6 6m10-12 6 6-6 6M14 3l-4 18"/></svg>源码</button>
+</header>
+<main>
+<section id="agent">
+<div id="log" role="log"><div id="welcome">
+<svg class="mark" viewBox="0 0 174 120" aria-hidden="true">
+<defs>
+<linearGradient id="base" x2="1" y2=".55"><stop stop-color="#ad83ff"/><stop offset=".48" stop-color="#6443e5"/><stop offset="1" stop-color="#475ce6"/></linearGradient>
+<linearGradient id="top" x1="0" y1="0" x2=".6" y2="1"><stop stop-color="#c5aeff"/><stop offset=".46" stop-color="#976dfd"/><stop offset="1" stop-color="#6653fb"/></linearGradient>
+<linearGradient id="glass" x1=".2" x2=".8" y2="1"><stop stop-color="#efdeff"/><stop offset=".65" stop-color="#bba5ff"/><stop offset="1" stop-color="#85b7ff"/></linearGradient>
+<path id="tile" d="M79 10Q87 6 95 10L131 28Q142 34 131 40L95 59Q87 63 79 59L43 40Q32 34 43 28Z"/>
+<path id="star" d="M0-15C2-5 5-2 15 0 5 2 2 5 0 15-2 5-5 2-15 0-5-2-2-5 0-15Z"/>
+</defs>
+<g transform="translate(0 8)">
+<use href="#tile" y="39" fill="url(#base)"/><use href="#tile" y="35" fill="url(#glass)" stroke="#fff"/>
+<use href="#tile" y="23" fill="url(#base)"/><use href="#tile" y="18" fill="url(#glass)" stroke="white"/>
+<use href="#tile" y="7" fill="url(#base)"/><use href="#tile" fill="url(#top)" stroke="#f9f9ff" stroke-width="1.25"/>
+<use href="#star" transform="translate(85 34) scale(1.48 1)" fill="white"/>
+<use href="#star" transform="translate(101 26) scale(.5 .38)" fill="white"/>
+<use href="#star" transform="translate(141 10) scale(.68)" fill="#9574ff"/>
+<use href="#star" transform="translate(24 60) scale(.51)" fill="#aa8dfc"/>
+<circle cx="35" cy="20" r="3" fill="#c9baff"/><circle cx="146" cy="73" r="3.3" fill="#98b7fc"/>
+</g></svg>
+<h1>想怎么定制你的桌面？</h1>
+<p>说说你想要的效果，我会修改插件并热重载。每次修改前自动备份。</p>
+<div class="ideas">
+<button id="layout"><i><svg class="ic" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 3h16q1 0 1 1v16q0 1-1 1H4q-1 0-1-1V4q0-1 1-1ZM3 9h18M10 9v12"/></svg></i>调整卡片布局<svg class="ic" aria-hidden="true" viewBox="0 0 24 24"><path d="M6 18L18 6M8 6h10v10"/></svg></button>
+<button id="shortcut"><i><svg class="ic" aria-hidden="true" viewBox="0 0 24 24"><path d="M13 2L4 14h7l-1 8 10-12h-8z"/></svg></i>添加快捷操作<svg class="ic" aria-hidden="true" viewBox="0 0 24 24"><path d="M6 18L18 6M8 6h10v10"/></svg></button>
+<button id="example"><i><svg class="ic" aria-hidden="true" viewBox="0 0 24 24"><path d="M18 10a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0ZM16 16l5 5M7.5 10l2 2 4-4"/></svg></i>检查当前插件<svg class="ic" aria-hidden="true" viewBox="0 0 24 24"><path d="M6 18L18 6M8 6h10v10"/></svg></button>
+</div></div></div>
+<div id="status" role="status"></div>
+<div id="compose">
+<textarea id="prompt" rows="2" placeholder="描述你的想法，或使用语音输入…" aria-label="输入插件定制需求"></textarea>
+<div class="bar">
+<button id="target"><svg class="ic" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 4h6v6H4zM4 14h6v6H4zM14 14h6v6h-6zM17 2l4 4-4 4-4-4z"/></svg><span id="targetName">选择插件</span><svg class="ic" aria-hidden="true" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg></button>
+<span class="spacer"></span>
+<button id="mic"><svg class="ic" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 6a3 3 0 0 1 6 0v6a3 3 0 0 1-6 0ZM5 11a7 7 0 0 0 14 0M12 18v4"/></svg><span id="micText">语音输入</span></button>
+<button id="cancelVoice" hidden>取消</button>
+<button id="stop" hidden>停止</button><button id="interrupt" hidden>打断</button>
+<button class="primary" id="send"><span id="sendText">发送</span><svg class="ic" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></svg></button>
+</div></div>
+</section>
+<section id="drawer" hidden>
+<div class="bar tabs"><button id="pluginsTab">插件列表 <span id="count"></span></button><button id="codeTab">源码编辑</button><span class="spacer"></span>
+<button id="refresh" aria-label="刷新"><svg class="ic" aria-hidden="true" viewBox="0 0 24 24"><path d="M20 10a8 8 0 1 0-1 6M20 4v6h-6"/></svg></button><button id="fold" aria-label="收起面板"><svg class="ic" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 5l14 14M19 5L5 19"/></svg></button></div>
+<aside id="browser"><input type="search" id="search" placeholder="搜索插件名称或 ID" autocomplete="off"><div id="list"></div></aside>
+<div id="editor" hidden>
+<div class="bar"><select id="files" aria-label="选择文件"></select><span class="spacer"></span><button id="reload">重载</button><button class="primary" id="save">保存并重载</button></div>
+<div id="path"></div>
+<textarea id="code" wrap="off" spellcheck="false" autocorrect="off" autocapitalize="off"></textarea>
+</div>
+<div class="bar" id="manage"><button id="toggle">停用</button><button id="rollback">回滚</button><button id="reset">恢复出厂</button><button id="delete">删除</button><span class="spacer"></span><button id="editSelected">编辑源码</button></div>
+<div id="result"></div>
+</section>
+</main>
+<div class="shade" id="settings" hidden><div class="dialog">
+<strong>工作室模型</strong>
+<p>支持 OpenAI 兼容的流式工具调用。留空使用内置接口，独立于车机语音助手。</p>
+<label>接口地址<input id="url" placeholder="https://example.com/v1" autocomplete="off" spellcheck="false"></label>
+<label>模型名称<span class="model-row"><input id="name" autocomplete="off" spellcheck="false"><button type="button" id="detect-models">检测线上模型</button></span></label>
+<div id="model-picker" hidden>
+  <div class="model-head"><strong>线上可用模型</strong><small id="model-status"></small></div>
+  <select id="model-select" aria-label="选择线上模型"></select>
+  <div id="model-tags"></div>
+  <div id="model-source"></div>
+  <div id="model-hint"></div>
+</div>
+<div class="credential">
+  <div class="cred-head"><strong>API 密钥</strong><small id="key-status"></small></div>
+  <div class="cred-row"><button type="button" id="key" aria-label="编辑 API 密钥">点击输入或粘贴</button><button type="button" id="show-key">显示</button></div>
+</div>
+<label class="check"><input type="checkbox" id="privileged">允许已部署工具使用 Shizuku 或 su</label>
+<small>仅在信任工具来源时开启。工具能以设备已授权的权限运行，可能更改系统。</small>
+<div id="error"></div><div class="bar"><button id="defaults">恢复默认</button><span class="spacer"></span><button id="dismiss">取消</button><button class="primary" id="apply">保存配置</button></div>
+</div></div>
+<div class="shade" id="confirm" hidden><div class="dialog"><strong id="question"></strong><div class="bar"><button id="no">取消</button><button class="primary" id="yes">确认</button></div></div></div>
+<script src="core-studio.js"></script></body></html>

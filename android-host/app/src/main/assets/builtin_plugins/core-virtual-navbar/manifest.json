@@ -1,0 +1,10 @@
+{
+  "id": "core-virtual-navbar",
+  "name": "底部虚拟状态栏",
+  "version": "1.0.0",
+  "slot": "bottom-bar",
+  "entry": "plugin.js",
+  "enabled": true,
+  "builtin": true,
+  "description": "1:1 原版比亚迪底部虚拟导航与空调状态栏，支持主副驾温度、返回/主页/多任务/应用、风量、内外循环、前后除霜与后视镜加热实时联动"
+}

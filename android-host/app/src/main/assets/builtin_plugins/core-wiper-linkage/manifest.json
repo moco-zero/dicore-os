@@ -1,0 +1,1 @@
+{"id":"core-wiper-linkage","name":"条件联动（雨刮→后视镜加热）","version":"1.0.0","slot":"background","enabled":true,"builtin":true,"entry":"plugin.js","description":"打开雨刮器自动开启后视镜加热，关闭雨刮器自动关闭后视镜加热（可热重载扩展更多联动规则）"}

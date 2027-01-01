@@ -1,0 +1,10 @@
+{
+  "id": "core-settings-studio",
+  "name": "系统设置",
+  "version": "1.2.0",
+  "slot": "overlay",
+  "enabled": true,
+  "builtin": true,
+  "entry": "plugin.js",
+  "description": "基础、AI、主题、常用应用、方控、条件联动与报表设置"
+}

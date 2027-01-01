@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+<title>DiCore / 迪核 CarOS</title>
+<style>
+  :root {
+    --card-bg: rgba(232, 238, 233, 0.90);
+    --card-bg-inner: rgba(255, 255, 255, 0.86);
+    --card-border: rgba(213, 223, 215, 0.78);
+    --card-shadow: 0 3px 14px rgba(15, 23, 42, 0.14);
+    --text-main: #1c2b23;
+    --text-sub: #5d7066;
+    --text-muted: #76887f;
+    --bar-track: rgba(148, 163, 184, 0.34);
+    --accent: #2d6a4f;
+    --green: #2d6a4f;
+    --blue: #1677ff;
+    --hot: #c85a4b;
+    --line: #d5dfd7;
+    --nav-bg: rgba(12, 16, 20, 0.96);
+    --nav-text: #f1f5f9;
+    --radius: 14px;
+    --wp-url: url('../themes/wp_5.jpg');
+  }
+  body.dark {
+    --card-bg-inner: rgba(255, 255, 255, 0.08);
+    --card-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+    --bar-track: rgba(255, 255, 255, 0.16);
+  }
+  * { box-sizing: border-box; user-select: none; -webkit-tap-highlight-color: transparent; }
+  *:focus, *:focus-visible, button:focus, input:focus, select:focus, textarea:focus, div:focus { outline: none !important; }
+  * { -webkit-tap-highlight-color: transparent !important; }
+  html, body {
+    margin: 0; padding: 0; width: 100vw; height: 100vh; overflow: hidden;
+    background: transparent;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    color: var(--text-main);
+  }
+
+  /* 1:1 原版 DiFen 桌面比例：
+     - 1920x1080 @ 280dpi => 1097 x 617dp
+     - 上方 571dp (1000px)：顶栏 32dp + 地图/右列 411dp + 底部5卡 108dp + 边距 20dp
+     - 下方 46dp (80px)：1:1 原版虚拟状态/导航空调栏 */
+  #root-stage {
+    position: fixed; inset: 0;
+    display: flex; flex-direction: column;
+  }
+  /* The WebView itself is transparent, but the wallpaper would hide the native SurfaceView. */
+  #dashboard-wallpaper {
+    position:absolute; top:0; left:0; right:0; bottom:0; pointer-events:none;
+    z-index:-1;
+    background-image: var(--wp-url);
+    background-position: center;
+    background-size: cover;
+    background-repeat: no-repeat;
+  }
+  body.dark #dashboard-wallpaper {
+    background-image: linear-gradient(155deg, rgba(6,10,18,0.68), rgba(10,16,28,0.62)), var(--wp-url);
+  }
+
+  #shell {
+    flex: 1; min-height: 0;
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    grid-template-rows: 32px minmax(0, 1fr) 108px;
+    column-gap: 7px;
+    row-gap: 6px;
+    padding: 3px 9px 7px 9px;
+  }
+
+  #slot-top-bar {
+    grid-column: 1 / 6;
+    grid-row: 1;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 2px;
+  }
+
+  /* 左 4 列：原生百度/高德画中画透明空洞（圆角黑底与原版 1:1） */
+  #pip-hole {
+    grid-column: 1 / 5;
+    grid-row: 2;
+    border-radius: var(--radius);
+    background: rgba(0, 0, 0, 0.94);
+    box-shadow: 0 3px 14px rgba(0, 0, 0, 0.32);
+    position: relative;
+    overflow: hidden;
+  }
+  #map-fullscreen {
+    position:absolute; z-index:1; left:16px; bottom:16px; border-radius:24px;
+    padding:11px 18px; font:600 14px sans-serif; background:rgba(10,22,41,.84);
+    color:#fff; border:1px solid rgba(255,255,255,.36); cursor:pointer;
+  }
+  #map-fullscreen:active { background:var(--home-ink); }
+  #pip-hole.pip-active #map-fullscreen { display:none; }
+  #pip-hole.pip-active {
+    background: transparent;
+  }
+
+  /* 右 1 列：上时间天气 (74dp) + 下音乐歌词 (自适应填满，齐平底部第5卡) */
+  #right-col {
+    grid-column: 5 / 6;
+    grid-row: 2;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    min-height: 0;
+  }
+
+  .difen-card {
+    background: var(--card-bg);
+    border: 1px solid var(--card-border);
+    border-radius: var(--radius);
+    box-shadow: var(--card-shadow);
+    backdrop-filter: blur(12px);
+    overflow: hidden;
+    position: relative;
+  }
+
+  #slot-right-top { height: 74px; flex-shrink: 0; }
+  #slot-right-music { flex: 1; min-height: 0; }
+
+  #slot-bottom-1 { grid-column: 1 / 2; grid-row: 3; }
+  #slot-bottom-2 { grid-column: 2 / 3; grid-row: 3; }
+  #slot-bottom-3 { grid-column: 3 / 4; grid-row: 3; }
+  #slot-bottom-4 { grid-column: 4 / 5; grid-row: 3; }
+  #slot-bottom-5 { grid-column: 5 / 6; grid-row: 3; }
+
+  /* 1:1 底部虚拟状态栏 / 导航空调栏 (46dp = 80px) */
+  #slot-bottom-bar {
+    height: 46px;
+    flex-shrink: 0;
+    width: 100%;
+    z-index: 80;
+    position: relative;
+  }
+  #root-stage.no-vbar #slot-bottom-bar {
+    display: none;
+  }
+
+  #slot-extra-cards {
+    position: fixed; top: 44px; right: 21%; width: 250px;
+    display: flex; flex-direction: column; gap: 7px;
+    pointer-events: none; z-index: 25;
+  }
+  #slot-extra-cards > * { pointer-events: auto; }
+
+  #slot-overlay {
+    position: fixed; inset: 0; pointer-events: none; z-index: 60;
+  }
+  #slot-overlay > * { pointer-events: auto; }
+
+  #toast-host {
+    position: fixed; bottom: 164px; left: 50%; transform: translateX(-50%);
+    z-index: 999; pointer-events: none; display: flex; flex-direction: column; gap: 6px; align-items: center;
+  }
+  .toast-item {
+    padding: 6px 15px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    background: rgba(15, 23, 42, 0.92); color: #f8fafc;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+  }
+/* DiLink Android 10 / WebView 74 lacks inset, CSS min() and flex gaps.
+     Host fallbacks also apply to existing on-device copies of the plugins. */
+  @supports not (inset: 0) {
+    #root-stage, #slot-overlay, #pip-hole .qs-view { top:0; right:0; bottom:0; left:0; }
+    #right-col > #slot-right-music { margin-top:7px; }
+    /* Avoid unsupported framebuffer fetch in the Adreno blend shader. */
+    #pip-hole .qs-view .qs-tint { mix-blend-mode:normal; opacity:.08; }
+    #slot-right-top .tw-time { font-size:36px; }
+    #slot-right-top .tw-meta svg { margin-right:5px; }
+    #slot-right-music .mc-disc-box { width:138px; height:138px; }
+    #slot-right-music .mc-hint { font-size:12px; }
+    #slot-right-music .mc-hint svg, .soc-title svg, .et-time svg, .et-val svg { margin-right:5px; }
+    .et-val b { margin-right:3px; }
+    #slot-bottom-4 #sr-speed { font-size:32px; }
+    #slot-bottom-bar .vnb-btn { width:5vw; max-width:52px; }
+    #slot-bottom-bar .vnb-arr { width:4vw; max-width:43px; }
+    .tb-left > * + * { margin-left:13px; }
+    .tb-stat img { margin-right:5px; }
+    .ai-dot { margin-right:7px; }
+    .ai-dot i + i { margin-left:2px; }
+    #slot-overlay .prefs { top:0; right:0; left:0; }
+    .prefs .skin img { height:16vh; min-height:70px; max-height:158px; }
+    .prefs .rail nav button + button { margin-top:5px; }
+    .prefs button > .pref-icon:first-child:not(:only-child), .prefs .set-title i,
+    .prefs .brand > button, .prefs .home-state:before, .prefs .tools-grid small:before { margin-right:8px; }
+    .prefs .rail nav button > .pref-icon:first-child, .prefs .tool-links button > .pref-icon, .prefs .act-btn > .pref-icon, .prefs .btn-primary > .pref-icon { margin-right:8px; }
+    .prefs .studio-link > .pref-icon:last-child { margin-left:8px; }
+    .prefs .heading button + button, .prefs .entry-head > * + small { margin-left:10px; }
+    @media(max-width:980px) {
+      #slot-right-top .tw-time { font-size:3.15vw; }
+      #slot-right-music .mc-hint { font-size:1.16vw; }
+      #slot-bottom-4 #sr-speed { font-size:3vw; }
+    }
+    @media(max-height:610px), (max-width:1080px) {
+      #slot-right-music .mc-disc-box { width:108px; height:108px; }
+    }
+    @media(max-height:540px) {
+      #slot-right-music .mc-disc-box { width:15vh; height:15vh; }
+    }
+  }
+</style>
+</head>
+<body>
+  <div id="root-stage">
+    <div id="dashboard-wallpaper" aria-hidden="true"></div>
+    <div id="shell">
+      <div id="slot-top-bar"></div>
+      <div id="pip-hole"></div>
+      <div id="right-col">
+        <div id="slot-right-top" class="difen-card"></div>
+        <div id="slot-right-music" class="difen-card"></div>
+      </div>
+      <div id="slot-bottom-1" class="difen-card"></div>
+      <div id="slot-bottom-2" class="difen-card"></div>
+      <div id="slot-bottom-3" class="difen-card"></div>
+      <div id="slot-bottom-4" class="difen-card"></div>
+      <div id="slot-bottom-5" class="difen-card"></div>
+    </div>
+    <div id="slot-bottom-bar"></div>
+  </div>
+
+  <div id="slot-extra-cards"></div>
+  <div id="slot-overlay"></div>
+  <div id="toast-host"></div>
+
+  <script src="../themes/themes_data.js"></script>
+  <script src="voices_data.js"></script>
+  <script src="runtime.js"></script>
+</body>
+</html>
