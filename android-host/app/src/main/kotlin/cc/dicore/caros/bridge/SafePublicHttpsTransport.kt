@@ -15,7 +15,8 @@ import javax.net.ssl.HttpsURLConnection
  * 安全保证：
  * 1. 严格对齐 `AndroidManifest.xml` `usesCleartextTraffic="false"`，拒绝一切 `http://` 明文请求或明文降级跳转；
  * 2. 预解析并拦截 `localhost`、回环、未指定地址、链路本地、CGNAT、RFC1918 私网、IPv6 ULA/Link-Local、
- *    IPv4-mapped IPv6（`::ffff:a.b.c.d`）、NAT64（`64:ff9b::a.b.c.d`）、6to4（`2002::/16`）与 Teredo（`2001:0000::/32`）内网映射地址；
+ *    IPv4-compatible IPv6（`::/96`）、IPv4-mapped IPv6（`::ffff:a.b.c.d`）、NAT64（`64:ff9b::/96` 与 RFC 8215 `64:ff9b:1::/48`）、
+ *    6to4（`2002::/16`）与 Teredo（`2001:0000::/32`）内网映射地址；
  * 3. 连接期执行双层防 `TTL=0` DNS 重绑定校验：发起 I/O 前复核域名解析与预验证公网 IP 集合一致，
  *    并在 [PinnedPublicIpSslSocketFactory] 底层 TLS 握手前核验真实 TCP 远端 `InetAddress`，违例立即关闭套接字；
  * 4. 强制 `instanceFollowRedirects = false`，手工接管 `301/302/303/307/308` 每一跳目标校验，
@@ -316,10 +317,21 @@ class SafePublicHttpsTransport(
                         return true
                     }
                 }
+                // 已废弃 IPv4-compatible IPv6 (::/96)：前 12 字节全 0，校验 bytes[12..15] 内嵌回环/私网 IPv4
+                val isV4Compatible = (0 until 12).all { bytes[it].toInt() == 0 }
+                if (isV4Compatible && isPrivateOrReservedIpv4(bytes, 12)) {
+                    return true
+                }
                 val isV4Mapped = (0 until 10).all { bytes[it].toInt() == 0 } &&
                     (bytes[10].toInt() and 0xFF) == 0xFF &&
                     (bytes[11].toInt() and 0xFF) == 0xFF
                 if (isV4Mapped && isPrivateOrReservedIpv4(bytes, 12)) {
+                    return true
+                }
+                // RFC 8215 本地专用 NAT64 前缀 (64:ff9b:1::/48)：非全球路由地址段，一律按内网映射拦截
+                val isNat64LocalUse = b0 == 0x00 && b1 == 0x64 && b2 == 0xFF && b3 == 0x9B &&
+                    (bytes[4].toInt() and 0xFF) == 0x00 && (bytes[5].toInt() and 0xFF) == 0x01
+                if (isNat64LocalUse) {
                     return true
                 }
                 val isNat64WellKnown = (bytes[0].toInt() and 0xFF) == 0x00 &&

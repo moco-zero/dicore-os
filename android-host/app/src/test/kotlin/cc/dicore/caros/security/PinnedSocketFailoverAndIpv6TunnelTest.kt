@@ -237,7 +237,20 @@ class PinnedSocketFailoverAndIpv6TunnelTest {
             "2001:0000:4136:e378:8000:63bf:3f57:fefe", // ~192.168.1.1
             "2001:0000:4136:e378:8000:63bf:53ef:fffe", // ~172.16.0.1
             "2001:0000::5601:5601",                    // ~169.254.169.254
-            "2001:0000::9bbf:fffe"                     // ~100.64.0.1
+            "2001:0000::9bbf:fffe",                    // ~100.64.0.1
+            // 已废弃 IPv4-compatible IPv6 (::/96，前 12 字节全 0) 内嵌回环 / 私网 / IMDS / CGNAT
+            "::127.0.0.1",
+            "::10.0.0.1",
+            "::192.168.1.1",
+            "::172.16.0.1",
+            "::169.254.169.254",
+            "::100.64.0.1",
+            // RFC 8215 本地专用 NAT64 (64:ff9b:1::/48) 内网转换地址（含 /96 与 /48 RFC 6052 形式）
+            "64:ff9b:1::127.0.0.1",
+            "64:ff9b:1::10.0.0.1",
+            "64:ff9b:1::192.168.1.1",
+            "64:ff9b:1::169.254.169.254",
+            "64:ff9b:1:c0a8:0101::1"
         )
 
         for (ipv6Literal in blockedTunnelTargets) {
@@ -269,7 +282,8 @@ class PinnedSocketFailoverAndIpv6TunnelTest {
         val allowedPublicTunnels = listOf(
             "2002:5db8:d822::1",                       // 6to4 -> 93.184.216.34
             "2001:0000:4136:e378:8000:63bf:a247:27dd", // Teredo -> ~93.184.216.34
-            "2001:0000:4136:e378:8000:63bf:7ff5:ebe1"  // Teredo -> ~128.10.20.30 (验证未将原始 0x7f 误判为 127.x)
+            "2001:0000:4136:e378:8000:63bf:7ff5:ebe1", // Teredo -> ~128.10.20.30 (验证未将原始 0x7f 误判为 127.x)
+            "64:ff9b::5db8:d822"                       // RFC 6052 标准公网 NAT64 -> 93.184.216.34
         )
         for (publicTunnel in allowedPublicTunnels) {
             val addr = InetAddress.getByName(publicTunnel)
