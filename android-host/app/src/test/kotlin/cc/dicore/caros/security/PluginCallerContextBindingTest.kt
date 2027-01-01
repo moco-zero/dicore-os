@@ -248,4 +248,82 @@ class PluginCallerContextBindingTest {
             bridge.shutdown()
         }
     }
+
+    @Test
+    fun testConfusedDeputyAiToolAuthorizationHotReloadGuardAndRuntimeIntrinsicCapture() {
+        val context: Context = RuntimeEnvironment.getApplication()
+        RustCoreBridge.initKernel(useMockSource = true, filesDir = context.filesDir.absolutePath)
+        PluginAssetUnpacker.ensureAllBuiltinsExtracted(context)
+        RustCoreBridge.pluginWrite(
+            "thirdparty-zero-perm",
+            "manifest.json",
+            """{"id":"thirdparty-zero-perm","name":"零权限插件","version":"1.0.0","enabled":true,"permissions":[]}"""
+        )
+
+        val rawBridge = BydRawBridge(context)
+        rawBridge.initialize()
+        val emitter = AwaitingRpcEmitter()
+        val bridge = CarOSNativeBridge(context, rawBridge, { null }, emitter)
+
+        try {
+            val zeroToken = bridge.issueHostPluginContext("thirdparty-zero-perm")
+            val voiceToken = bridge.issueHostPluginContext("core-ai-voice")
+            val settingsToken = bridge.issueHostPluginContext("core-settings-studio")
+
+            // 1. P1-RT1(A): 0 权限第三方插件或伪造 caller 企图借 invokeAiTool 触发 core-ai-voice 的 car_control -> 100% 拒绝
+            val forgedToolCall = JSONObject(bridge.authorizeAiToolInvocation("core-ai-voice", "core-ai-voice"))
+            assertFalse(forgedToolCall.optBoolean("ok", true))
+            assertTrue(forgedToolCall.optBoolean("forgedCaller", false))
+
+            val deputyDenied = JSONObject(bridge.authorizeAiToolInvocation(zeroToken, "core-ai-voice"))
+            assertFalse("无 byd.write/sys.control 的插件严禁通过 invokeAiTool 借权控车", deputyDenied.optBoolean("ok", true))
+            assertTrue(deputyDenied.optBoolean("denied", false))
+            assertEquals("byd.write", deputyDenied.optString("permission"))
+
+            // core-ai-voice 自身调用自身或普通卡片工具（满足 byd.write + sys.control + 权限超集）-> 100% 正常放行
+            assertTrue(JSONObject(bridge.authorizeAiToolInvocation(voiceToken, "core-ai-voice")).optBoolean("ok", false))
+            assertTrue(JSONObject(bridge.authorizeAiToolInvocation(voiceToken, "core-music-card")).optBoolean("ok", false))
+
+            // 即使持有 byd.write + sys.control 的 core-ai-voice，若尝试调用持有 sys.shell 的 core-settings-studio 工具 -> 因不满足权限超集同样被拒
+            val shellSupersetDenied = JSONObject(bridge.authorizeAiToolInvocation(voiceToken, "core-settings-studio"))
+            assertFalse(shellSupersetDenied.optBoolean("ok", true))
+            assertTrue(shellSupersetDenied.optBoolean("denied", false))
+
+            // 2. P1-RT1(B): 0 权限插件仅允许重载自身，严禁触发 hotReload("core-settings-studio") 或 reloadAll("*") 诱导重绑窃取句柄
+            assertTrue(JSONObject(bridge.authorizePluginHotReload(zeroToken, "thirdparty-zero-perm")).optBoolean("ok", false))
+            val crossReloadDenied = JSONObject(bridge.authorizePluginHotReload(zeroToken, "core-settings-studio"))
+            assertFalse("非管理插件严禁跨插件触发 core-settings-studio 热重载", crossReloadDenied.optBoolean("ok", true))
+            assertTrue(crossReloadDenied.optBoolean("denied", false))
+            assertEquals("plugin.manage", crossReloadDenied.optString("permission"))
+            assertFalse(JSONObject(bridge.authorizePluginHotReload(zeroToken, "*")).optBoolean("ok", true))
+            assertTrue(JSONObject(bridge.authorizePluginHotReload(settingsToken, "core-ai-voice")).optBoolean("ok", false))
+            assertTrue(JSONObject(bridge.authorizePluginHotReload(settingsToken, "*")).optBoolean("ok", false))
+
+            // 3. 静态审计 runtime.js：首段捕获全部原生内建引用、业务区零动态 JSON.parse/Object.assign、getAiTools 剥离 handler、__carosHotReload 锁定只读
+            val runtimeJs = context.assets.open("dashboard/runtime.js").bufferedReader(Charsets.UTF_8).use { it.readText() }
+            for (captured in listOf(
+                "const JSON_parse = JSON.parse;",
+                "const JSON_stringify = JSON.stringify;",
+                "const Object_assign = Object.assign;",
+                "const Object_freeze = Object.freeze;",
+                "const Object_defineProperty = Object.defineProperty;",
+                "const Function_Ctor = Function;",
+                "const Map_Ctor = Map;",
+                "const Set_Ctor = Set;",
+                "const Promise_Ctor = Promise;"
+            )) {
+                assertTrue("runtime.js 必须在首行区静态捕获原生内建: $captured", runtimeJs.contains(captured))
+            }
+            val bodyAfterCapture = runtimeJs.substringAfter("const setInterval_fn = window.setInterval.bind(window);")
+            assertFalse("捕获区之后严禁出现动态全局 JSON.parse 调用", bodyAfterCapture.contains("JSON.parse("))
+            assertFalse("捕获区之后严禁出现动态全局 JSON.stringify 调用", bodyAfterCapture.contains("JSON.stringify("))
+            assertFalse("捕获区之后严禁出现动态全局 Object.assign 调用", bodyAfterCapture.contains("Object.assign("))
+            assertFalse("捕获区之后严禁出现动态全局 Object.freeze 调用", bodyAfterCapture.contains("Object.freeze("))
+            assertFalse("捕获区之后严禁出现动态 new Function 调用", bodyAfterCapture.contains("new Function("))
+            assertTrue("window.__carosHotReload 必须通过 Object_defineProperty 锁定", bodyAfterCapture.contains("Object_defineProperty(window, '__carosHotReload'"))
+            assertTrue("invokeAiTool 必须经宿主 authorizeAiToolInvocation 鉴权", bodyAfterCapture.contains("native.authorizeAiToolInvocation(contextToken"))
+        } finally {
+            bridge.shutdown()
+        }
+    }
 }

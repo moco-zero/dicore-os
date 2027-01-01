@@ -148,6 +148,67 @@ class PluginContextRegistry(
     fun verifyRuntimeSecret(runtimeSecret: String?): Boolean =
         verifyRuntimeSecretLocked(runtimeSecret)
 
+    /** 仅供宿主 `CarDashboardWebView` 注入受保护的热重载调用凭证（`@JvmSynthetic` 确保对 JS 完全不可见）。 */
+    @JvmSynthetic
+    @Synchronized
+    internal fun peekRuntimeMasterSecretForHost(): String = runtimeMasterSecret
+
+    /**
+     * 校验插件调用 `invokeAiTool`（含跨插件 AI 工具调用）的真实身份与权限超集约束，彻底阻断 Confused Deputy 困惑副手提权：
+     * 1. 调用方句柄必须为宿主已签发的有效 `ctx_*` 句柄；
+     * 2. 调用方必须同时具备 `byd.write` 与 `sys.control` 能力域；
+     * 3. 若目标工具归属于另一插件（`targetId != boundCaller`），调用方还必须持有目标插件当前获授的全部能力域超集。
+     */
+    fun authorizeAiToolInvocation(callerToken: String?, targetPluginId: String?): String {
+        val boundCaller = resolveBoundPluginId(callerToken)
+            ?: return buildForgedCallerDeniedJson(callerToken, "byd.write")
+        for (reqDomain in listOf("byd.write", "sys.control")) {
+            val chk = JSONObject(RustCoreBridge.checkPluginDomain(boundCaller, reqDomain))
+            if (!chk.optBoolean("ok", false)) return chk.toString()
+        }
+        val targetId = targetPluginId?.trim().orEmpty()
+        if (targetId.isNotEmpty() && targetId != boundCaller) {
+            val targetStatus = runCatching { JSONObject(RustCoreBridge.privilegeStatus(targetId)) }.getOrNull()
+            val targetGranted = targetStatus?.optJSONArray("granted") ?: JSONArray()
+            for (i in 0 until targetGranted.length()) {
+                val dom = targetGranted.optString(i, "").trim()
+                if (dom.isNotEmpty()) {
+                    val domChk = JSONObject(RustCoreBridge.checkPluginDomain(boundCaller, dom))
+                    if (!domChk.optBoolean("ok", false)) return domChk.toString()
+                }
+            }
+        }
+        return JSONObject()
+            .put("ok", true)
+            .put("callerPluginId", boundCaller)
+            .put("targetPluginId", targetId)
+            .toString()
+    }
+
+    /**
+     * 校验插件发起 `hotReload` / `reloadAll` 的权限边界：
+     * - 仅允许已绑定插件重载自身（`target == boundCaller`），或持有 `plugin.manage` 管理权限域的插件重载其他插件/全量插件。
+     */
+    fun authorizePluginHotReload(callerToken: String?, targetPluginId: String?): String {
+        val boundCaller = resolveBoundPluginId(callerToken)
+            ?: return buildForgedCallerDeniedJson(callerToken, "plugin.manage")
+        val target = targetPluginId?.trim().orEmpty()
+        if (target.isNotEmpty() && target != "*" && target == boundCaller) {
+            return JSONObject()
+                .put("ok", true)
+                .put("callerPluginId", boundCaller)
+                .put("targetPluginId", target)
+                .toString()
+        }
+        val manageChk = JSONObject(RustCoreBridge.checkPluginDomain(boundCaller, "plugin.manage"))
+        if (!manageChk.optBoolean("ok", false)) return manageChk.toString()
+        return JSONObject()
+            .put("ok", true)
+            .put("callerPluginId", boundCaller)
+            .put("targetPluginId", target)
+            .toString()
+    }
+
     /**
      * 将前端传入的不透明上下文句柄解析为宿主已绑定的真实 `pluginId`。
      *

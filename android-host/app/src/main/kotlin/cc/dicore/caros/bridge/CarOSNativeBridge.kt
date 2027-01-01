@@ -64,6 +64,11 @@ class CarOSNativeBridge(
     internal fun issueHostPluginContext(pluginId: String): String =
         contextRegistry.issueHostBoundContextForTest(pluginId)
 
+    /** 仅供宿主 `CarDashboardWebView` 读取当前会话引导密钥以发起受保护的原生热重载。 */
+    @JvmSynthetic
+    internal fun peekHostRuntimeSecret(): String =
+        contextRegistry.peekRuntimeMasterSecretForHost()
+
     /** 仅供宿主 Kotlin L3 单测吊销指定插件句柄。 */
     @JvmSynthetic
     internal fun revokeHostPluginContext(pluginId: String) {
@@ -167,6 +172,14 @@ class CarOSNativeBridge(
         }
         return RustCoreBridge.pluginRollback(pluginId.orEmpty())
     }
+
+    @JavascriptInterface
+    fun authorizeAiToolInvocation(callerToken: String?, targetPluginId: String?): String =
+        contextRegistry.authorizeAiToolInvocation(callerToken, targetPluginId)
+
+    @JavascriptInterface
+    fun authorizePluginHotReload(callerToken: String?, targetPluginId: String?): String =
+        contextRegistry.authorizePluginHotReload(callerToken, targetPluginId)
 
     // ==================== 1. 双层视图、空洞穿透与系统导航 ====================
 

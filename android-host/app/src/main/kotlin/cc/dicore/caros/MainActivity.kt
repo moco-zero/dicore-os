@@ -177,6 +177,7 @@ class MainActivity : Activity(), HostEventEmitter {
             onDashboardPageReady = { pushInitialDashboardSnapshots() }
         ).apply {
             onPageSessionReset = { carOsBridge.resetRuntimeSession() }
+            runtimeSecretProvider = { carOsBridge.peekHostRuntimeSecret() }
         }
         layer1DashboardWeb.addJavascriptInterface(carOsBridge, "CarOSNative")
 
