@@ -17,16 +17,17 @@ fn normalize_f64_bits(v: f64) -> u64 {
 }
 
 impl TelemetrySnapshot {
-    /// 判断车辆当前是否处于「P 挡驻车静止且尚未产生会话行驶里程」状态。
+    /// 判断车辆当前是否处于「P 挡驻车静止」状态（与本会话是否已累计 `trip_km` 行驶里程无关）。
     ///
-    /// 当 `gear == "P" && speed == 0 && trip_km == 0.0` 时，后台轮询忽略 `trip_seconds` 的秒级跳动，
-    /// 实现车辆在 `P` 挡静止待机期间 `0` 次 WebView `evaluateJavascript` 推送。
+    /// 当 `gear == "P" && speed == 0` 时（含首次上电驻车，以及行驶一段里程后重新停车挂回 `P` 挡）：
+    /// - 挂入 `P` 挡且车速归零的首帧因挡位/车速/`effective_trip_seconds` 变化会立即向前端推送一次到达态快照；
+    /// - 随后驻车静止期间后台轮询忽略 `trip_seconds` 的秒级跳动，恢复 `0` 次 WebView `evaluateJavascript` 推送短路。
     #[inline]
     pub fn is_parked_idle(&self) -> bool {
-        self.gear == "P" && self.speed == 0 && normalize_f64_bits(self.trip_km) == 0
+        self.gear.eq_ignore_ascii_case("P") && self.speed == 0
     }
 
-    /// 返回参与语义变更判定的有效行程秒数（P 挡静止未起步时归一为 `0`，一旦挂非 P 挡、有车速或有里程则实时透传）。
+    /// 返回参与语义变更判定的有效行程秒数（P 挡静止期间归一为 `0`，非 P 挡或车速 `> 0` 行驶期间实时透传）。
     #[inline]
     pub fn effective_trip_seconds(&self) -> u64 {
         if self.is_parked_idle() {

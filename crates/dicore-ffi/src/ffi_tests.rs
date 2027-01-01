@@ -224,6 +224,41 @@ fn test_l2_parked_idle_telemetry_short_circuit_and_runtime_perm_cache_refresh() 
     }
     assert_eq!(rt.poll_telemetry_delta(false).unwrap_or(None), None);
 
+    // 3. 验证行驶产生里程（tripKm > 0）后停车挂回 P 挡：D->P 首帧推送到达态，随后连续驻车轮询恢复 None 短路
+    let _ = apply_sim_debug_op(
+        &mut rt,
+        "patch",
+        r#"{"gear":"D","speed":55,"tripKm":6.4}"#,
+        "",
+    );
+    let driving_delta = rt.poll_telemetry_delta(false).unwrap_or(None);
+    assert!(driving_delta.is_some(), "挂 D 挡行驶必须产出遥测增量帧");
+
+    let _ = apply_sim_debug_op(&mut rt, "patch", r#"{"gear":"P","speed":0}"#, "");
+    let repark_arrival = rt.poll_telemetry_delta(false).unwrap_or(None);
+    assert!(
+        repark_arrival.is_some(),
+        "行驶后挂回 P 挡当帧必须推送一次到达快照"
+    );
+    if let Some(frame) = repark_arrival {
+        assert!(frame.telemetry_json.contains("\"gear\":\"P\""));
+        assert!(frame.telemetry_json.contains("\"speed\":0"));
+        assert!(frame.telemetry_json.contains("\"tripKm\":6.4"));
+    }
+
+    // 模拟真实挂回 P 挡驻车等待超过 1 秒（trip_seconds 真实递增 >= 1s），即使 tripKm == 6.4 > 0 也必须返回 None 零推送
+    let arrival_trip_sec = rt.sim_car.snapshot().trip_seconds;
+    std::thread::sleep(std::time::Duration::from_millis(1_100));
+    assert_eq!(
+        rt.poll_telemetry_delta(false).unwrap_or(None),
+        None,
+        "行驶后挂回 P 挡静止等待期间必须恢复零推送短路"
+    );
+    assert!(
+        rt.sim_car.snapshot().trip_seconds > arrival_trip_sec,
+        "驻车等待 1.1s 后底层 trip_seconds 已递增但不得唤醒前端推送"
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }
 

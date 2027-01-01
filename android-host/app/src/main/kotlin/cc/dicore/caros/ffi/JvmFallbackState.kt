@@ -237,9 +237,8 @@ internal object JvmFallbackState {
     }
 
     private fun buildSemanticTelemetrySignature(t: JSONObject): String {
-        val isParkedIdle = t.optString("gear") == "P" &&
-            t.optInt("speed", 0) == 0 &&
-            t.optDouble("tripKm", 0.0) == 0.0
+        val isParkedIdle = t.optString("gear").equals("P", ignoreCase = true) &&
+            t.optInt("speed", 0) == 0
         val keys = t.keys().asSequence().filter { it != "ts" }.sorted().toList()
         val sb = StringBuilder(256)
         for (k in keys) {

@@ -86,4 +86,32 @@ fn test_telemetry_semantic_fingerprint_parked_idle_short_circuit_and_wakeup() {
         driving_t2.semantic_fingerprint()
     );
     assert!(!driving_t1.semantically_eq(&driving_t2));
+
+    // 4. 行驶产生 trip_km > 0 后停车重新挂回 P 挡：
+    //    - D -> P 首帧必须判定不等价（触发到达快照推送）；
+    //    - 此后保持 P 挡且 speed == 0 时，即使 trip_km > 0 且 trip_seconds 递增，也必须重新恢复零推送短路！
+    let mut reparked_t1 = driving_t2.clone();
+    reparked_t1.gear = "P".to_string();
+    reparked_t1.speed = 0;
+    reparked_t1.trip_km = 4.8;
+    reparked_t1.trip_seconds = 320;
+    assert!(
+        reparked_t1.is_parked_idle(),
+        "行驶后挂回 P 挡且车速为 0 时必须重新进入 is_parked_idle 驻车节流态"
+    );
+    assert!(
+        !driving_t2.semantically_eq(&reparked_t1),
+        "从 D 挡切回 P 挡的首帧必须触发语义变更推送"
+    );
+
+    let mut reparked_t2 = reparked_t1.clone();
+    reparked_t2.ts = 395_000;
+    reparked_t2.trip_seconds = 395;
+    assert!(reparked_t2.is_parked_idle());
+    assert_eq!(
+        reparked_t1.semantic_fingerprint(),
+        reparked_t2.semantic_fingerprint(),
+        "行驶后挂回 P 挡静止期间 trip_seconds 秒跳严禁改变语义指纹"
+    );
+    assert!(reparked_t1.semantically_eq(&reparked_t2));
 }
