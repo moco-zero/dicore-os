@@ -43,6 +43,10 @@ class StudioWindow(
     companion object {
         const val STUDIO_ASSET_URL = "file:///android_asset/dashboard/studio.html"
         const val MODAL_TAG_STUDIO = "modal.studio.window"
+        /** 深色主题预置 WebView 底色（对齐 `studio.css` `body.dark` `#0c1118`，消除首次加载 0.5s 浅色闪白）。 */
+        val DARK_PRELOAD_BG_COLOR: Int = Color.parseColor("#0C1118")
+        /** 浅色主题预置 WebView 底色（对齐 `studio.css` `:root` `#ecefff`）。 */
+        val LIGHT_PRELOAD_BG_COLOR: Int = Color.parseColor("#ECEFFF")
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -50,6 +54,10 @@ class StudioWindow(
     private val studioWebView = WebView(context)
     private var initializedPage = false
     private var latestThemeJson: String = ""
+
+    /** 记录最近一次应用至 Studio WebView 的预置背景色（供 L3 单元测试断言无闪白预置逻辑）。 */
+    internal var lastPreloadedWebViewBgColor: Int = Color.TRANSPARENT
+        private set
 
     @Volatile
     private var activeTaskCancelled = false
@@ -77,6 +85,16 @@ class StudioWindow(
         studioWebView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = true
 
+            override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                if (resolveStudioPreloadBgColor() == DARK_PRELOAD_BG_COLOR) {
+                    view?.evaluateJavascript(
+                        "document.documentElement&&(document.documentElement.style.background='#0c1118');",
+                        null
+                    )
+                }
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 if (latestThemeJson.isNotEmpty()) {
@@ -93,10 +111,13 @@ class StudioWindow(
     /** 判断插件工作室当前是否处于可见展示态。 */
     fun isVisibleWindow(): Boolean = visibility == View.VISIBLE
 
-    /** 呼出插件工作室浮层并立即锁死底层地图触摸穿透。 */
+    /** 呼出插件工作室浮层并立即锁死底层地图触摸穿透（首次 `loadUrl` 前按当前主题预置深/浅底色，彻底消除深色模式 0.5s 闪白）。 */
     fun showStudio() {
+        val preloadBg = resolveStudioPreloadBgColor()
+        applyPreloadBackground(preloadBg)
         mainHandler.post {
             touchController.setModalOpen(MODAL_TAG_STUDIO, true)
+            applyPreloadBackground(resolveStudioPreloadBgColor())
             visibility = View.VISIBLE
             bringToFront()
             if (!initializedPage) {
@@ -107,6 +128,28 @@ class StudioWindow(
                 sendToStudioJs("shown", "{}")
             }
         }
+    }
+
+    /** 根据 `latestThemeJson`（未就绪时回退核心配置 `theme_mode`）解析深色或浅色 WebView 预置底色。 */
+    internal fun resolveStudioPreloadBgColor(): Int {
+        val isDark = if (latestThemeJson.isNotBlank()) {
+            runCatching { JSONObject(latestThemeJson).optBoolean("dark", false) }.getOrDefault(false)
+        } else {
+            runCatching {
+                JSONObject(RustCoreBridge.getConfig()).optString("theme_mode", "light")
+                    .equals("dark", ignoreCase = true)
+            }.getOrDefault(false)
+        }
+        return if (isDark) DARK_PRELOAD_BG_COLOR else LIGHT_PRELOAD_BG_COLOR
+    }
+
+    private fun applyPreloadBackground(bgColor: Int) {
+        lastPreloadedWebViewBgColor = bgColor
+        studioWebView.setBackgroundColor(bgColor)
+        setBackgroundColor(
+            if (bgColor == DARK_PRELOAD_BG_COLOR) Color.parseColor("#F20B101B")
+            else Color.parseColor("#F2ECEFFF")
+        )
     }
 
     /** 关闭插件工作室浮层并释放模态穿透锁。 */
@@ -120,9 +163,10 @@ class StudioWindow(
         }
     }
 
-    /** 同步桌面主题配置到插件工作室界面。 */
+    /** 同步桌面主题配置到插件工作室界面，并即时刷新 WebView 预置底色。 */
     fun updateThemeJson(themeJson: String) {
         latestThemeJson = themeJson
+        applyPreloadBackground(resolveStudioPreloadBgColor())
         if (initializedPage) {
             sendToStudioJs("theme", themeJson)
         }

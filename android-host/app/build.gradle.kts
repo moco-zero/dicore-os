@@ -48,15 +48,25 @@ android {
         }
     }
 
-    // Release 签名配置：优先读取 GitHub Actions / 环境变量注入的正式签名证书，未配置时回退至调试证书以保障本地可编译验证
+    // Release 签名配置：优先读取环境变量/CI Secret 注入证书，未指定时默认使用仓库持久化证书 keystore/dicore-release.p12，
+    // 确保比亚迪宋PLUS DM-i 车主后续下载新版本 APK 可直接覆盖安装升级，保留全部插件与个性化配置
     signingConfigs {
         create("release") {
-            val ksPath = System.getenv("DICORE_KEYSTORE_PATH")
-            if (!ksPath.isNullOrBlank() && file(ksPath).exists()) {
-                storeFile = file(ksPath)
-                storePassword = System.getenv("DICORE_KEYSTORE_PASSWORD") ?: ""
-                keyAlias = System.getenv("DICORE_KEY_ALIAS") ?: "dicore"
-                keyPassword = System.getenv("DICORE_KEY_PASSWORD") ?: ""
+            val envKsPath = System.getenv("DICORE_KEYSTORE_PATH")
+            val persistentKs = rootProject.file("keystore/dicore-release.p12")
+            val resolvedKs = when {
+                !envKsPath.isNullOrBlank() && file(envKsPath).exists() -> file(envKsPath)
+                persistentKs.exists() -> persistentKs
+                else -> null
+            }
+            if (resolvedKs != null) {
+                storeFile = resolvedKs
+                storePassword = System.getenv("DICORE_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() }
+                    ?: "dicore_os_release_2027"
+                keyAlias = System.getenv("DICORE_KEY_ALIAS")?.takeIf { it.isNotBlank() }
+                    ?: "dicore_caros"
+                keyPassword = System.getenv("DICORE_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+                    ?: "dicore_os_release_2027"
                 enableV1Signing = true
                 enableV2Signing = true
                 enableV3Signing = true
