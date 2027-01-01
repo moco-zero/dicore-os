@@ -160,6 +160,11 @@ impl StudioModelStore {
         )
     }
 
+    /// 供宿主在用户尚未点击「保存」前测试模型列表时读取当前暂存的（StagedURL, StagedKey）。
+    pub fn staged_credentials(&self) -> (Option<&str>, Option<&str>) {
+        (self.staged_url.as_deref(), self.staged_key.as_deref())
+    }
+
     fn save_if_bound(&self) -> Result<(), DiCoreError> {
         if let Some(ref p) = self.storage_path {
             save_atomic_json(p, &self.persisted)?;

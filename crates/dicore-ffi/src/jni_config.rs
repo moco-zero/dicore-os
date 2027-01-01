@@ -228,7 +228,7 @@ pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeStudioConfi
     into_jstring(&env, &out)
 }
 
-/// 仅供宿主 `AiPluginStudioEngine` 内部执行任务时读取 Studio 有效凭据。
+/// 仅供宿主 `StudioWindow` 内部执行模型探测与 AI 任务时读取已保存及同源暂存凭据。
 #[no_mangle]
 pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeStudioCredentials(
     env: JNIEnv<'_>,
@@ -237,6 +237,7 @@ pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeStudioCrede
     let out = run_guarded_direct_json(|| {
         with_global_runtime(|rt| {
             let (url, model, key, privileged) = rt.studio_model.active_credentials();
+            let (staged_url, staged_key) = rt.studio_model.staged_credentials();
             let chat_ep = llm_endpoint(url)?;
             Ok(json!({
                 "ok": true,
@@ -244,6 +245,8 @@ pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeStudioCrede
                 "chatEndpoint": chat_ep,
                 "model": model,
                 "apiKey": key,
+                "stagedUrl": staged_url.unwrap_or(""),
+                "stagedKey": staged_key.unwrap_or(""),
                 "privileged": privileged,
             }))
         })

@@ -251,14 +251,17 @@ class SystemMediaDelegate(
         emitter.dispatchRpcResult(reqId, ok = data.optBoolean("ok", false), data = data)
     }
 
-    /** 执行带 `sys.shell` 权限校验的 Shell 命令（对应 `shellExecForAsync`）。 */
+    /**
+     * 执行带 `sys.shell` 权限硬门禁校验的 Shell 命令（对应 `shellExecForAsync`）。
+     *
+     * 安全红线：无论 `usePrivileged` 为 `true`（走 LocalADB UID 2000）还是 `false`（走宿主进程 `sh -c`），
+     * 一律无条件强制校验 `sys.shell` 权限域，杜绝第三方插件借 `usePrivileged=false` 越权读取宿主私有配置与密钥。
+     */
     fun shellExecFor(reqId: String, pluginId: String, cmd: String, usePrivileged: Boolean, timeoutMs: Int) {
-        if (usePrivileged) {
-            val check = JSONObject(RustCoreBridge.checkPluginDomain(pluginId, "sys.shell"))
-            if (!check.optBoolean("ok", false)) {
-                emitter.dispatchEventToJs("rpc.result", check.put("reqId", reqId).toString())
-                return
-            }
+        val check = JSONObject(RustCoreBridge.checkPluginDomain(pluginId, "sys.shell"))
+        if (!check.optBoolean("ok", false)) {
+            emitter.dispatchEventToJs("rpc.result", check.put("reqId", reqId).toString())
+            return
         }
         val res = execShellInternal(cmd, usePrivileged, timeoutMs.coerceIn(2_000, 45_000))
         emitter.dispatchRpcResult(reqId, ok = res.optBoolean("ok", false), data = res, error = res.optString("error", "").ifEmpty { null })

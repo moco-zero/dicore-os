@@ -292,16 +292,19 @@ impl HostConfigStore {
     }
 
     /// 批量保存设置页 `saveAiApiSettingsAsync` 提交的 JSON 配置表单。
+    ///
+    /// 同时兼容前端 `core-settings-studio` 提交的嵌套 `{ llm: { base, key, model, reset }, speech: { base, key, reset } }`
+    /// 契约以及扁平顶层字段（`base_url` / `api_key` / `chat_model` / `volc_speech_base` / `volc_speech_key` / `reset`）。
     pub fn save_ai_settings_payload(&mut self, payload: &Value) -> Result<Value, DiCoreError> {
-        let reset = payload
+        let llm_obj = payload.get("llm").and_then(Value::as_object);
+        let speech_obj = payload.get("speech").and_then(Value::as_object);
+        let top_reset = payload
             .get("reset")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        if reset {
-            self.data.base_url = DEFAULT_LLM_BASE_URL.to_string();
-            self.data.api_key.clear();
-            self.data.api_key_origin.clear();
-            self.data.chat_model = DEFAULT_CHAT_MODEL.to_string();
+
+        if top_reset && llm_obj.is_none() && speech_obj.is_none() {
+            self.reset_llm_to_default();
             self.save_if_bound()?;
             return Ok(json!({
                 "ok": true,
@@ -309,41 +312,101 @@ impl HostConfigStore {
             }));
         }
 
-        let prev_origin = origin_of(&self.data.base_url).unwrap_or_default();
-        if let Some(raw_base) = payload.get("base_url").and_then(Value::as_str) {
-            if !raw_base.trim().is_empty() {
-                let norm = normalize_llm_base(raw_base)?;
-                let new_origin = origin_of(&norm)?;
-                let typed_key = payload
-                    .get("api_key")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim();
-                if typed_key.is_empty()
-                    && !self.data.api_key.is_empty()
-                    && new_origin != prev_origin
-                    && norm != DEFAULT_LLM_BASE_URL
-                {
-                    return Err(DiCoreError::InvalidPayload {
-                        reason: "更换大模型接口地址后，请填写新地址对应的密钥".to_string(),
-                    });
+        let llm_reset = llm_obj
+            .and_then(|o| o.get("reset"))
+            .and_then(Value::as_bool)
+            .unwrap_or(top_reset);
+        if llm_reset {
+            self.reset_llm_to_default();
+        } else {
+            let prev_origin = origin_of(&self.data.base_url).unwrap_or_default();
+            let raw_base = llm_obj
+                .and_then(|o| o.get("base"))
+                .and_then(Value::as_str)
+                .or_else(|| payload.get("base_url").and_then(Value::as_str));
+            let raw_key = llm_obj
+                .and_then(|o| o.get("key"))
+                .and_then(Value::as_str)
+                .or_else(|| payload.get("api_key").and_then(Value::as_str));
+
+            if let Some(base_str) = raw_base {
+                if !base_str.trim().is_empty() {
+                    let norm = normalize_llm_base(base_str)?;
+                    let new_origin = origin_of(&norm)?;
+                    let typed_key = raw_key.unwrap_or("").trim();
+                    if typed_key.is_empty()
+                        && !self.data.api_key.is_empty()
+                        && new_origin != prev_origin
+                        && norm != DEFAULT_LLM_BASE_URL
+                    {
+                        return Err(DiCoreError::InvalidPayload {
+                            reason: "更换大模型接口地址后，请填写新地址对应的密钥".to_string(),
+                        });
+                    }
+                    self.data.base_url = norm;
                 }
-                self.data.base_url = norm;
+            }
+            if let Some(key_str) = raw_key {
+                let trimmed = key_str.trim();
+                if !trimmed.is_empty() {
+                    self.set_config("api_key", trimmed)?;
+                }
+            }
+            let raw_model = llm_obj
+                .and_then(|o| o.get("model"))
+                .and_then(Value::as_str)
+                .or_else(|| payload.get("chat_model").and_then(Value::as_str));
+            if let Some(model_str) = raw_model {
+                self.set_config("chat_model", model_str)?;
             }
         }
 
-        if let Some(raw_key) = payload.get("api_key").and_then(Value::as_str) {
-            let trimmed = raw_key.trim();
-            if !trimmed.is_empty() {
-                self.set_config("api_key", trimmed)?;
+        let speech_reset = speech_obj
+            .and_then(|o| o.get("reset"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if speech_reset {
+            self.reset_speech_to_default();
+        } else {
+            let prev_speech_origin = origin_of(&self.data.volc_speech_base).unwrap_or_default();
+            let raw_speech_base = speech_obj
+                .and_then(|o| o.get("base"))
+                .and_then(Value::as_str)
+                .or_else(|| payload.get("volc_speech_base").and_then(Value::as_str));
+            let raw_speech_key = speech_obj
+                .and_then(|o| o.get("key"))
+                .and_then(Value::as_str)
+                .or_else(|| payload.get("volc_speech_key").and_then(Value::as_str));
+
+            if let Some(sb_str) = raw_speech_base {
+                if !sb_str.trim().is_empty() {
+                    let norm = normalize_speech_base(sb_str)?;
+                    let new_origin = origin_of(&norm)?;
+                    let typed_key = raw_speech_key.unwrap_or("").trim();
+                    if typed_key.is_empty()
+                        && !self.data.volc_speech_key.is_empty()
+                        && new_origin != prev_speech_origin
+                        && norm != DEFAULT_SPEECH_BASE_URL
+                    {
+                        return Err(DiCoreError::InvalidPayload {
+                            reason: "更换语音接口地址后，请填写新地址对应的密钥".to_string(),
+                        });
+                    }
+                    self.data.volc_speech_base = norm;
+                }
+            }
+            if let Some(sk_str) = raw_speech_key {
+                let trimmed = sk_str.trim();
+                if !trimmed.is_empty() {
+                    self.set_config("volc_speech_key", trimmed)?;
+                }
             }
         }
+
         for field in [
-            "chat_model",
             "phone_model",
             "builder_model",
             "volc_tts_speaker",
-            "volc_speech_base",
             "wake_word",
             "phone_persona",
         ] {
@@ -351,16 +414,24 @@ impl HostConfigStore {
                 self.set_config(field, s)?;
             }
         }
-        if let Some(speech_key) = payload.get("volc_speech_key").and_then(Value::as_str) {
-            if !speech_key.trim().is_empty() {
-                self.set_config("volc_speech_key", speech_key)?;
-            }
-        }
         self.save_if_bound()?;
         Ok(json!({
             "ok": true,
             "config": self.dump_public_json()
         }))
+    }
+
+    fn reset_llm_to_default(&mut self) {
+        self.data.base_url = DEFAULT_LLM_BASE_URL.to_string();
+        self.data.api_key.clear();
+        self.data.api_key_origin.clear();
+        self.data.chat_model = DEFAULT_CHAT_MODEL.to_string();
+    }
+
+    fn reset_speech_to_default(&mut self) {
+        self.data.volc_speech_base = DEFAULT_SPEECH_BASE_URL.to_string();
+        self.data.volc_speech_key.clear();
+        self.data.volc_speech_key_origin.clear();
     }
 
     fn save_if_bound(&self) -> Result<(), DiCoreError> {

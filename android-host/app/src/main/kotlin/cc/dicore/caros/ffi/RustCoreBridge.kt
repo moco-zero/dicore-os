@@ -430,12 +430,12 @@ object RustCoreBridge {
 
     fun saveAiApiSettings(payloadJson: String): String =
         if (isNativeLoaded) nativeSaveAiApiSettings(payloadJson)
-        else JSONObject().put("ok", true).put("config", JSONObject(JvmFallbackState.getConfigJson())).toString()
+        else JvmFallbackState.saveAiApiSettings(payloadJson)
 
     fun getHostLlmCredentials(): String = if (isNativeLoaded) {
         nativeGetHostLlmCredentials()
     } else {
-        """{"ok":true,"baseUrl":"https://api.deepseek.com","chatEndpoint":"https://api.deepseek.com/chat/completions","modelsEndpoints":["https://api.deepseek.com/models"],"apiKey":""}"""
+        JvmFallbackState.getHostLlmCredentialsJson()
     }
 
     fun getKv(key: String, defVal: String): String =

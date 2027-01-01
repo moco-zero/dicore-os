@@ -165,36 +165,7 @@ pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeBydReadFor(
         let caller = read_jstring(&mut env, &plugin_id)?;
         let dev = read_jstring(&mut env, &device)?;
         let fk = read_jstring(&mut env, &fid_or_key)?;
-        with_global_runtime(|rt| {
-            let declared = declared_perms_of(rt, &caller);
-            let builtin = is_bundled_core_plugin(&caller);
-            if !rt
-                .gateway
-                .is_domain_granted(&caller, builtin, &declared, CapabilityDomain::BydRead)
-            {
-                return Ok(rt.gateway.denied_json(&caller, CapabilityDomain::BydRead));
-            }
-            let Some(fid) = rt.feature_index.resolve_id(&fk) else {
-                return Ok(json!({
-                    "device": dev,
-                    "feature": fk,
-                    "ok": false,
-                    "error": format!("未找到 FeatureId: {fk}"),
-                }));
-            };
-            #[allow(clippy::cast_sign_loss)]
-            let hex = format!("0x{:x}", fid as u32);
-            Ok(json!({
-                "device": dev,
-                "feature": fk,
-                "fid": fid,
-                "fidHex": hex,
-                "ok": true,
-                "simulated": rt.use_mock_source,
-                "source": if rt.use_mock_source { "Sim" } else { "SDK" },
-                "value": 0,
-            }))
-        })
+        with_global_runtime(|rt| Ok(check_byd_read_in_runtime(rt, &caller, &dev, &fk)))
     });
     into_jstring(&env, &out)
 }
@@ -213,58 +184,7 @@ pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeBydWriteFor
         let caller = read_jstring(&mut env, &plugin_id)?;
         let dev = read_jstring(&mut env, &device)?;
         let fk = read_jstring(&mut env, &fid_or_key)?;
-        with_global_runtime(|rt| {
-            let trimmed = caller.trim();
-            if !trimmed.is_empty() && trimmed != "__dashboard__" {
-                let declared = declared_perms_of(rt, trimmed);
-                let builtin = is_bundled_core_plugin(trimmed);
-                if !rt.gateway.is_domain_granted(
-                    trimmed,
-                    builtin,
-                    &declared,
-                    CapabilityDomain::BydWrite,
-                ) {
-                    return Ok(rt.gateway.denied_json(trimmed, CapabilityDomain::BydWrite));
-                }
-            }
-            let Some(fid) = rt.feature_index.resolve_id(&fk) else {
-                return Ok(json!({
-                    "device": dev,
-                    "feature": fk,
-                    "value": value,
-                    "ok": false,
-                    "error": format!("未找到 FeatureId: {fk}"),
-                }));
-            };
-            #[allow(clippy::cast_sign_loss)]
-            let code_u32 = fid as u32;
-            if matches!(
-                code_u32,
-                FORBIDDEN_FEATURE_BRAKE_TORQUE
-                    | FORBIDDEN_FEATURE_STEERING_TORQUE
-                    | FORBIDDEN_FEATURE_POWERTRAIN_REQUEST
-            ) {
-                return Ok(json!({
-                    "device": dev,
-                    "feature": fk,
-                    "fid": fid,
-                    "value": value,
-                    "ok": false,
-                    "error": "安全防火墙已硬拦截底盘制动/转向/动力域写入请求",
-                }));
-            }
-            let hex = format!("0x{code_u32:x}");
-            Ok(json!({
-                "device": dev,
-                "feature": fk,
-                "fid": fid,
-                "fidHex": hex,
-                "value": value,
-                "ok": true,
-                "simulated": rt.use_mock_source,
-                "channel": if rt.use_mock_source { "Sim" } else { "SDK" },
-            }))
-        })
+        with_global_runtime(|rt| Ok(check_byd_write_in_runtime(rt, &caller, &dev, &fk, value)))
     });
     into_jstring(&env, &out)
 }
@@ -478,6 +398,102 @@ pub(crate) fn apply_sim_debug_op(
     rt.sim_car.snapshot_mut().ts = now;
     serde_json::to_value(rt.sim_car.snapshot()).map_err(|e| DiCoreError::InvalidPayload {
         reason: format!("序列化仿真状态失败: {e}"),
+    })
+}
+
+pub(crate) fn check_byd_read_in_runtime(
+    rt: &mut DiCoreRuntime,
+    caller: &str,
+    dev: &str,
+    fk: &str,
+) -> Value {
+    let trimmed = caller.trim();
+    if !trimmed.is_empty() && trimmed != "__dashboard__" {
+        let declared = declared_perms_of(rt, trimmed);
+        let builtin = is_bundled_core_plugin(trimmed);
+        if !rt
+            .gateway
+            .is_domain_granted(trimmed, builtin, &declared, CapabilityDomain::BydRead)
+        {
+            return rt.gateway.denied_json(trimmed, CapabilityDomain::BydRead);
+        }
+    }
+    let Some(fid) = rt.feature_index.resolve_id(fk) else {
+        return json!({
+            "device": dev,
+            "feature": fk,
+            "ok": false,
+            "error": format!("未找到 FeatureId: {fk}"),
+        });
+    };
+    #[allow(clippy::cast_sign_loss)]
+    let hex = format!("0x{:x}", fid as u32);
+    json!({
+        "device": dev,
+        "feature": fk,
+        "fid": fid,
+        "fidHex": hex,
+        "ok": true,
+        "simulated": rt.use_mock_source,
+        "source": if rt.use_mock_source { "Sim" } else { "SDK" },
+        "value": 0,
+    })
+}
+
+pub(crate) fn check_byd_write_in_runtime(
+    rt: &mut DiCoreRuntime,
+    caller: &str,
+    dev: &str,
+    fk: &str,
+    value: i32,
+) -> Value {
+    let trimmed = caller.trim();
+    if !trimmed.is_empty() && trimmed != "__dashboard__" {
+        let declared = declared_perms_of(rt, trimmed);
+        let builtin = is_bundled_core_plugin(trimmed);
+        if !rt
+            .gateway
+            .is_domain_granted(trimmed, builtin, &declared, CapabilityDomain::BydWrite)
+        {
+            return rt.gateway.denied_json(trimmed, CapabilityDomain::BydWrite);
+        }
+    }
+    let Some(fid) = rt.feature_index.resolve_id(fk) else {
+        return json!({
+            "device": dev,
+            "feature": fk,
+            "value": value,
+            "ok": false,
+            "error": format!("未找到 FeatureId: {fk}"),
+        });
+    };
+    #[allow(clippy::cast_sign_loss)]
+    let code_u32 = fid as u32;
+    if matches!(
+        code_u32,
+        FORBIDDEN_FEATURE_BRAKE_TORQUE
+            | FORBIDDEN_FEATURE_STEERING_TORQUE
+            | FORBIDDEN_FEATURE_POWERTRAIN_REQUEST
+    ) {
+        return json!({
+            "device": dev,
+            "feature": fk,
+            "fid": fid,
+            "value": value,
+            "ok": false,
+            "error": "安全防火墙已硬拦截底盘制动/转向/动力域写入请求",
+        });
+    }
+    let hex = format!("0x{code_u32:x}");
+    json!({
+        "device": dev,
+        "feature": fk,
+        "fid": fid,
+        "fidHex": hex,
+        "value": value,
+        "ok": true,
+        "simulated": rt.use_mock_source,
+        "channel": if rt.use_mock_source { "Sim" } else { "SDK" },
     })
 }
 

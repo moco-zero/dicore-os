@@ -3,6 +3,8 @@ package cc.dicore.caros.bridge
 import cc.dicore.caros.ffi.RustCoreBridge
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.URL
@@ -22,6 +24,19 @@ class NetworkAiDelegate(
 ) {
 
     companion object {
+        /** 模型列表响应最大读取字节上限（512 KB，根绝异常超大流引发 OOM）。 */
+        const val MAX_MODELS_RESPONSE_BYTES = 512 * 1024
+        /** 大模型对话与通用 HTTP 响应最大读取字节上限（1 MB）。 */
+        const val MAX_HTTP_RESPONSE_BYTES = 1024 * 1024
+        /** 实时搜索摘要响应最大读取字节上限（64 KB）。 */
+        const val MAX_SEARCH_RESPONSE_BYTES = 64 * 1024
+
+        private val FORBIDDEN_OVERRIDE_HEADERS: Set<String> = setOf(
+            "host",
+            "content-length",
+            "transfer-encoding",
+            "connection"
+        )
         /**
          * 校验通用插件 HTTP 请求目标 URL 是否为安全的公网 HTTP/HTTPS 地址。
          *
@@ -101,10 +116,83 @@ class NetworkAiDelegate(
             val b1 = bytes[offset + 1].toInt() and 0xFF
             return b0 == 0 ||                          // 0.0.0.0/8
                 b0 == 10 ||                            // 10.0.0.0/8
+                (b0 == 100 && b1 in 64..127) ||        // 100.64.0.0/10 (RFC 6598 CGNAT)
                 b0 == 127 ||                           // 127.0.0.0/8
                 (b0 == 169 && b1 == 254) ||            // 169.254.0.0/16
                 (b0 == 172 && b1 in 16..31) ||         // 172.16.0.0/12
-                (b0 == 192 && b1 == 168)               // 192.168.0.0/16
+                (b0 == 192 && b1 == 168) ||            // 192.168.0.0/16
+                (b0 == 198 && b1 in 18..19) ||         // 198.18.0.0/15
+                b0 >= 240                              // 240.0.0.0/4 & 255.255.255.255
+        }
+
+        /** 提取规范化源标识 `scheme://host:effectivePort` 用于严格的同源密钥隔离判定。 */
+        internal fun extractNormalizedOrigin(urlStr: String): String? {
+            val trimmed = urlStr.trim()
+            if (trimmed.isEmpty()) return null
+            val parsed = runCatching { URL(trimmed) }.getOrNull() ?: return null
+            val scheme = parsed.protocol?.lowercase(Locale.ROOT).orEmpty()
+            if (scheme != "https" && scheme != "http") return null
+            val host = parsed.host?.trim()?.trim('[', ']')?.lowercase(Locale.ROOT).orEmpty()
+            if (host.isEmpty()) return null
+            val port = when {
+                parsed.port > 0 -> parsed.port
+                parsed.defaultPort > 0 -> parsed.defaultPort
+                scheme == "https" -> 443
+                else -> 80
+            }
+            return "$scheme://$host:$port"
+        }
+
+        /**
+         * 解析模型探测请求允许携带的 API 密钥：
+         * 1. `reset == true` 时绝不附带旧密钥；
+         * 2. 用户显式输入 `key` / `api_key` 时优先采用；
+         * 3. 未输入密钥时，仅当目标地址与 `stagedUrl` 或已保存 `baseUrl`/`url` **严格同源**时才复用对应密钥，彻底阻断异源密钥泄露。
+         */
+        internal fun resolveScopedApiKey(
+            req: JSONObject,
+            cred: JSONObject,
+            targetBaseUrl: String
+        ): String {
+            if (req.optBoolean("reset", false)) return ""
+            val typedKey = req.optString("api_key", "")
+                .ifBlank { req.optString("key", "") }
+                .trim()
+            if (typedKey.isNotEmpty()) return typedKey
+
+            val targetOrigin = extractNormalizedOrigin(targetBaseUrl) ?: return ""
+            val stagedUrl = cred.optString("stagedUrl", "").trim()
+            val stagedKey = cred.optString("stagedKey", "").trim()
+            if (stagedKey.isNotEmpty() && extractNormalizedOrigin(stagedUrl) == targetOrigin) {
+                return stagedKey
+            }
+            val savedBase = cred.optString("baseUrl", cred.optString("url", "")).trim()
+            val savedKey = cred.optString("apiKey", "").trim()
+            return if (savedKey.isNotEmpty() && extractNormalizedOrigin(savedBase) == targetOrigin) {
+                savedKey
+            } else {
+                ""
+            }
+        }
+
+        /**
+         * 从网络输入流中有界读取最多 [maxBytes] 字节并解码为 UTF-8 字符串，彻底根绝超大响应流引发的 JVM OOM。
+         */
+        internal fun readBoundedUtf8(stream: InputStream?, maxBytes: Int): String {
+            if (stream == null || maxBytes <= 0) return ""
+            return stream.use { input ->
+                val baos = ByteArrayOutputStream(minOf(maxBytes, 8 * 1024))
+                val buf = ByteArray(4 * 1024)
+                var remaining = maxBytes
+                while (remaining > 0) {
+                    val n = input.read(buf, 0, minOf(buf.size, remaining))
+                    if (n < 0) break
+                    if (n == 0) continue
+                    baos.write(buf, 0, n)
+                    remaining -= n
+                }
+                baos.toByteArray().toString(Charsets.UTF_8)
+            }
         }
     }
 
@@ -115,19 +203,39 @@ class NetworkAiDelegate(
         emitter.dispatchEventToJs("rpc.result", out.toString())
     }
 
-    /** 同步执行模型列表探测（同时供 `Studio.fetchModels` 复用）。 */
-    fun fetchModelsDirectSync(payloadJson: String): JSONObject {
+    /** 同步执行模型列表探测（同时兼容设置页 `{base, key, reset}` 与 `Studio.fetchModels` `{base_url}` 双契约）。 */
+    fun fetchModelsDirectSync(
+        payloadJson: String,
+        credOverride: JSONObject? = null
+    ): JSONObject {
         return try {
-            val cred = JSONObject(RustCoreBridge.getHostLlmCredentials())
+            val cred = credOverride ?: JSONObject(RustCoreBridge.getHostLlmCredentials())
             val req = runCatching { JSONObject(payloadJson) }.getOrNull() ?: JSONObject()
-            val typedKey = req.optString("api_key", "").trim()
-            val apiKey = typedKey.ifEmpty { cred.optString("apiKey", "") }
+            val resetFlag = req.optBoolean("reset", false)
+            val customUrl = if (resetFlag) {
+                "https://api.deepseek.com"
+            } else {
+                req.optString("base_url", "")
+                    .ifBlank { req.optString("base", "") }
+                    .trim()
+                    .trimEnd('/')
+            }
+            val savedBase = cred.optString("baseUrl", cred.optString("url", "https://api.deepseek.com"))
+                .trim()
+                .trimEnd('/')
+            val targetBase = customUrl.ifEmpty { savedBase }
+            val apiKey = resolveScopedApiKey(req, cred, targetBase)
+
             val endpoints = cred.optJSONArray("modelsEndpoints") ?: JSONArray()
             val candidates = mutableListOf<String>()
-            val customUrl = req.optString("base_url", "").trim().trimEnd('/')
-            if (customUrl.startsWith("http")) {
-                candidates.add("$customUrl/models")
-                if (!customUrl.endsWith("/v1")) candidates.add("$customUrl/v1/models")
+            if (customUrl.isNotEmpty() || endpoints.length() == 0) {
+                if (!targetBase.startsWith("https://", ignoreCase = true) &&
+                    !targetBase.startsWith("http://", ignoreCase = true)
+                ) {
+                    return JSONObject().put("ok", false).put("error", "无效的模型接口地址")
+                }
+                candidates.add("$targetBase/models")
+                if (!targetBase.endsWith("/v1")) candidates.add("$targetBase/v1/models")
             } else {
                 for (i in 0 until endpoints.length()) {
                     candidates.add(endpoints.optString(i))
@@ -136,6 +244,10 @@ class NetworkAiDelegate(
 
             var lastErr = "无法获取模型列表"
             for (ep in candidates.distinct()) {
+                val ssrfErr = validateSafePublicHttpUrl(ep, dnsResolver)
+                if (ssrfErr != null) {
+                    return JSONObject().put("ok", false).put("error", ssrfErr)
+                }
                 val conn = (URL(ep).openConnection() as HttpURLConnection).apply {
                     connectTimeout = 8_000
                     readTimeout = 10_000
@@ -147,8 +259,10 @@ class NetworkAiDelegate(
                 }
                 try {
                     val code = conn.responseCode
-                    val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
-                        ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                    val body = readBoundedUtf8(
+                        if (code in 200..299) conn.inputStream else conn.errorStream,
+                        MAX_MODELS_RESPONSE_BYTES
+                    )
                     if (code in 200..299) {
                         val root = JSONObject(body)
                         val arr = root.optJSONArray("data") ?: JSONArray()
@@ -205,8 +319,10 @@ class NetworkAiDelegate(
             }
             conn.outputStream.use { it.write(bodyJson.toByteArray(Charsets.UTF_8)) }
             val status = conn.responseCode
-            val respText = (if (status in 200..299) conn.inputStream else conn.errorStream)
-                ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+            val respText = readBoundedUtf8(
+                if (status in 200..299) conn.inputStream else conn.errorStream,
+                MAX_HTTP_RESPONSE_BYTES
+            )
             val out = JSONObject().apply {
                 put("reqId", reqId)
                 put("status", status)
@@ -250,8 +366,10 @@ class NetworkAiDelegate(
                     val hdrs = JSONObject(headersJson)
                     val keys = hdrs.keys()
                     while (keys.hasNext()) {
-                        val k = keys.next()
-                        conn.setRequestProperty(k, hdrs.optString(k, ""))
+                        val k = keys.next().trim()
+                        if (k.isNotEmpty() && k.lowercase(Locale.ROOT) !in FORBIDDEN_OVERRIDE_HEADERS) {
+                            conn.setRequestProperty(k, hdrs.optString(k, ""))
+                        }
                     }
                 }
             }
@@ -260,8 +378,10 @@ class NetworkAiDelegate(
                 conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
             }
             val status = conn.responseCode
-            val text = (if (status in 200..299) conn.inputStream else conn.errorStream)
-                ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+            val text = readBoundedUtf8(
+                if (status in 200..299) conn.inputStream else conn.errorStream,
+                MAX_HTTP_RESPONSE_BYTES
+            )
             val dataObj = JSONObject()
                 .put("status", status)
                 .put("ok", status in 200..299)
@@ -289,7 +409,8 @@ class NetworkAiDelegate(
             if (conn != null && (q.contains("天气") || q.contains("气温"))) {
                 conn.connectTimeout = 4_500
                 conn.readTimeout = 5_500
-                val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                conn.instanceFollowRedirects = false
+                val text = readBoundedUtf8(conn.inputStream, MAX_SEARCH_RESPONSE_BYTES)
                 emitter.dispatchRpcResult(reqId, ok = true, data = text.take(2_500))
                 return
             }

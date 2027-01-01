@@ -1,6 +1,7 @@
 package cc.dicore.caros.ui
 
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
 import android.graphics.Bitmap
@@ -64,6 +65,7 @@ class StudioWindow(
 
     /** 按需延迟分配的内部 WebView（冷启动与空闲回收后均为 `null`）。 */
     private var studioWebView: WebView? = null
+    private var activeKeyDialog: AlertDialog? = null
     private var initializedPage = false
     private var latestThemeJson: String = ""
 
@@ -199,6 +201,7 @@ class StudioWindow(
     /** 关闭插件工作室浮层、释放模态穿透锁，并启动 2 分钟空闲延迟销毁定时器。 */
     fun hideStudio() {
         runOnMain {
+            dismissActiveKeyDialog()
             if (visibility == View.VISIBLE) {
                 RustCoreBridge.studioDiscardKey()
                 visibility = View.GONE
@@ -230,8 +233,17 @@ class StudioWindow(
         activeTaskCancelled = true
         mainHandler.removeCallbacksAndMessages(null)
         touchController.setModalOpen(MODAL_TAG_STUDIO, false)
-        runOnMain { destroyStudioWebView() }
+        runOnMain {
+            dismissActiveKeyDialog()
+            destroyStudioWebView()
+        }
         runCatching { studioExecutor.shutdownNow() }
+    }
+
+    private fun dismissActiveKeyDialog() {
+        val dlg = activeKeyDialog ?: return
+        activeKeyDialog = null
+        runCatching { if (dlg.isShowing) dlg.dismiss() }
     }
 
     /** 同步桌面主题配置到插件工作室界面，并即时刷新 WebView 预置底色。 */
@@ -308,8 +320,9 @@ class StudioWindow(
             val tok = token.orEmpty()
             submitStudioTask {
                 val delegate = networkDelegateProvider()
+                val studioCred = runCatching { JSONObject(RustCoreBridge.studioCredentials()) }.getOrNull()
                 val req = JSONObject().put("base_url", url.orEmpty()).toString()
-                val res = delegate?.fetchModelsDirectSync(req)
+                val res = delegate?.fetchModelsDirectSync(req, studioCred)
                     ?: JSONObject().put("ok", false).put("error", "网络委托未就绪")
                 sendToStudioJs(tok, res.toString())
             }
@@ -324,6 +337,11 @@ class StudioWindow(
         fun editStudioKey(url: String?, reveal: Boolean) {
             val targetUrl = url.orEmpty()
             mainHandler.post {
+                val hostAct = context as? Activity
+                if (hostAct != null && (hostAct.isFinishing || hostAct.isDestroyed)) {
+                    return@post
+                }
+                dismissActiveKeyDialog()
                 val input = EditText(context).apply {
                     hint = "请输入大模型 API Key（如 sk-...）"
                     inputType = if (reveal) {
@@ -332,15 +350,19 @@ class StudioWindow(
                         InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
                     }
                 }
-                AlertDialog.Builder(context)
-                    .setTitle("配置插件工作室 API 密钥")
-                    .setView(input)
-                    .setPositiveButton("暂存") { _, _ ->
-                        RustCoreBridge.studioStageKey(targetUrl, input.text?.toString().orEmpty())
-                        sendToStudioJs("key.changed", "{}")
-                    }
-                    .setNegativeButton("取消", null)
-                    .show()
+                activeKeyDialog = runCatching {
+                    AlertDialog.Builder(context)
+                        .setTitle("配置插件工作室 API 密钥")
+                        .setView(input)
+                        .setPositiveButton("暂存") { _, _ ->
+                            activeKeyDialog = null
+                            RustCoreBridge.studioStageKey(targetUrl, input.text?.toString().orEmpty())
+                            sendToStudioJs("key.changed", "{}")
+                        }
+                        .setNegativeButton("取消") { _, _ -> activeKeyDialog = null }
+                        .setOnDismissListener { activeKeyDialog = null }
+                        .show()
+                }.getOrNull()
             }
         }
 

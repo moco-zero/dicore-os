@@ -29,6 +29,8 @@ object PluginAssetUnpacker {
     /** 远程 ZIP 安装允许包含的最大文件条目数。 */
     const val MAX_ZIP_FILE_ENTRIES = 32
 
+    private val VALID_PLUGIN_ID_REGEX = Regex("^[A-Za-z0-9._-]{1,64}$")
+
     /** 全部 14 个原版核心内置插件标准目录名清单。 */
     val CORE_BUILTIN_IDS: List<String> = listOf(
         "core-ai-voice",
@@ -160,6 +162,10 @@ object PluginAssetUnpacker {
             requestMethod = "GET"
         }
         return try {
+            val status = conn.responseCode
+            if (status !in 200..299) {
+                return JSONObject().put("ok", false).put("error", "ZIP 插件下载失败 (HTTP $status)")
+            }
             conn.inputStream.use { stream -> installZipFromStream(stream) }
         } catch (t: Throwable) {
             JSONObject().put("ok", false).put("error", t.message ?: "ZIP 插件下载安装失败")
@@ -187,6 +193,9 @@ object PluginAssetUnpacker {
                         }
                         val flatName = rawName.substringAfterLast('/').trim()
                         if (flatName.isNotEmpty()) {
+                            if (extractedFiles.containsKey(flatName)) {
+                                throw IllegalArgumentException("ZIP 包含同名文件覆盖冲突: $flatName")
+                            }
                             if (extractedFiles.size >= MAX_ZIP_FILE_ENTRIES) {
                                 throw IllegalArgumentException("ZIP 包文件条目数超过安全上限 ($MAX_ZIP_FILE_ENTRIES)")
                             }
@@ -218,6 +227,12 @@ object PluginAssetUnpacker {
                 ?: return JSONObject().put("ok", false).put("error", "ZIP 包缺少 manifest.json")
             val manifest = JSONObject(manifestRaw)
             val id = manifest.optString("id", "pkg_${System.currentTimeMillis()}").trim()
+            if (id.isEmpty() || id.startsWith(".") || id.contains("..") || !VALID_PLUGIN_ID_REGEX.matches(id)) {
+                return JSONObject().put("ok", false).put("error", "ZIP 插件 ID 格式非法: $id")
+            }
+            if (id in CORE_BUILTIN_IDS || id.startsWith("core-", ignoreCase = true)) {
+                return JSONObject().put("ok", false).put("error", "安全沙箱禁止第三方 ZIP 覆盖核心内置插件: $id")
+            }
             val entryJs = manifest.optString("entry", "plugin.js").trim()
             if (!extractedFiles.containsKey(entryJs)) {
                 return JSONObject().put("ok", false).put("error", "ZIP 包缺少入口脚本: $entryJs")
@@ -225,8 +240,16 @@ object PluginAssetUnpacker {
             manifest.put("id", id)
             manifest.put("enabled", false)
             manifest.put("builtin", false)
-            extractedFiles["manifest.json"] = manifest.toString(2)
+            val sanitizedManifestText = manifest.toString(2)
+            extractedFiles["manifest.json"] = sanitizedManifestText
+
+            // 优先原子写入 manifest.json 再写其余脚本资源，避免清单非法时残留无主脚本
+            val manifestWriteRes = JSONObject(RustCoreBridge.pluginWrite(id, "manifest.json", sanitizedManifestText))
+            if (!manifestWriteRes.optBoolean("ok", false)) {
+                return manifestWriteRes
+            }
             for ((fname, content) in extractedFiles) {
+                if (fname == "manifest.json") continue
                 val writeRes = JSONObject(RustCoreBridge.pluginWrite(id, fname, content))
                 if (!writeRes.optBoolean("ok", false)) {
                     return writeRes
