@@ -147,9 +147,10 @@ object RustCoreBridge {
             .toString()
     }
 
-    fun bydReadFor(pluginId: String, device: String, fidOrKey: String): String = if (isNativeLoaded) {
-        nativeBydReadFor(pluginId, device, fidOrKey)
-    } else {
+    fun bydReadFor(pluginId: String, device: String, fidOrKey: String): String {
+        if (isNativeLoaded) {
+            return nativeBydReadFor(pluginId, device, fidOrKey)
+        }
         val caller = pluginId.trim()
         if (caller.isNotEmpty() && caller != "__dashboard__") {
             val chk = JSONObject(JvmFallbackState.checkDomain(caller, "byd.read"))
@@ -163,7 +164,7 @@ object RustCoreBridge {
                 .put("error", "未找到 FeatureId: $fidOrKey")
                 .toString()
         val sim = JvmFallbackState.useMockSource
-        JSONObject()
+        return JSONObject()
             .put("device", device)
             .put("feature", fidOrKey)
             .put("fid", fid)
@@ -175,46 +176,46 @@ object RustCoreBridge {
             .toString()
     }
 
-    fun bydWriteFor(pluginId: String, device: String, fidOrKey: String, value: Int): String =
+    fun bydWriteFor(pluginId: String, device: String, fidOrKey: String, value: Int): String {
         if (isNativeLoaded) {
-            nativeBydWriteFor(pluginId, device, fidOrKey, value)
-        } else {
-            val caller = pluginId.trim()
-            if (caller.isNotEmpty() && caller != "__dashboard__") {
-                val chk = JSONObject(JvmFallbackState.checkDomain(caller, "byd.write"))
-                if (!chk.optBoolean("ok", false)) return chk.toString()
-            }
-            val fid = JvmFallbackState.resolveFid(fidOrKey)
-                ?: return JSONObject()
-                    .put("device", device)
-                    .put("feature", fidOrKey)
-                    .put("value", value)
-                    .put("ok", false)
-                    .put("error", "未找到 FeatureId: $fidOrKey")
-                    .toString()
-            val forbidden = setOf(0x90010001L.toInt(), 0x90020001L.toInt(), 0x90030001L.toInt())
-            if (fid in forbidden) {
-                return JSONObject()
-                    .put("device", device)
-                    .put("feature", fidOrKey)
-                    .put("fid", fid)
-                    .put("value", value)
-                    .put("ok", false)
-                    .put("error", "安全防火墙已硬拦截底盘制动/转向/动力域写入请求")
-                    .toString()
-            }
-            val sim = JvmFallbackState.useMockSource
-            JSONObject()
+            return nativeBydWriteFor(pluginId, device, fidOrKey, value)
+        }
+        val caller = pluginId.trim()
+        if (caller.isNotEmpty() && caller != "__dashboard__") {
+            val chk = JSONObject(JvmFallbackState.checkDomain(caller, "byd.write"))
+            if (!chk.optBoolean("ok", false)) return chk.toString()
+        }
+        val fid = JvmFallbackState.resolveFid(fidOrKey)
+            ?: return JSONObject()
+                .put("device", device)
+                .put("feature", fidOrKey)
+                .put("value", value)
+                .put("ok", false)
+                .put("error", "未找到 FeatureId: $fidOrKey")
+                .toString()
+        val forbidden = setOf(0x90010001L.toInt(), 0x90020001L.toInt(), 0x90030001L.toInt())
+        if (fid in forbidden) {
+            return JSONObject()
                 .put("device", device)
                 .put("feature", fidOrKey)
                 .put("fid", fid)
-                .put("fidHex", "0x" + Integer.toHexString(fid))
                 .put("value", value)
-                .put("ok", true)
-                .put("simulated", sim)
-                .put("channel", if (sim) "Sim" else "SDK")
+                .put("ok", false)
+                .put("error", "安全防火墙已硬拦截底盘制动/转向/动力域写入请求")
                 .toString()
         }
+        val sim = JvmFallbackState.useMockSource
+        return JSONObject()
+            .put("device", device)
+            .put("feature", fidOrKey)
+            .put("fid", fid)
+            .put("fidHex", "0x" + Integer.toHexString(fid))
+            .put("value", value)
+            .put("ok", true)
+            .put("simulated", sim)
+            .put("channel", if (sim) "Sim" else "SDK")
+            .toString()
+    }
 
     fun simApplyCommand(op: String, keyOrState: String, valueStr: String = ""): String =
         if (isNativeLoaded) {

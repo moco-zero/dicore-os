@@ -2,7 +2,7 @@ package cc.dicore.caros.hardware
 
 import java.util.Locale
 import kotlin.math.abs
-import kotlin.math.rint
+import kotlin.math.round
 import kotlin.math.roundToInt
 
 /**
@@ -110,14 +110,14 @@ internal object BydSignalDecoder {
     /** 校验单个物理信号是否处于有效量程（自动过滤 `65535`、`2047`、`4095` 等总线无效哨兵值）。 */
     fun isValidSignal(key: String, v: Double): Boolean {
         if (key == "slope") return v.isFinite() && v in -60.0..60.0
-        if (key == "innerTemp" || key == "outerTemp") return v.isFinite() && v in -45.0..90.0 && v == rint(v)
+        if (key == "innerTemp" || key == "outerTemp") return v.isFinite() && v in -45.0..90.0 && v == round(v)
         if (!v.isFinite() || v < 0.0 || v == 65535.0) return false
         return when {
             key == "drlOn" -> v == 1.0 || v == 2.0
             key == "headlightLevel" || key == "headlightLeft" || key == "headlightRight" ->
-                v in 1.0..11.0 && v == rint(v)
-            key == "maintRemainKm" || key == "maintRemainHevKm" -> v <= 20_000.0 && v == rint(v)
-            key == "maintRemainDays" -> v <= 990.0 && v == rint(v)
+                v in 1.0..11.0 && v == round(v)
+            key == "maintRemainKm" || key == "maintRemainHevKm" -> v <= 20_000.0 && v == round(v)
+            key == "maintRemainDays" -> v <= 990.0 && v == round(v)
             key == "totalElecKwh" || key == "totalFuelL" -> v <= 500_000.0
             key == "totalElecPhm" || key == "totalFuelPhm" ||
                 key == "last50ElecPhm" || key == "last50FuelPhm" -> v <= 99.9
@@ -127,11 +127,11 @@ internal object BydSignalDecoder {
             key == "wiperState" -> v <= 2.0
             key == "speed" -> v <= 300.0
             key == "soc" -> v <= 100.0
-            key == "evRange" -> v == rint(v) && v <= 999.0
-            key == "fuelRange" -> v == rint(v) && v <= 1500.0
-            key == "fuelPercent" -> v == rint(v) && v <= 100.0
+            key == "evRange" -> v == round(v) && v <= 999.0
+            key == "fuelRange" -> v == round(v) && v <= 1500.0
+            key == "fuelPercent" -> v == round(v) && v <= 100.0
             key == "journeyKm" -> v < 8000.0 && v != 2047.0 && v != 4095.0
-            v != rint(v) -> false
+            v != round(v) -> false
             key == "engineRpm" || key == "backupRpm" -> v < 8191.0
             key == "motorRpm" || key == "rearRpm" -> v < 20_000.0 && v != 15_000.0
             key.startsWith("tyre") -> v in 50.0..600.0

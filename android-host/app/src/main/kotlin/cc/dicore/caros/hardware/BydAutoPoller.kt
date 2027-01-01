@@ -10,7 +10,7 @@ import java.lang.reflect.Array as ReflectArray
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
 import kotlin.math.abs
-import kotlin.math.rint
+import kotlin.math.round
 import kotlin.math.roundToInt
 
 /**
@@ -186,7 +186,7 @@ class BydAutoPoller(
         }
         if (!deg.isFinite() || abs(deg) > 1080.0) return null
         status["steering"] = "可读"
-        return rint(deg * 10.0) / 10.0
+        return round(deg * 10.0) / 10.0
     }
 
     private fun batchRead(

@@ -7,7 +7,7 @@ import cc.dicore.caros.ffi.RustCoreBridge
 import org.json.JSONObject
 import java.util.Locale
 import kotlin.math.abs
-import kotlin.math.rint
+import kotlin.math.round
 import kotlin.math.roundToInt
 
 /**
@@ -223,7 +223,7 @@ class BydAutoController(
         if (iv != null) out.put("intValue", iv)
         if (dv != null) out.put("doubleValue", dv)
         return when {
-            dblOk && (!intOk || (iv == 0 && dv != 0.0) || dv != rint(dv!!)) ->
+            dblOk && (!intOk || (iv == 0 && dv != 0.0) || dv != round(dv!!)) ->
                 out.put("ok", true).put("type", "double").put("value", dv).put("resolvedDeviceType", resolvedDt).put("source", "auto")
             intOk ->
                 out.put("ok", true).put("type", "int").put("value", iv).put("resolvedDeviceType", resolvedDt).put("source", "auto")
