@@ -1,28 +1,27 @@
 package cc.dicore.caros.bridge
 
-import android.app.role.RoleManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.location.LocationManager
 import android.media.AudioManager
-import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import android.view.KeyEvent
 import cc.dicore.caros.ffi.RustCoreBridge
 import cc.dicore.caros.hardware.BridgeOperatingMode
 import cc.dicore.caros.hardware.BydRawBridge
-import cc.dicore.caros.pip.PipCompatibilityPolicy
 import cc.dicore.caros.pip.PipDisplayHost
 import cc.dicore.caros.service.CarAccessibilityService
 import cc.dicore.caros.service.MediaNotificationService
-import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.net.Inet4Address
+import java.net.NetworkInterface
 import java.util.concurrent.TimeUnit
 
 /**
- * 系统权限诊断、一键 ADB 自授权、应用列表拉起、媒体音量与无障碍状态委托器。
+ * 系统权限诊断（1:1 顶层扁平契约）、一键 ADB 自授权、应用目录委托、媒体音量与无障碍控制委托器。
  */
 class SystemMediaDelegate(
     private val context: Context,
@@ -31,35 +30,86 @@ class SystemMediaDelegate(
     private val emitter: HostEventEmitter
 ) {
 
-    /** 汇总车机系统权限、默认桌面、ADB 与 BYD SDK 状态（对应 `CarOSNative.getSystemStatus()`）。 */
+    companion object {
+        @Volatile
+        private var logCollectProcess: Process? = null
+
+        @Volatile
+        private var logCollectPath: String = "/sdcard/Download/dicore_caros_log.txt"
+
+        private fun isLogCollectingNow(): Boolean = logCollectProcess?.isAlive == true
+    }
+
+    /**
+     * 汇总车机系统权限、默认桌面、本机 ADB、特权通道与 BYD SDK 状态（100% 对齐原版 `ShellShizukuBridge.getSystemStatus` 顶层扁平字段）。
+     */
     fun getSystemStatusJson(): String {
         val pkg = context.packageName
         val accServices = runCatching {
             Settings.Secure.getString(context.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
         }.getOrNull().orEmpty()
+        val accEnabled = accServices.contains("$pkg/") || accServices.contains(pkg)
+
         val nlServices = runCatching {
             Settings.Secure.getString(context.contentResolver, "enabled_notification_listeners")
         }.getOrNull().orEmpty()
+        val nlBound = MediaNotificationService.isConnected()
+        val nlEnabled = nlBound || nlServices.contains("$pkg/") || nlServices.contains(pkg)
+
         val overlayOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             runCatching { Settings.canDrawOverlays(context) }.getOrDefault(false)
         } else true
-        val isDefaultHome = isDefaultHomeLauncher()
+        val writeSettingsOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            runCatching { Settings.System.canWrite(context) }.getOrDefault(false)
+        } else true
+
+        val (isDefaultHome, curHomePkg) = resolveCurrentDefaultLauncher(pkg)
+        val adbGlobalFlag = runCatching {
+            Settings.Global.getInt(context.contentResolver, Settings.Global.ADB_ENABLED, 0)
+        }.getOrDefault(0)
         val localAdbReady = RustCoreBridge.probeLocalAdb()
+        val propAdbPort = readSystemProperty("service.adb.tcp.port")
+        val adbTcpPort = when {
+            propAdbPort.isNotBlank() -> propAdbPort
+            localAdbReady -> "5555"
+            else -> ""
+        }
+        val localIp = resolveLocalIpv4()
+        val suExists = File("/system/bin/su").exists() ||
+            File("/system/xbin/su").exists() ||
+            File("/sbin/su").exists()
+
         val bydReady = bydRawBridge.operatingMode == BridgeOperatingMode.BYD_HARDWARE_REFLECTION
+        val privCore = buildPrivilegeCoreObj(localAdbReady, bydReady)
 
         return JSONObject().apply {
             put("ok", true)
             put("pkg", pkg)
+            put("accessibilityEnabled", accEnabled)
+            put("notificationEnabled", nlEnabled)
+            put("notificationBound", nlBound)
+            put("notificationListenerEnabled", nlEnabled)
+            put("overlayEnabled", overlayOk)
+            put("logCollecting", isLogCollectingNow())
+            put("writeSettingsEnabled", writeSettingsOk)
+            put("isDefaultLauncher", isDefaultHome)
+            put("currentHomePkg", curHomePkg)
+            put("adbEnabled", adbGlobalFlag == 1 || localAdbReady)
+            put("adbTcpPort", adbTcpPort)
+            put("localIp", localIp)
+            put("rootAvailable", false)
+            put("suBinary", suExists)
             put("bydSdkAvailable", bydReady)
             put("bydFeatureCount", if (bydReady) 2860 else 66)
-            put("accessibilityEnabled", accServices.contains(pkg))
-            put("notificationListenerEnabled", nlServices.contains(pkg))
-            put("overlayEnabled", overlayOk)
-            put("isDefaultLauncher", isDefaultHome)
-            put("adbEnabled", localAdbReady)
-            put("adbTcpPort", if (localAdbReady) 5555 else 0)
-            put("localIp", "127.0.0.1")
-            put("privilegeCore", buildPrivilegeCoreObj(localAdbReady, bydReady))
+            // 1:1 顶层扁平特权底座字段（直接供 core-settings-studio renderPrivilegeCard 读取）
+            put("shizukuConnected", privCore.optBoolean("shizukuConnected", false))
+            put("localAdbReady", privCore.optBoolean("localAdbReady", false))
+            put("uid2000Ready", privCore.optBoolean("uid2000Ready", false))
+            put("privilegeChannel", privCore.optString("channel", "App"))
+            put("bydGenericReadReady", privCore.optBoolean("bydGenericReadReady", false))
+            put("bydGenericWriteReady", privCore.optBoolean("bydGenericWriteReady", false))
+            // 同时保留嵌套 privilegeCore 兼容结构
+            put("privilegeCore", privCore)
         }.toString()
     }
 
@@ -81,65 +131,102 @@ class SystemMediaDelegate(
             put("bydGenericWriteReady", !bydReady || localAdb)
         }
 
-    private fun isDefaultHomeLauncher(): Boolean {
-        val pm = context.packageManager ?: return false
+    private fun resolveCurrentDefaultLauncher(selfPkg: String): Pair<Boolean, String> {
+        val pm = context.packageManager ?: return (false to "")
         val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
-        val resolved = pm.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY)
-        return resolved?.activityInfo?.packageName == context.packageName
+        val resolved = runCatching { pm.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY) }.getOrNull()
+        val homePkg = resolved?.activityInfo?.packageName.orEmpty()
+        return (homePkg == selfPkg) to homePkg
     }
 
-    /** 打开系统授权或默认桌面设置页（对应 `CarOSNative.openSystemPage(page)`）。 */
-    fun openSystemPage(page: String): Boolean {
-        val actionIntent = when (page.trim()) {
-            "default_home" -> {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    val rm = context.getSystemService(RoleManager::class.java)
-                    if (rm != null && rm.isRoleAvailable(RoleManager.ROLE_HOME) && !rm.isRoleHeld(RoleManager.ROLE_HOME)) {
-                        rm.createRequestRoleIntent(RoleManager.ROLE_HOME)
-                    } else Intent(Settings.ACTION_HOME_SETTINGS)
-                } else Intent(Settings.ACTION_HOME_SETTINGS)
+    private fun readSystemProperty(key: String): String = runCatching {
+        val sp = Class.forName("android.os.SystemProperties")
+        val get = sp.getMethod("get", String::class.java, String::class.java)
+        (get.invoke(null, key, "") as? String)?.trim().orEmpty()
+    }.getOrDefault("")
+
+    /** 扫描车机活跃非回环网卡获取真实局域网 IPv4 地址（无网卡在线时安全回退 `"127.0.0.1"`）。 */
+    fun resolveLocalIpv4(): String {
+        return try {
+            val nics = NetworkInterface.getNetworkInterfaces() ?: return "127.0.0.1"
+            while (nics.hasMoreElements()) {
+                val ni = nics.nextElement() ?: continue
+                if (!ni.isUp || ni.isLoopback) continue
+                val addrs = ni.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val addr = addrs.nextElement()
+                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                        val ip = addr.hostAddress
+                        if (!ip.isNullOrBlank()) return ip
+                    }
+                }
             }
-            "reset_home" -> Intent(Settings.ACTION_HOME_SETTINGS)
-            "accessibility" -> Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-            "overlay" -> Intent(
-                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                Uri.parse("package:${context.packageName}")
-            )
-            "notification_listener" -> Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS")
-            "wifi" -> Intent(Settings.ACTION_WIFI_SETTINGS)
-            "bluetooth" -> Intent(Settings.ACTION_BLUETOOTH_SETTINGS)
-            "developer", "adb" -> Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)
-            else -> Intent(Settings.ACTION_SETTINGS)
+            "127.0.0.1"
+        } catch (_: Throwable) {
+            "127.0.0.1"
         }
-        return runCatching {
-            actionIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            context.startActivity(actionIntent)
-            true
-        }.getOrDefault(false)
     }
 
-    /** 执行一键特权自授权（优先走 Rust `127.0.0.1:5555` 本机 ADB，回退 `su`/`sh`）。 */
+    /** 打开 16+ 项系统设置或车机原生页面（对应 `CarOSNative.openSystemPage(page)`）。 */
+    fun openSystemPage(page: String): Boolean =
+        SystemPageRouter.openSystemPage(context, page, emitter)
+
+    /** 执行一键特权自授权并附带最新 `status` 回传前端。 */
     fun oneClickAuthorize(reqId: String) {
         val script = RustCoreBridge.getOneClickAuthorizeScript()
         val result = execShellInternal(script, usePrivileged = true, timeoutMs = 10_000)
-        emitter.dispatchRpcResult(reqId, ok = result.optBoolean("ok", false), data = result, error = result.optString("error", "").ifEmpty { null })
+        runCatching { result.put("status", JSONObject(getSystemStatusJson())) }
+        val ok = result.optBoolean("ok", false)
+        emitter.dispatchRpcResult(reqId, ok = ok, data = result, error = result.optString("error", "").ifEmpty { null })
     }
 
-    /** 开启或关闭车机本机无线 ADB 守护进程。 */
+    /** 开启或关闭车机本机无线 ADB（附带 `enabled`、`ip`、`port` 与最新 `status`）。 */
     fun toggleWirelessAdb(reqId: String, enable: Boolean) {
         val script = RustCoreBridge.getToggleWirelessAdbScript(enable)
         val result = execShellInternal(script, usePrivileged = true, timeoutMs = 8_000)
-        emitter.dispatchRpcResult(reqId, ok = result.optBoolean("ok", false), data = result, error = result.optString("error", "").ifEmpty { null })
+        runCatching {
+            result.put("enabled", enable)
+            result.put("ip", resolveLocalIpv4())
+            result.put("port", if (enable) "5555" else "")
+            result.put("status", JSONObject(getSystemStatusJson()))
+        }
+        val ok = result.optBoolean("ok", false)
+        emitter.dispatchRpcResult(reqId, ok = ok, data = result, error = result.optString("error", "").ifEmpty { null })
     }
 
-    /** 导出脱敏插件诊断与控制台快照日志（对应 `collectLogsAsync`）。 */
+    /** 点击开始/停止持续收集 logcat 日志并附带 Rust 脱敏插件诊断快照（对应 `collectLogsAsync`）。 */
     fun collectLogs(reqId: String) {
+        val outPath = "/sdcard/Download/dicore_caros_log.txt"
         val diag = runCatching { JSONObject(RustCoreBridge.getDiagnosticsSnapshot()) }.getOrNull() ?: JSONObject()
-        val data = JSONObject()
-            .put("ok", true)
-            .put("diagnostics", diag)
-            .put("systemStatus", JSONObject(getSystemStatusJson()))
-        emitter.dispatchRpcResult(reqId, ok = true, data = data)
+        val data = try {
+            val active = logCollectProcess
+            if (active != null && active.isAlive) {
+                logCollectProcess = null
+                runCatching { active.destroy() }
+                JSONObject()
+                    .put("ok", true)
+                    .put("collecting", false)
+                    .put("path", logCollectPath)
+                    .put("diagnostics", diag)
+            } else {
+                val cmd = "mkdir -p /sdcard/Download; echo '=== dicore_caros log start' >> $outPath; exec logcat -v threadtime -T 300 >> $outPath 2>&1"
+                val proc = runCatching { ProcessBuilder("sh", "-c", cmd).redirectErrorStream(true).start() }.getOrNull()
+                logCollectProcess = proc
+                logCollectPath = outPath
+                JSONObject()
+                    .put("ok", true)
+                    .put("collecting", proc?.isAlive == true)
+                    .put("path", outPath)
+                    .put("diagnostics", diag)
+            }
+        } catch (t: Throwable) {
+            JSONObject()
+                .put("ok", false)
+                .put("collecting", false)
+                .put("error", t.message ?: "日志收集异常")
+                .put("diagnostics", diag)
+        }
+        emitter.dispatchRpcResult(reqId, ok = data.optBoolean("ok", false), data = data)
     }
 
     /** 执行带 `sys.shell` 权限校验的 Shell 命令（对应 `shellExecForAsync`）。 */
@@ -159,9 +246,7 @@ class SystemMediaDelegate(
         if (cmd.isBlank()) return JSONObject().put("ok", false).put("error", "命令不能为空")
         if (usePrivileged && RustCoreBridge.probeLocalAdb()) {
             val adbOut = runCatching { JSONObject(RustCoreBridge.execLocalAdb(cmd, timeoutMs)) }.getOrNull()
-            if (adbOut != null && adbOut.has("exitCode")) {
-                return adbOut
-            }
+            if (adbOut != null && adbOut.has("exitCode")) return adbOut
         }
         return try {
             val proc = ProcessBuilder("sh", "-c", cmd).redirectErrorStream(true).start()
@@ -178,78 +263,36 @@ class SystemMediaDelegate(
         }
     }
 
-    /** 枚举车机已安装可启动应用列表（对应 `CarOSNative.listApps(keyword)`）。 */
-    fun listInstalledAppsJson(keyword: String): String {
-        val pm = context.packageManager ?: return "[]"
-        val kw = keyword.trim().lowercase()
-        val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        val activities = runCatching { pm.queryIntentActivities(mainIntent, 0) }.getOrNull().orEmpty()
-        val seen = HashSet<String>()
-        val arr = JSONArray()
-        for (ri in activities) {
-            val pkg = ri.activityInfo?.packageName ?: continue
-            if (!seen.add(pkg)) continue
-            val label = runCatching { ri.loadLabel(pm)?.toString()?.trim() }.getOrNull().takeUnless { it.isNullOrEmpty() } ?: pkg
-            if (kw.isNotEmpty() && !label.lowercase().contains(kw) && !pkg.lowercase().contains(kw)) continue
-            arr.put(JSONObject().put("pkg", pkg).put("name", label))
-        }
-        return arr.toString()
-    }
+    /** 枚举车机已安装可启动应用列表（附带 `64x64` PNG Base64 `icon`，对应 `listApps`）。 */
+    fun listInstalledAppsJson(keyword: String): String =
+        AppCatalogHelper.listInstalledAppsJson(context, keyword)
 
-    /** 按包名或应用名称拉起应用（高德/百度自动路由至底层画中画虚拟屏，对应 `launchApp`）。 */
-    fun launchApp(nameOrPkg: String): Boolean {
-        val target = nameOrPkg.trim()
-        if (target.isEmpty()) return false
-        if (target == PipCompatibilityPolicy.AMAP_AUTO_PACKAGE || target == PipCompatibilityPolicy.BAIDU_NAVI_PACKAGE) {
-            val pip = pipHostProvider()
-            if (pip != null && pip.openAppInPip(target).optBoolean("ok", false)) {
-                return true
-            }
-        }
-        val pm = context.packageManager ?: return false
-        var pkg = target
-        var intent = pm.getLaunchIntentForPackage(pkg)
-        if (intent == null) {
-            val list = JSONArray(listInstalledAppsJson(target))
-            if (list.length() > 0) {
-                pkg = list.optJSONObject(0)?.optString("pkg", "").orEmpty()
-                if (pkg.isNotEmpty()) intent = pm.getLaunchIntentForPackage(pkg)
-            }
-        }
-        if (intent == null) return false
-        return runCatching {
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            context.startActivity(intent)
-            true
-        }.getOrDefault(false)
-    }
+    /** 按包名或名称拉起应用（对应 `launchApp`）。 */
+    fun launchApp(nameOrPkg: String): Boolean =
+        AppCatalogHelper.launchApp(context, pipHostProvider(), nameOrPkg)
 
-    /** 读取最近一次定位坐标摘要（对应 `getLocation` / `pipLocationAsync`）。 */
-    fun getLastLocationJson(): JSONObject {
-        return runCatching {
-            val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
-            val loc = lm?.getLastKnownLocation(LocationManager.GPS_PROVIDER)
-                ?: lm?.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
-            if (loc != null) {
-                JSONObject()
-                    .put("ok", true)
-                    .put("lat", loc.latitude)
-                    .put("lng", loc.longitude)
-                    .put("provider", loc.provider ?: "gps")
-            } else {
-                JSONObject().put("ok", false).put("error", "暂无有效卫星定位缓存")
-            }
-        }.getOrElse { JSONObject().put("ok", false).put("error", "无定位权限") }
-    }
+    /** 读取最近一次定位坐标摘要。 */
+    fun getLastLocationJson(): JSONObject = runCatching {
+        val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+        val loc = lm?.getLastKnownLocation(LocationManager.GPS_PROVIDER)
+            ?: lm?.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
+        if (loc != null) {
+            JSONObject()
+                .put("ok", true)
+                .put("lat", loc.latitude)
+                .put("lng", loc.longitude)
+                .put("provider", loc.provider ?: "gps")
+        } else {
+            JSONObject().put("ok", false).put("error", "暂无有效卫星定位缓存")
+        }
+    }.getOrElse { JSONObject().put("ok", false).put("error", "无定位权限") }
 
-    /** 查询音频流当前音量（仅开放媒体流 `3` 与导航流 `14`，对应 `mediaVolume`）。 */
     fun getMediaVolume(stream: Int): Int {
         if (stream != AudioManager.STREAM_MUSIC && stream != 14) return -1
         val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return -1
         return runCatching { am.getStreamVolume(stream) }.getOrDefault(-1)
     }
 
-    /** 设置指定音频流音量（对应 `setVolume`）。 */
     fun setStreamVolume(stream: Int, vol: Int): Int {
         if (stream != AudioManager.STREAM_MUSIC && stream != 14) return -1
         val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return -1
@@ -261,10 +304,8 @@ class SystemMediaDelegate(
         }.getOrDefault(-1)
     }
 
-    /** 获取当前系统媒体曲目与同步歌词状态（对应 `CarOSNative.musicState()`）。 */
     fun getMusicStateJson(): String = MediaNotificationService.latestMusicStateJson()
 
-    /** 发送系统媒体播放控制按键（`"play"|"pause"|"toggle"|"prev"|"next"`，对应 `musicControl`）。 */
     fun sendMusicControl(cmd: String) {
         val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
         val keyCode = when (cmd.trim().lowercase()) {
@@ -280,7 +321,6 @@ class SystemMediaDelegate(
         }
     }
 
-    /** 切换方控按键录制学习窗口（对应 `learnButton`）。 */
     fun setKeyLearnMode(start: Boolean) {
         CarAccessibilityService.setLearningActive(start)
     }

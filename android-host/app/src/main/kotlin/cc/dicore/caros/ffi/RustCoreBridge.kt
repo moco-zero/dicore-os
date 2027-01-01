@@ -252,19 +252,25 @@ object RustCoreBridge {
     fun pluginRollback(pluginId: String, snapshotName: String = ""): String = if (isNativeLoaded) {
         nativePluginRollback(pluginId, snapshotName)
     } else {
-        """{"ok":false,"error":"暂无历史备份"}"""
+        JvmFallbackState.pluginRollback(pluginId)
     }
 
     fun pluginResetBuiltin(pluginId: String, stockFilesJson: String): String = if (isNativeLoaded) {
         nativePluginResetBuiltin(pluginId, stockFilesJson)
     } else {
-        JvmFallbackState.ensureBuiltinUnpacked(pluginId, stockFilesJson)
+        val obj = JSONObject(stockFilesJson)
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            JvmFallbackState.pluginWrite(pluginId, k, obj.optString(k, ""))
+        }
+        JSONObject().put("ok", true).put("id", pluginId).toString()
     }
 
     fun pluginDelete(pluginId: String): String = if (isNativeLoaded) {
         nativePluginDelete(pluginId)
     } else {
-        """{"ok":false,"error":"核心内置插件受保护"}"""
+        JvmFallbackState.pluginDelete(pluginId)
     }
 
     fun checkPluginDomain(pluginId: String, domainStr: String): String = if (isNativeLoaded) {

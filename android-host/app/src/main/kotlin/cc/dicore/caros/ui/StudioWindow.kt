@@ -260,52 +260,40 @@ class StudioWindow(
         fun finish(@Suppress("UNUSED_PARAMETER") submit: Boolean) {}
     }
 
-    private fun executeStudioOp(rawJson: String): JSONObject {
+    /**
+     * 执行插件工作室后台文件操作并在写操作成功后直接返回顶层 `window.__carosHotReload(id)` 结果对象。
+     *
+     * 严格对齐原版 `StudioWindow.action()` 顶层契约（`core-studio.js` 直接读取顶层 `r.ok`、`r.rolledBack`、`r.error`、`r.removed`、`r.skipped`）。
+     */
+    internal fun executeStudioOp(rawJson: String): JSONObject {
         return try {
             val req = JSONObject(rawJson)
             val op = req.optString("op", "").trim()
             val id = req.optString("id", "").trim()
             val file = req.optString("file", "plugin.js").trim()
-            when (op) {
-                "list" -> JSONObject().put("ok", true).put("data", JSONArray(RustCoreBridge.pluginsList()))
-                "read" -> JSONObject(RustCoreBridge.pluginReadResult(id, file))
-                "save" -> {
-                    val res = JSONObject(
-                        RustCoreBridge.pluginReplaceIfCurrent(
-                            id,
-                            file,
-                            req.optString("original", ""),
-                            req.optString("content", "")
-                        )
+            val res: JSONObject = when (op) {
+                "list" -> return JSONObject().put("ok", true).put("data", JSONArray(RustCoreBridge.pluginsList()))
+                "read" -> return JSONObject(RustCoreBridge.pluginReadResult(id, file))
+                "save" -> JSONObject(
+                    RustCoreBridge.pluginReplaceIfCurrent(
+                        id,
+                        file,
+                        req.optString("original", ""),
+                        req.optString("content", "")
                     )
-                    if (res.optBoolean("ok", false)) res.put("hotReload", awaitHotReload(id))
-                    res
-                }
+                )
                 "reset" -> {
                     val stock = PluginAssetUnpacker.readStockPluginFilesJson(context, id)
                         ?: return JSONObject().put("ok", false).put("error", "非内置插件无法恢复出厂")
-                    val res = JSONObject(RustCoreBridge.pluginResetBuiltin(id, stock))
-                    if (res.optBoolean("ok", false)) res.put("hotReload", awaitHotReload(id))
-                    res
+                    JSONObject(RustCoreBridge.pluginResetBuiltin(id, stock))
                 }
-                "rollback" -> {
-                    val res = JSONObject(RustCoreBridge.pluginRollback(id))
-                    if (res.optBoolean("ok", false)) res.put("hotReload", awaitHotReload(id))
-                    res
-                }
-                "toggle" -> {
-                    val res = JSONObject(RustCoreBridge.pluginSetEnabled(id, req.optBoolean("enabled", true)))
-                    if (res.optBoolean("ok", false)) res.put("hotReload", awaitHotReload(id))
-                    res
-                }
-                "delete" -> {
-                    val res = JSONObject(RustCoreBridge.pluginDelete(id))
-                    if (res.optBoolean("ok", false)) res.put("hotReload", awaitHotReload(id))
-                    res
-                }
-                "reload" -> awaitHotReload(id)
-                else -> JSONObject().put("ok", false).put("error", "未知 Studio 指令: $op")
+                "rollback" -> JSONObject(RustCoreBridge.pluginRollback(id))
+                "toggle" -> JSONObject(RustCoreBridge.pluginSetEnabled(id, req.optBoolean("enabled", true)))
+                "delete" -> JSONObject(RustCoreBridge.pluginDelete(id))
+                "reload" -> return awaitHotReload(id)
+                else -> return JSONObject().put("ok", false).put("error", "未知 Studio 指令: $op")
             }
+            if (res.optBoolean("ok", false)) awaitHotReload(id) else res
         } catch (t: Throwable) {
             JSONObject().put("ok", false).put("error", t.message ?: "Studio 操作异常")
         }

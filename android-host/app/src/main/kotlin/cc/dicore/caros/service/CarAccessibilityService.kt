@@ -20,6 +20,12 @@ class CarAccessibilityService : AccessibilityService() {
         @Volatile
         private var learningUntilElapsedMs: Long = 0L
 
+        @Volatile
+        private var allowOemHomeUntilMs: Long = 0L
+
+        @Volatile
+        private var activeServiceInstance: CarAccessibilityService? = null
+
         /** 开启或关闭 15 秒方控按键学习捕获窗口（对应 `CarOSNative.learnButton`）。 */
         fun setLearningActive(start: Boolean) {
             learningUntilElapsedMs = if (start) {
@@ -30,6 +36,33 @@ class CarAccessibilityService : AccessibilityService() {
         }
 
         fun isLearningActive(): Boolean = System.currentTimeMillis() < learningUntilElapsedMs
+
+        /** 用户主动点击“返回原车桌面”时临时放行 12 秒，防止无障碍服务立即抢回焦点。 */
+        fun allowOemHomeTemporarily(durationMs: Long) {
+            allowOemHomeUntilMs = System.currentTimeMillis() + durationMs.coerceAtLeast(0L)
+        }
+
+        fun isOemHomeTemporarilyAllowed(): Boolean = System.currentTimeMillis() < allowOemHomeUntilMs
+
+        /** 优先借助已连接的无障碍服务上下文启动外部 Activity（避免后台拉起限制）。 */
+        fun launchActivitySafe(intent: Intent): Boolean {
+            val svc = activeServiceInstance ?: return false
+            return runCatching {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                svc.startActivity(intent)
+                true
+            }.getOrDefault(false)
+        }
+    }
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        activeServiceInstance = this
+    }
+
+    override fun onDestroy() {
+        if (activeServiceInstance === this) activeServiceInstance = null
+        super.onDestroy()
     }
 
     private var downTimestampMs: Long = 0L

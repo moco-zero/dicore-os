@@ -14,6 +14,9 @@ class MediaNotificationService : NotificationListenerService() {
 
     companion object {
         @Volatile
+        private var listenerBound: Boolean = false
+
+        @Volatile
         private var latestMusicState: String = JSONObject()
             .put("pkg", "")
             .put("title", "未在播放")
@@ -25,8 +28,21 @@ class MediaNotificationService : NotificationListenerService() {
             .put("playing", false)
             .toString()
 
+        /** 查询通知监听服务当前是否已与系统 NotificationManager 活跃绑定（供 `getSystemStatus` `notificationBound` 读取）。 */
+        fun isConnected(): Boolean = listenerBound
+
         /** 获取最近一次捕获的 `music.state` JSON 字符串（供 `CarOSNative.musicState()` 同步读取）。 */
         fun latestMusicStateJson(): String = latestMusicState
+    }
+
+    override fun onListenerConnected() {
+        super.onListenerConnected()
+        listenerBound = true
+    }
+
+    override fun onListenerDisconnected() {
+        listenerBound = false
+        super.onListenerDisconnected()
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {

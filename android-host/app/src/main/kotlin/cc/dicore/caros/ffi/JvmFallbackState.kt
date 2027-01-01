@@ -309,8 +309,31 @@ internal object JvmFallbackState {
     @Synchronized
     fun pluginWrite(id: String, file: String, content: String): String {
         val dir = File(pluginsDir(), id).apply { mkdirs() }
-        File(dir, file).writeText(content, Charsets.UTF_8)
-        return JSONObject().put("ok", true).put("id", id).put("file", file).put("bytes", content.length).put("backupCount", 0).toString()
+        val target = File(dir, file)
+        if (target.isFile) {
+            File(dir, "$file.bak").writeText(target.readText(Charsets.UTF_8), Charsets.UTF_8)
+        }
+        target.writeText(content, Charsets.UTF_8)
+        return JSONObject().put("ok", true).put("id", id).put("file", file).put("bytes", content.length).put("backupCount", 1).toString()
+    }
+
+    @Synchronized
+    fun pluginRollback(id: String): String {
+        val dir = File(pluginsDir(), id)
+        val bak = File(dir, "plugin.js.bak")
+        if (!bak.isFile) return """{"ok":false,"error":"暂无历史备份"}"""
+        File(dir, "plugin.js").writeText(bak.readText(Charsets.UTF_8), Charsets.UTF_8)
+        bak.delete()
+        return JSONObject().put("ok", true).put("id", id).put("restoredSnapshot", "latest").put("remainingBackups", 0).toString()
+    }
+
+    @Synchronized
+    fun pluginDelete(id: String): String {
+        if (id.startsWith("core-")) return """{"ok":false,"error":"核心内置插件受保护"}"""
+        val dir = File(pluginsDir(), id)
+        if (!dir.exists()) return """{"ok":false,"error":"插件不存在"}"""
+        dir.deleteRecursively()
+        return JSONObject().put("ok", true).put("id", id).toString()
     }
 
     fun checkDomain(pluginId: String, domain: String): String {

@@ -52,6 +52,9 @@ class MainActivity : Activity(), HostEventEmitter {
 
         fun hasActiveInstance(): Boolean = activeRef?.get() != null
 
+        /** 获取当前前台活跃的 [MainActivity] 引用（供 `RoleManager.ROLE_HOME` 默认桌面授权弹窗发起 `startActivityForResult`）。 */
+        fun getActiveActivity(): Activity? = activeRef?.get()
+
         fun isRealBydHardwareActive(): Boolean =
             activeRef?.get()?.bydRawBridge?.operatingMode == BridgeOperatingMode.BYD_HARDWARE_REFLECTION
 

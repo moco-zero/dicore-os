@@ -130,7 +130,7 @@ class CarDashboardWebView(
                 return@post
             }
             evaluateJavascript(
-                "(function(){ return window.__carosHotReload ? JSON.stringify(window.__carosHotReload($quotedId)) : '{\"ok\":true}'; })()"
+                "window.__carosHotReload ? window.__carosHotReload($quotedId) : {\"ok\":true,\"id\":$quotedId}"
             ) { rawEval ->
                 val clean = unquoteEvaluateResult(rawEval)
                 onComplete(clean.ifBlank { """{"ok":true,"id":$quotedId}""" })
