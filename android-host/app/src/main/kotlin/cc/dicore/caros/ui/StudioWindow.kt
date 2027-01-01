@@ -255,9 +255,14 @@ class StudioWindow(
         }
     }
 
+    /** 仅供 L3 单元测试监听 `StudioBridge` 向前端推送的 `window.receive(type, data)` 事件载荷。 */
+    @Volatile
+    internal var studioJsObserverForTest: ((String, String) -> Unit)? = null
+
     /** 向 `core-studio.js` 推送 `window.receive(type, data)` 回调。 */
     fun sendToStudioJs(type: String, payloadJson: String) {
         val safeJson = payloadJson.trim().ifEmpty { "{}" }
+        studioJsObserverForTest?.invoke(type, safeJson)
         val quotedType = JSONObject.quote(type)
         runOnMain {
             studioWebView?.evaluateJavascript(
@@ -373,6 +378,11 @@ class StudioWindow(
         fun configure(url: String?, model: String?, privileged: Boolean): String =
             RustCoreBridge.studioConfigure(url.orEmpty(), model.orEmpty(), privileged)
 
+        /**
+         * Studio AI 辅助生成任务入口（v0.2.x 占位契约，边界登记于 `docs/RISK_AND_TEST_BOUNDARIES.md` P3-2）：
+         * 当前版本校验 Studio 独立凭据合法性并返回确定性就绪回执（标注 `placeholder = true`），
+         * 尚未接入多轮自主工具调用改码循环；手工源码编辑、乐观锁保存、8 快照回滚与模型同源探测均已全量实装。
+         */
         @JavascriptInterface
         fun run(id: String?, text: String?, @Suppress("UNUSED_PARAMETER") history: String?) {
             val reqId = id.orEmpty().ifEmpty { "studio_${System.currentTimeMillis()}" }
@@ -389,7 +399,11 @@ class StudioWindow(
                 if (!activeTaskCancelled) {
                     sendToStudioJs(
                         "studio.done",
-                        JSONObject().put("reqId", reqId).put("text", "已就绪：${text.orEmpty().take(80)}").toString()
+                        JSONObject()
+                            .put("reqId", reqId)
+                            .put("placeholder", true)
+                            .put("text", "已就绪：${text.orEmpty().take(80)}")
+                            .toString()
                     )
                 }
             }

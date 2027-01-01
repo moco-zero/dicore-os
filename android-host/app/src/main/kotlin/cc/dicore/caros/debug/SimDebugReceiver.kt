@@ -11,21 +11,42 @@ import cc.dicore.caros.ffi.RustCoreBridge
 /**
  * ADB 仿真车况广播注入入口（供电脑端 1920x1080@280dpi 车机模拟器实时驱动桌面卡片与联动）。
  *
- * 严格遵循《DiCore 架构与测试总纲 v2.0》三.5 安全与兼容规范：
- * 1. 同时监听 `cc.dicore.caros.SIM_STATE` 与向后兼容的 `com.xiaodi.caros.SIM_STATE`；
- * 2. 仅接受 `UID 2000`（ADB Shell）或应用自身进程 UID 调用；当真车 `bydSdkAvailable == true` 时自动忽略；
- * 3. 支持 `--ez reset true`、`--es state '{"speed":68,"gear":"D","soc":82}'`、`--es key <field> --es value <val>`，
- *    经 JNI 更新 Rust `SimCar`（原子持久化 `files/sim_car.json`）并实时向前端 WebView 推送 `car.telemetry` 事件。
+ * 安全防护架构与异步广播测试边界（详见 `docs/RISK_AND_TEST_BOUNDARIES.md` P3-1）：
+ * 1. **系统级主防线（Android 7~15 全版本生效）**：在 `AndroidManifest.xml` 显式声明 `android:permission="android.permission.DUMP"`
+ *    （`signature|privileged|development` 级系统权限），由 `ActivityManagerService` 在广播入队阶段硬拦截一切普通第三方应用；
+ *    注意在 Android 7~13 异步广播 `onReceive` 回调期间，`Binder.getCallingUid()` 返回宿主自身 `Process.myUid()` 而非原始发送方 UID；
+ * 2. **运行时纵深校验（API 34+ `getSentFromUid` + 单测可注入 `callingUidProvider`）**：在 Android 14+ (API 34+) 额外通过反射调用
+ *    `BroadcastReceiver.getSentFromUid()` 校验真实异步广播发送方 UID（仅放行 `UID 2000`、`SYSTEM_UID 1000` 或自身 UID）；
+ * 3. **真车硬件硬锁**：当检测到真实比亚迪 `BYDAuto` 总线在线（`bydSdkAvailable == true`）时无条件忽略一切仿真广播。
  */
-class SimDebugReceiver(
-    private val callingUidProvider: () -> Int = { Binder.getCallingUid() },
-    private val isRealCarHardwareProvider: () -> Boolean = { MainActivity.isRealBydHardwareActive() }
+class SimDebugReceiver internal constructor(
+    private val callingUidProvider: () -> Int,
+    private val isRealCarHardwareProvider: () -> Boolean,
+    private val sentFromUidProvider: (BroadcastReceiver) -> Int
 ) : BroadcastReceiver() {
+
+    constructor(
+        callingUidProvider: () -> Int = { Binder.getCallingUid() },
+        isRealCarHardwareProvider: () -> Boolean = { MainActivity.isRealBydHardwareActive() }
+    ) : this(
+        callingUidProvider = callingUidProvider,
+        isRealCarHardwareProvider = isRealCarHardwareProvider,
+        sentFromUidProvider = { receiver -> resolveSentFromUidReflective(receiver) }
+    )
 
     companion object {
         const val ACTION_DICORE_SIM_STATE = "cc.dicore.caros.SIM_STATE"
         const val ACTION_LEGACY_XIAODI_SIM_STATE = "com.xiaodi.caros.SIM_STATE"
         const val ADB_SHELL_UID = 2000
+
+        /** Android 14+ (API 34+) 反射读取异步广播真实发送方 UID；低版本系统不支持时返回 `-1` 交由 Manifest `DUMP` 权限兜底。 */
+        internal fun resolveSentFromUidReflective(receiver: BroadcastReceiver): Int = runCatching {
+            val m = BroadcastReceiver::class.java.getMethod("getSentFromUid")
+            (m.invoke(receiver) as? Int) ?: -1
+        }.getOrDefault(-1)
+
+        internal fun isTrustedSenderUid(uid: Int): Boolean =
+            uid == Process.myUid() || uid == ADB_SHELL_UID || uid == Process.SYSTEM_UID
     }
 
     override fun onReceive(context: Context?, intent: Intent?) {
@@ -33,9 +54,13 @@ class SimDebugReceiver(
         val act = ev.action ?: return
         if (act != ACTION_DICORE_SIM_STATE && act != ACTION_LEGACY_XIAODI_SIM_STATE) return
 
-        // 1. UID 安全门禁：仅允许应用自身进程或 ADB Shell (UID 2000) 调用
+        // 1. UID 安全门禁：校验 Binder 调用方 UID 及 Android 14+ 真实异步广播发送方 sentFromUid（若可用）
         val callerUid = callingUidProvider()
-        if (callerUid != Process.myUid() && callerUid != ADB_SHELL_UID) {
+        if (!isTrustedSenderUid(callerUid)) {
+            return
+        }
+        val sentUid = sentFromUidProvider(this)
+        if (sentUid > 0 && !isTrustedSenderUid(sentUid)) {
             return
         }
 
