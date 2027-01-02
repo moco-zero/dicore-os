@@ -36,9 +36,18 @@ import zipfile
 from dataclasses import dataclass
 
 EXPECTED_PACKAGE = "cc.dicore.caros"
-EXPECTED_VERSION_CODE = "206"
-EXPECTED_VERSION_NAME = "0.2.6"
 EXPECTED_TARGET_SDK = "30"
+
+
+def resolve_expected_version_from_gradle(repo_root: pathlib.Path) -> tuple[str, str]:
+    """从 android-host/app/build.gradle.kts 动态解析当前 versionCode 与 versionName，消除版本硬编码。"""
+    gradle_path = repo_root / "android-host" / "app" / "build.gradle.kts"
+    gradle_text = gradle_path.read_text(encoding="utf-8")
+    code_match = re.search(r"versionCode\s*=\s*(\d+)", gradle_text)
+    name_match = re.search(r'versionName\s*=\s*"([^"]+)"', gradle_text)
+    if not code_match or not name_match:
+        raise RuntimeError(f"无法从 {gradle_path} 动态解析 versionCode / versionName")
+    return code_match.group(1), name_match.group(1)
 
 HOME_CATEGORY = "android.intent.category.HOME"
 HOME_ONLY_CATEGORY = "android.intent.category.HOME_ONLY"
@@ -508,6 +517,8 @@ def audit_single_apk(
     forbid_home_category: bool,
     aapt2: str,
     apksigner: str,
+    expected_version_code: str,
+    expected_version_name: str,
 ) -> ApkAuditMetrics:
     """对单个签名 APK 执行二进制清单、签名证书、双 ABI 16KB 对齐、前端资源与体积全项硬审计。"""
     apk_name = apk_path.name
@@ -522,8 +533,10 @@ def audit_single_apk(
     )
     if f"package: name='{EXPECTED_PACKAGE}'" not in badging:
         raise RuntimeError(f"[{apk_name}] 包名不匹配，期望 {EXPECTED_PACKAGE}")
-    if f"versionCode='{EXPECTED_VERSION_CODE}'" not in badging or f"versionName='{EXPECTED_VERSION_NAME}'" not in badging:
-        raise RuntimeError(f"[{apk_name}] 版本号不匹配，期望 {EXPECTED_VERSION_NAME} ({EXPECTED_VERSION_CODE})")
+    if f"versionCode='{expected_version_code}'" not in badging or f"versionName='{expected_version_name}'" not in badging:
+        raise RuntimeError(
+            f"[{apk_name}] 版本号不匹配，期望 {expected_version_name} ({expected_version_code})"
+        )
     if f"targetSdkVersion:'{EXPECTED_TARGET_SDK}'" not in badging:
         raise RuntimeError(f"[{apk_name}] targetSdkVersion 必须为 {EXPECTED_TARGET_SDK} 以适配 DiLink 4.0 Android 10！")
 
@@ -711,11 +724,18 @@ def main() -> int:
     dist_dir.mkdir(parents=True, exist_ok=True)
 
     try:
+        expected_version_code, expected_version_name = resolve_expected_version_from_gradle(
+            repo_root
+        )
         src_direct = locate_flavor_apk(apk_outputs_root, "bydDirect")
         src_standard = locate_flavor_apk(apk_outputs_root, "standardLauncher")
 
-        direct_apk = dist_dir / f"cc.dicore.caros-v{EXPECTED_VERSION_NAME}-byd-direct-release.apk"
-        standard_apk = dist_dir / f"cc.dicore.caros-v{EXPECTED_VERSION_NAME}-standard-launcher-release.apk"
+        # 清理 dist/ 目录内任何历史版本旧 APK，确保流水线通配符仅上传当前版本双包
+        for stale_apk in dist_dir.glob("cc.dicore.caros-*.apk"):
+            stale_apk.unlink()
+
+        direct_apk = dist_dir / f"cc.dicore.caros-v{expected_version_name}-byd-direct-release.apk"
+        standard_apk = dist_dir / f"cc.dicore.caros-v{expected_version_name}-standard-launcher-release.apk"
         shutil.copy2(src_direct, direct_apk)
         shutil.copy2(src_standard, standard_apk)
 
@@ -728,6 +748,8 @@ def main() -> int:
             forbid_home_category=True,
             aapt2=aapt2,
             apksigner=apksigner,
+            expected_version_code=expected_version_code,
+            expected_version_name=expected_version_name,
         )
         m_std = audit_single_apk(
             apk_path=standard_apk,
@@ -735,6 +757,8 @@ def main() -> int:
             forbid_home_category=False,
             aapt2=aapt2,
             apksigner=apksigner,
+            expected_version_code=expected_version_code,
+            expected_version_name=expected_version_name,
         )
 
         if m_direct.cert_sha256 != m_std.cert_sha256:
@@ -758,7 +782,7 @@ def main() -> int:
     direct_mb = m_direct.apk_bytes / (1024 * 1024)
     std_mb = m_std.apk_bytes / (1024 * 1024)
     print(
-        f"::notice title=DiCore v{EXPECTED_VERSION_NAME} Dual APK L4 Audit Passed::"
+        f"::notice title=DiCore v{expected_version_name} Dual APK L4 Audit Passed::"
         f"bydDirect={m_direct.apk_name} ({direct_mb:.2f}MB, {m_direct.apk_bytes}B, HOME={m_direct.has_home_category}/{m_direct.has_home_only_category}, bydPerms={m_direct.byd_perm_count}, dexInitComponents={m_direct.manifest_component_count}/{m_direct.manifest_component_count}, arm64={m_direct.arm64_size}B/align={m_direct.arm64_align}, armv7={m_std.armv7_size}B, sha256={m_direct.sha256_hex}) | "
         f"standardLauncher={m_std.apk_name} ({std_mb:.2f}MB, {m_std.apk_bytes}B, HOME={m_std.has_home_category}/{m_std.has_home_only_category}, dexInitComponents={m_std.manifest_component_count}/{m_std.manifest_component_count}, sha256={m_std.sha256_hex}) | "
         f"certSha256={m_direct.cert_sha256}",
@@ -767,12 +791,12 @@ def main() -> int:
 
     report_md = "\n".join(
         [
-            f"## DiCore (迪核 CarOS Release v{EXPECTED_VERSION_NAME}) 双 Flavor L4 APK 产物静态审计报告",
+            f"## DiCore (迪核 CarOS Release v{expected_version_name}) 双 Flavor L4 APK 产物静态审计报告",
             "",
             "| 审计维度 | `byd-direct` (宋PLUS DM-i 免拦截直装版) | `standard-launcher` (标准桌面版) | 红线门禁 | 状态 |",
             "| :--- | :--- | :--- | :--- | :--- |",
             f"| 产物文件名 | `{m_direct.apk_name}` | `{m_std.apk_name}` | 双包齐备 | PASS |",
-            f"| 包名 / 版本 / TargetSDK | `{EXPECTED_PACKAGE}` / `v{EXPECTED_VERSION_NAME} ({EXPECTED_VERSION_CODE})` / `SDK {EXPECTED_TARGET_SDK}` | `{EXPECTED_PACKAGE}` / `v{EXPECTED_VERSION_NAME} ({EXPECTED_VERSION_CODE})` / `SDK {EXPECTED_TARGET_SDK}` | `targetSdk=30` | PASS |",
+            f"| 包名 / 版本 / TargetSDK | `{EXPECTED_PACKAGE}` / `v{expected_version_name} ({expected_version_code})` / `SDK {EXPECTED_TARGET_SDK}` | `{EXPECTED_PACKAGE}` / `v{expected_version_name} ({expected_version_code})` / `SDK {EXPECTED_TARGET_SDK}` | `targetSdk=30` | PASS |",
             f"| 二进制 Manifest `HOME` / `HOME_ONLY` | `HOME={m_direct.has_home_category}`, `HOME_ONLY={m_direct.has_home_only_category}` (**0 残留**) | `HOME={m_std.has_home_category}`, `HOME_ONLY={m_std.has_home_only_category}` (**完整保留**) | 直装零 HOME / 标准含 HOME | PASS |",
             f"| Release DEX 四大组件 `<init>()V` | `{m_direct.manifest_component_count}/{m_direct.manifest_component_count}` 组件均含 `public <init>()V` | `{m_std.manifest_component_count}/{m_std.manifest_component_count}` 组件均含 `public <init>()V` | 100% 具备 `public <init>()V` | PASS |",
             f"| 比亚迪 `BYDAUTO_*` 权限数 | `{m_direct.byd_perm_count}` 项 | `{m_std.byd_perm_count}` 项 | `>= 46` 项 | PASS |",
