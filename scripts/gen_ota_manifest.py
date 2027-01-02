@@ -171,19 +171,31 @@ def find_optional_sdk_tool(tool_name: str) -> str | None:
 
 
 def extract_apk_cert_sha256(apksigner: str, apk_path: pathlib.Path) -> str:
-    """调用 apksigner verify --print-certs 提取签名证书 SHA-256 指纹。"""
+    """调用 apksigner verify --print-certs 提取签名证书 64 位小写 SHA-256 指纹（兼容带冒号与无冒号格式）。"""
     proc = subprocess.run(
         [apksigner, "verify", "--verbose", "--print-certs", str(apk_path)],
         capture_output=True,
         encoding="utf-8",
         errors="replace",
     )
+    combined_out = f"{proc.stdout}\n{proc.stderr}"
     if proc.returncode != 0:
-        raise RuntimeError(f"[{apk_path.name}] apksigner 签名验证失败:\n{proc.stdout}\n{proc.stderr}")
-    match = re.search(r"Signer #1 certificate SHA-256 digest:\s*([0-9a-fA-F]{64})", proc.stdout)
+        raise RuntimeError(f"[{apk_path.name}] apksigner 签名验证失败:\n{combined_out}")
+    match = re.search(
+        r"certificate SHA-256 digest:\s*([0-9a-fA-F:]+)",
+        combined_out,
+        re.IGNORECASE,
+    )
     if not match:
-        raise RuntimeError(f"[{apk_path.name}] 未能从 apksigner 输出提取证书 SHA-256 指纹")
-    return match.group(1).lower()
+        raise RuntimeError(
+            f"[{apk_path.name}] 未能从 apksigner 输出提取证书 SHA-256 指纹:\n{combined_out}"
+        )
+    cert_hex = match.group(1).replace(":", "").strip().lower()
+    if len(cert_hex) != 64:
+        raise RuntimeError(
+            f"[{apk_path.name}] 提取到的证书 SHA-256 指纹长度异常 ({len(cert_hex)}): {cert_hex}"
+        )
+    return cert_hex
 
 
 def verify_same_cert_and_manifest_against_baseline(
