@@ -25,8 +25,8 @@ pub use lrc_parser::{
 };
 pub use rule::AutomationConfig;
 pub use steering_keys::{
-    resolve_bound_action, resolve_byd_steering_key, SteeringKeyMatch, SteeringKeySlot,
-    BYD_VOLUME_ROLLER_PRESS_KEYCODE, DEFAULT_BYD_VOICE_KEYCODE, STEERING_DOUBLE_CLICK_MS,
-    STEERING_LONG_PRESS_MS,
+    has_any_bound_action, resolve_bound_action, resolve_byd_steering_key, SteeringKeyMatch,
+    SteeringKeySlot, BYD_VOLUME_ROLLER_PRESS_KEYCODE, DEFAULT_BYD_VOICE_KEYCODE,
+    STEERING_DOUBLE_CLICK_MS, STEERING_LONG_PRESS_MS,
 };
 pub use turn_signal::TurnSignalBlindSpotFsm;

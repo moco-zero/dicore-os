@@ -16,6 +16,7 @@ import cc.dicore.caros.bridge.PluginAssetUnpacker
 import cc.dicore.caros.ffi.RustCoreBridge
 import cc.dicore.caros.pip.PipDisplayHost
 import cc.dicore.caros.service.BootFlagStore
+import cc.dicore.caros.service.CarAccessibilityService
 import cc.dicore.caros.shizuku.ShizukuPrivilegeClient
 import cc.dicore.caros.shizuku.Uid2000PrivilegeEngine
 import org.json.JSONObject
@@ -671,6 +672,9 @@ class LanCompanionServer(
                 "nav.intercept_oem_home",
                 kvObj.optString("nav.intercept_oem_home", "false")
             )
+        }
+        if (kvObj.has("keys.master_enabled")) {
+            CarAccessibilityService.refreshKeyEventFilterPolicy()
         }
         val importedKv = kvRes.optInt("importedCount", 0)
         emitter.showToast("📱 已从手机备份恢复桌面配置与报表 ($importedKv 项)")

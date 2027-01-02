@@ -3,6 +3,7 @@ package cc.dicore.caros.bridge
 import android.content.Context
 import cc.dicore.caros.ffi.RustCoreBridge
 import cc.dicore.caros.service.BootFlagStore
+import cc.dicore.caros.service.CarAccessibilityService
 import org.json.JSONObject
 
 /**
@@ -192,7 +193,9 @@ internal object BridgeAccessGuard {
         val valStr = rawValue.orEmpty()
         RustCoreBridge.setKv(key, valStr)
         BootFlagStore.syncFromKvWrite(context, key, valStr)
-        if (key == "ui.force_land") {
+        if (key == "keys.master_enabled") {
+            CarAccessibilityService.refreshKeyEventFilterPolicy()
+        } else if (key == "ui.force_land") {
             emitter.performSystemNav("orientation")
         } else if (key == "overlay.global_capsule") {
             emitter.performSystemNav("sync_capsule")

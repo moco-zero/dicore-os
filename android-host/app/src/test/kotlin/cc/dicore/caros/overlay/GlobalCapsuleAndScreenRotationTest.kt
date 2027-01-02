@@ -1,5 +1,6 @@
 package cc.dicore.caros.overlay
 
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.ApplicationInfo
@@ -180,21 +181,91 @@ class GlobalCapsuleAndScreenRotationTest {
             var fakeClock = 5_000L
             CarAccessibilityService.clockMsProvider = { fakeClock }
 
-            // 1. 方控旋转键（keyCode=305，默认 singleRotate=none）一键翻转横竖屏
+            // 1. 出厂默认 keys.master_enabled="false"：连接无障碍服务后严禁挂载 FLAG_REQUEST_FILTER_KEY_EVENTS，所有按键直通原车系统
+            assertEquals("false", RustCoreBridge.getKv("keys.master_enabled", "true"))
+            assertFalse("默认关闭总开关时按键过滤激活位必须为 false", accService.isKeyEventFilterFlagActive)
+            assertEquals(
+                "默认关闭总开关时 serviceInfo.flags 严禁包含 FLAG_REQUEST_FILTER_KEY_EVENTS",
+                0,
+                accService.currentAppliedServiceInfoFlags() and AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS
+            )
+            assertFalse(accService.onKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, 288)))
+            assertFalse(accService.onKeyEvent(KeyEvent(KeyEvent.ACTION_UP, 288)))
+            assertFalse(accService.onKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, 305)))
+            assertFalse(accService.onKeyEvent(KeyEvent(KeyEvent.ACTION_UP, 305)))
             assertFalse(ScreenRotationCoordinator.isCurrentlyPortrait(app))
-            accService.onKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, 305))
+
+            // 2. 15 秒按键学习态动态按需挂载 FLAG_REQUEST_FILTER_KEY_EVENTS，捕获一次按键后立即自动卸下该 Flag
+            CarAccessibilityService.setLearningActive(true)
+            assertTrue(accService.isKeyEventFilterFlagActive)
+            assertTrue(
+                "进入 15 秒按键学习态时必须动态开启 FLAG_REQUEST_FILTER_KEY_EVENTS",
+                (accService.currentAppliedServiceInfoFlags() and AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS) != 0
+            )
+            assertTrue("学习态下首次 ACTION_DOWN 应成功捕获键码", accService.onKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, 294)))
+            assertFalse("捕获完成后且总开关关闭时必须立即卸下按键过滤 Flag", accService.isKeyEventFilterFlagActive)
+            assertEquals(
+                0,
+                accService.currentAppliedServiceInfoFlags() and AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS
+            )
+
+            // 3. 开启 keys.master_enabled="true"，但所有槽位均处于默认未绑定 ("none") 状态：
+            //    动态挂载 FLAG_REQUEST_FILTER_KEY_EVENTS，且宋PLUS DM-i 的 288/305/304/311/294/300 在 ACTION_DOWN 与 ACTION_UP 均 100% return false 交回原车！
+            RustCoreBridge.setKv("keys.master_enabled", "true")
+            CarAccessibilityService.refreshKeyEventFilterPolicy()
+            assertTrue(accService.isKeyEventFilterFlagActive)
+            assertTrue(
+                (accService.currentAppliedServiceInfoFlags() and AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS) != 0
+            )
+            for (unboundCode in listOf(288, 305, 304, 311, 294, 300, 293)) {
+                assertFalse(
+                    "未绑定自定义动作时键码 [$unboundCode] ACTION_DOWN 必须立即 return false 原样放行给原车系统",
+                    accService.onKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, unboundCode))
+                )
+                assertFalse(
+                    "未绑定自定义动作时键码 [$unboundCode] ACTION_UP 必须立即 return false 原样放行给原车系统",
+                    accService.onKeyEvent(KeyEvent(KeyEvent.ACTION_UP, unboundCode))
+                )
+            }
+            assertFalse("未绑定 singleRotate 时严禁擅自翻转屏幕或吞掉 288/305 按键", ScreenRotationCoordinator.isCurrentlyPortrait(app))
+
+            // 4. 显式将 singleRotate 绑定为 rotate_screen、singleRm (294) 绑定为 music_play_pause：
+            //    已绑定的 288/305 (Rotate) 与 294 (Rm) 正常拦截执行；未绑定的 304 (原车语音) 与 311 (电话) 及硬排除音量键 291/292/24/25 依然 100% return false！
+            RustCoreBridge.setKv(
+                "keys.bindings",
+                """{"singleRotate":"rotate_screen","singleRm":"music_play_pause","singleVoice":"none"}"""
+            )
+            assertTrue(accService.onKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, 288)))
             fakeClock += 80L
-            accService.onKeyEvent(KeyEvent(KeyEvent.ACTION_UP, 305))
-            assertTrue("按下方向盘旋转键应将 15.6 寸屏切换为竖屏", ScreenRotationCoordinator.isCurrentlyPortrait(app))
+            assertTrue(accService.onKeyEvent(KeyEvent(KeyEvent.ACTION_UP, 288)))
+            assertTrue("显式绑定 singleRotate=rotate_screen 后按宋PLUS 288 旋转键应切换为竖屏", ScreenRotationCoordinator.isCurrentlyPortrait(app))
             assertEquals("portrait", ScreenRotationCoordinator.lastExecutedOrientation)
 
-            // 再次按下旋转键回正横屏
+            // 再次按下 305 旋转键回正横屏
             fakeClock += 200L
-            accService.onKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, 305))
+            assertTrue(accService.onKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, 305)))
             fakeClock += 80L
-            accService.onKeyEvent(KeyEvent(KeyEvent.ACTION_UP, 305))
+            assertTrue(accService.onKeyEvent(KeyEvent(KeyEvent.ACTION_UP, 305)))
             assertFalse("再次按方向盘旋转键应切回横屏", ScreenRotationCoordinator.isCurrentlyPortrait(app))
             assertEquals("landscape", ScreenRotationCoordinator.lastExecutedOrientation)
+
+            assertTrue("已绑定的 294 (Rm 右侧 * 键) 应正常响应拦截", accService.onKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, 294)))
+            assertTrue(accService.onKeyEvent(KeyEvent(KeyEvent.ACTION_UP, 294)))
+            for (stillNativeCode in listOf(304, 311, 291, 292, 24, 25, 26, 3, 4)) {
+                assertFalse(
+                    "未绑定的原车语音/电话键及硬排除系统键 [$stillNativeCode] 必须 100% return false 放行",
+                    accService.onKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, stillNativeCode))
+                )
+                assertFalse(accService.onKeyEvent(KeyEvent(KeyEvent.ACTION_UP, stillNativeCode)))
+            }
+
+            // 关闭总开关后立即动态卸下 FLAG_REQUEST_FILTER_KEY_EVENTS
+            RustCoreBridge.setKv("keys.master_enabled", "false")
+            CarAccessibilityService.refreshKeyEventFilterPolicy()
+            assertEquals(
+                0,
+                accService.currentAppliedServiceInfoFlags() and AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS
+            )
 
             // 2. 开启 ui.auto_rotate_portrait_apps=true：进入竖屏应用自动切竖屏，返回迪核桌面自动回正横屏
             RustCoreBridge.setKv("ui.auto_rotate_portrait_apps", "true")

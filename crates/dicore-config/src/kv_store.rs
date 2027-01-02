@@ -31,7 +31,7 @@ const BUILTIN_KV_DEFAULTS: &[(&str, &str)] = &[
     ("car.support_heat", "true"),
     ("car.show_tyre", "true"),
     ("weather.city", "西安"),
-    ("keys.master_enabled", "true"),
+    ("keys.master_enabled", "false"),
     ("keys.vol_click_play", "true"),
     ("linkage.wiper_mirror", "true"),
     ("linkage.seasonal_seat_auto", "false"),

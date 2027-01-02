@@ -1,4 +1,4 @@
-//! 对齐原版 `CarAccessibilityService` 的比亚迪方向盘实体按键（`0x130`/`0x125` 等）槽位识别与重映射引擎。
+//! 对齐前端 `core-settings-studio/plugin.js` 的比亚迪宋PLUS DM-i 方向盘实体按键槽位识别、绑定检查与重映射引擎。
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -15,7 +15,7 @@ pub const STEERING_DOUBLE_CLICK_MS: u64 = 360;
 /// 比亚迪方向盘 9 大标准功能键槽位枚举（与 `core-steering-keys` / `core-settings-studio` 完全一致）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SteeringKeySlot {
-    /// 屏幕旋转键（`305` / 长按专码 `306`）。
+    /// 屏幕旋转键（`288`、`305` / 长按专码 `306`）。
     Rotate,
     /// MODE 模式切换键（`289`）。
     Mode,
@@ -27,11 +27,11 @@ pub enum SteeringKeySlot {
     Voice,
     /// 蓝牙/车载电话键（`311`、`313`、`5`）。
     Phone,
-    /// 自定义空白键（`294`=`0x126`、`300` / 长按专码 `301`）。
+    /// 自定义空白键（`300` / 长按专码 `301`）。
     Blank,
     /// 右侧音量滚轮中键按压（`293`=`0x125`、`317`、`164`、`85`）。
     Center,
-    /// 右侧星号 `*` 自定义键（`351`、`502` / 长按专码 `503`）。
+    /// 右侧星号 `*` 自定义键（`294`=`0x126`、`351`、`502` / 长按专码 `503`）。
     Rm,
 }
 
@@ -62,15 +62,19 @@ pub struct SteeringKeyMatch {
     pub dedicated_long_press: bool,
 }
 
-/// 将 Android/DiLink 硬件 `keyCode` 解析为方向盘槽位（自动排除音量上下滚轮 `291/292`、360 全景键 `288` 与电源/返回键）。
+/// 将 Android/DiLink 硬件 `keyCode` 解析为方向盘槽位：
+/// - 音量滚轮上下 `291/292`、系统音量 `24/25`、电源 `26`、系统导航 `3/4` 保持硬排除 `return None`；
+/// - `288` 对齐前端 `core-settings-studio/plugin.js` 映射为 `Rotate` 旋转屏键；
+/// - `294` 对齐前端 `core-settings-studio/plugin.js` 映射为 `Rm` 右侧 `*` 自定义键；
+/// - 配合 `has_any_bound_action` 未绑定必 `return false` 放行机制，确保 360 全景影像键、原车语音键、电话键、旋转键在未绑定自定义动作时 100% 原生可用。
 pub fn resolve_byd_steering_key(
     key_code: i32,
     custom_voice_code: i32,
     custom_phone_code: i32,
     custom_rotate_code: i32,
 ) -> Option<SteeringKeyMatch> {
-    // 严格放行系统底层音量增减、原车 360 物理键、电源键与系统导航键，绝不劫持误伤
-    if matches!(key_code, 291 | 292 | 288 | 26 | 24 | 25 | 4 | 3) {
+    // 硬排除音量滚轮上下 291/292、系统音量 24/25、电源键 26 与系统导航键 3/4，任何情况下绝不拦截
+    if matches!(key_code, 291 | 292 | 26 | 24 | 25 | 4 | 3) {
         return None;
     }
 
@@ -120,8 +124,8 @@ pub fn resolve_byd_steering_key(
             slot: SteeringKeySlot::Rm,
             dedicated_long_press: true,
         }),
-        // 常规短按扫描码
-        305 => Some(SteeringKeyMatch {
+        // 常规短按扫描码（对齐 core-settings-studio/plugin.js：288 -> Rotate，294 -> Rm）
+        288 | 305 => Some(SteeringKeyMatch {
             slot: SteeringKeySlot::Rotate,
             dedicated_long_press: false,
         }),
@@ -145,7 +149,7 @@ pub fn resolve_byd_steering_key(
             slot: SteeringKeySlot::Phone,
             dedicated_long_press: false,
         }),
-        294 | 300 => Some(SteeringKeyMatch {
+        300 => Some(SteeringKeyMatch {
             slot: SteeringKeySlot::Blank,
             dedicated_long_press: false,
         }),
@@ -153,7 +157,7 @@ pub fn resolve_byd_steering_key(
             slot: SteeringKeySlot::Center,
             dedicated_long_press: false,
         }),
-        351 | 502 => Some(SteeringKeyMatch {
+        294 | 351 | 502 => Some(SteeringKeyMatch {
             slot: SteeringKeySlot::Rm,
             dedicated_long_press: false,
         }),
@@ -179,6 +183,23 @@ pub fn resolve_bound_action(
         .map(str::trim)
         .filter(|s| !s.is_empty() && *s != "none")
         .map(ToString::to_string)
+}
+
+/// 判断指定槽位在 `keys.bindings` 中是否至少绑定了一项非 `"none"` 的自定义动作：
+/// - 对 `dedicated_long_press == true` 的专用长按扫描码：检查 `long<Slot>` 是否非 `"none"`；
+/// - 对普通扫描码：检查 `single<Slot>`、`double<Slot>`、`long<Slot>` 是否至少有一项绑定了非 `"none"` 动作。
+pub fn has_any_bound_action(
+    bindings_json: &str,
+    slot: SteeringKeySlot,
+    dedicated_long_press: bool,
+) -> bool {
+    if dedicated_long_press {
+        resolve_bound_action(bindings_json, slot, "long").is_some()
+    } else {
+        ["single", "double", "long"]
+            .iter()
+            .any(|g| resolve_bound_action(bindings_json, slot, g).is_some())
+    }
 }
 
 #[cfg(test)]

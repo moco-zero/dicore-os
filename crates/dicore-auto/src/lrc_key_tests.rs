@@ -1,10 +1,10 @@
-//! L1 单元测试：LRC 逐行歌词时间轴解析、`+150ms` 前瞻窗口与方向盘 `0x130`/`0x125` 实体键映射。
+//! L1 单元测试：LRC 逐行歌词时间轴解析、`+150ms` 前瞻窗口与宋PLUS DM-i 方向盘实体键映射及未绑定放行判定。
 
 use crate::lrc_parser::{
     clean_track_title, compute_playback_position_ms, lyric_window_at, parse_lrc,
 };
 use crate::steering_keys::{
-    resolve_bound_action, resolve_byd_steering_key, SteeringKeySlot,
+    has_any_bound_action, resolve_bound_action, resolve_byd_steering_key, SteeringKeySlot,
     BYD_VOLUME_ROLLER_PRESS_KEYCODE, DEFAULT_BYD_VOICE_KEYCODE,
 };
 
@@ -38,8 +38,8 @@ fn test_l1_lrc_parser_multi_tags_offset_karaoke_and_150ms_lookahead() {
 }
 
 #[test]
-fn test_l1_byd_steering_wheel_key_slots_and_exclusions() {
-    // 0x130 (304) -> Voice, 0x125 (293) -> Center, 312 -> Voice 专用长按
+fn test_l1_byd_song_plus_steering_wheel_key_slots_exclusions_and_bound_action_guard() {
+    // 1. 0x130 (304) -> Voice, 0x125 (293) -> Center, 312 -> Voice 专用长按
     let voice = resolve_byd_steering_key(DEFAULT_BYD_VOICE_KEYCODE, 0, 0, 0);
     assert_eq!(
         voice.map(|m| (m.slot, m.dedicated_long_press)),
@@ -58,12 +58,57 @@ fn test_l1_byd_steering_wheel_key_slots_and_exclusions() {
         Some((SteeringKeySlot::Voice, true))
     );
 
-    // 音量增减滚轮 291/292 与 360 全景物理键 288 严禁拦截
-    for excluded in [291, 292, 288, 26, 4, 3] {
-        assert_eq!(resolve_byd_steering_key(excluded, 0, 0, 0), None);
+    // 2. 宋PLUS DM-i 键码校准（对齐 core-settings-studio/plugin.js）：288/305 -> Rotate，294/351/502 -> Rm，300 -> Blank
+    for rot_code in [288, 305] {
+        assert_eq!(
+            resolve_byd_steering_key(rot_code, 0, 0, 0).map(|m| (m.slot, m.dedicated_long_press)),
+            Some((SteeringKeySlot::Rotate, false)),
+            "键码 {rot_code} 必须映射为 Rotate 旋转屏槽位"
+        );
+    }
+    for rm_code in [294, 351, 502] {
+        assert_eq!(
+            resolve_byd_steering_key(rm_code, 0, 0, 0).map(|m| (m.slot, m.dedicated_long_press)),
+            Some((SteeringKeySlot::Rm, false)),
+            "键码 {rm_code} 必须映射为 Rm 右侧 * 自定义键槽位"
+        );
+    }
+    assert_eq!(
+        resolve_byd_steering_key(300, 0, 0, 0).map(|m| (m.slot, m.dedicated_long_press)),
+        Some((SteeringKeySlot::Blank, false))
+    );
+
+    // 3. 音量滚轮上下 291/292、系统音量 24/25、电源 26、系统导航 3/4 严格硬排除 return None（即使误录为自定义键码亦硬排除）
+    for excluded in [291, 292, 24, 25, 26, 4, 3] {
+        assert_eq!(
+            resolve_byd_steering_key(excluded, excluded, excluded, excluded),
+            None,
+            "系统核心键码 {excluded} 必须保持硬排除 None"
+        );
     }
 
-    let bindings = r#"{"singleRotate":"go_home","longCenter":"ac_toggle"}"#;
+    // 4. 验证 has_any_bound_action 未绑定必放行判定
+    let empty_or_none =
+        r#"{"singleRotate":"none","doubleRotate":"","longRotate":"none","singleVoice":"none"}"#;
+    assert!(!has_any_bound_action("{}", SteeringKeySlot::Rotate, false));
+    assert!(!has_any_bound_action(
+        empty_or_none,
+        SteeringKeySlot::Rotate,
+        false
+    ));
+    assert!(!has_any_bound_action(
+        empty_or_none,
+        SteeringKeySlot::Voice,
+        false
+    ));
+    assert!(!has_any_bound_action(
+        empty_or_none,
+        SteeringKeySlot::Rm,
+        false
+    ));
+
+    let bindings =
+        r#"{"singleRotate":"go_home","doubleRm":"music_play_pause","longCenter":"ac_toggle"}"#;
     assert_eq!(
         resolve_bound_action(bindings, SteeringKeySlot::Rotate, "single"),
         Some("go_home".to_string())
@@ -72,4 +117,28 @@ fn test_l1_byd_steering_wheel_key_slots_and_exclusions() {
         resolve_bound_action(bindings, SteeringKeySlot::Center, "long"),
         Some("ac_toggle".to_string())
     );
+    assert!(
+        has_any_bound_action(bindings, SteeringKeySlot::Rotate, false),
+        "singleRotate 已绑定 go_home，普通扫描码应返回 has_any_bound_action=true"
+    );
+    assert!(
+        !has_any_bound_action(bindings, SteeringKeySlot::Rotate, true),
+        "专用长按扫描码 (dedicated_long_press=true) 在 longRotate 未绑定时必须返回 false 原样放行"
+    );
+    assert!(has_any_bound_action(bindings, SteeringKeySlot::Rm, false));
+    assert!(has_any_bound_action(
+        bindings,
+        SteeringKeySlot::Center,
+        false
+    ));
+    assert!(!has_any_bound_action(
+        bindings,
+        SteeringKeySlot::Voice,
+        false
+    ));
+    assert!(!has_any_bound_action(
+        bindings,
+        SteeringKeySlot::Phone,
+        false
+    ));
 }

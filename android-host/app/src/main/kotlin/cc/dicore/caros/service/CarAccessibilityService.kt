@@ -1,10 +1,13 @@
 package cc.dicore.caros.service
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
@@ -19,20 +22,24 @@ import java.util.Locale
 import java.util.concurrent.Executors
 
 /**
- * 比亚迪方向盘实体按键重映射、顶层窗口横竖屏联动与全局最近任务辅助无障碍服务。
+ * 比亚迪方向盘实体按键按需捕获、顶层窗口横竖屏联动与全局最近任务辅助无障碍服务。
  *
- * 核心边界（v0.2.7-sim 回归布丁 UI / 手机桌面纯净体验）：
- * 1. **零原车桌面劫持**：在 [onAccessibilityEvent] 中彻底移除检测到 `com.byd.launcher` 等原车桌面就强拉回迪核的逻辑；
- *    当车主点击「返回原车桌面」或切换到比亚迪原车桌面时，永久安静停留在原车桌面，绝不反跳，随时支持正常使用原车桌面或长按卸载；
- * 2. **方控按键重映射**：通过 [RustCoreBridge.resolveSteeringKey] 调用 `dicore-auto` 解析槽位与绑定动作；
- * 3. **STR 亮屏事件转发**：将动态监听的 `ACTION_SCREEN_ON` 统一交由 [BootReceiver.handleStrScreenOn] 校验（仅 `launcher.boot == true` 且迪核已是系统默认 `HOME` 且车主未停留在原车桌面时唤醒）；
- * 4. **全局最近任务支持**：暴露 [performRecents] 供桌面底部虚拟导航栏调用 `GLOBAL_ACTION_RECENTS`。
+ * 核心安全与原车按键 100% 保护准则（v0.2.7-sim）：
+ * 1. **零原车桌面劫持**：[onAccessibilityEvent] 彻底移除见原车桌面就拉回迪核的逻辑，回原车桌面永久安静停留、随时可卸载；
+ * 2. **动态按需启停 `FLAG_REQUEST_FILTER_KEY_EVENTS`**：`keys.master_enabled` 出厂默认为 `"false"`；
+ *    仅当 `keys.master_enabled == "true"` 或处于 15 秒按键学习态 [isLearningActive] 时才动态挂载按键过滤 Flag，
+ *    默认关闭时系统 `InputDispatcher` 物理按键 100% 绕过无障碍 Binder 零延迟直达原车系统；
+ * 3. **未绑定自定义动作（`none`）必 `return false` 原样放行**：即使开启了 `keys.master_enabled`，只要该按键的 `hasAnyBoundAction == false`，
+ *    在 `ACTION_DOWN` 与 `ACTION_UP` 时均立即 `return false` 交回原车系统，100% 保护宋PLUS DM-i 360 全景影像键、原车语音键、电话键与旋转键。
  */
 class CarAccessibilityService : AccessibilityService() {
 
     companion object {
         /** 标识由方控自定义主页键等显式返回迪核桌面主页视图的 Intent Extra 键名。 */
         const val EXTRA_FROM_HOME_INTERCEPT = "cc.dicore.caros.EXTRA_FROM_HOME_INTERCEPT"
+
+        /** 按键学习窗口最大持续时长（毫秒，15 秒）。 */
+        private const val KEY_LEARNING_WINDOW_MS = 15_000L
 
         @Volatile
         private var learningUntilClockMs: Long = 0L
@@ -65,13 +72,25 @@ class CarAccessibilityService : AccessibilityService() {
         /** 查询当前无障碍服务实例是否已由系统成功绑定连接。 */
         fun isConnected(): Boolean = activeServiceInstance != null
 
-        /** 开启或关闭 15 秒方控按键学习捕获窗口（对应 `CarOSNative.learnButton`）。 */
+        /** 查询方控自定义总开关 `keys.master_enabled` 是否已显式开启（出厂默认严格为 `false`）。 */
+        fun isMasterKeyFilterEnabled(): Boolean {
+            val raw = RustCoreBridge.getKv("keys.master_enabled", "false").trim()
+            return raw.equals("true", ignoreCase = true) || raw == "1"
+        }
+
+        /** 当 `keys.master_enabled` 变更或进入/退出 15 秒学习态时立即动态同步 `FLAG_REQUEST_FILTER_KEY_EVENTS`。 */
+        fun refreshKeyEventFilterPolicy() {
+            activeServiceInstance?.syncKeyEventFilterFlag()
+        }
+
+        /** 开启或关闭 15 秒方控按键学习捕获窗口（对应 `CarOSNative.learnButton`），并实时同步按键过滤 Flag。 */
         fun setLearningActive(start: Boolean) {
             learningUntilClockMs = if (start) {
-                clockMsProvider() + 15_000L
+                clockMsProvider() + KEY_LEARNING_WINDOW_MS
             } else {
                 0L
             }
+            activeServiceInstance?.onLearningWindowUpdated(start)
         }
 
         fun isLearningActive(): Boolean = learningUntilClockMs > 0L && clockMsProvider() < learningUntilClockMs
@@ -152,12 +171,28 @@ class CarAccessibilityService : AccessibilityService() {
             BootFlagStore.resetForTest(activeServiceInstance)
             OemLauncherResolver.resetForTest()
             MainActivity.resetResumedStateForTest()
+            activeServiceInstance?.syncKeyEventFilterFlag()
         }
     }
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val learningExpirySyncRunnable = Runnable {
+        syncKeyEventFilterFlag()
+    }
     private var downTimestampMs: Long = 0L
     private var initialConnectBootHandled: Boolean = false
     private var strScreenOnReceiverRegistered: Boolean = false
+
+    @Volatile
+    internal var isKeyEventFilterFlagActive: Boolean = false
+        private set
+
+    @Volatile
+    private var lastAppliedServiceInfoFlags: Int = AccessibilityServiceInfo.DEFAULT
+
+    /** 返回当前已应用至无障碍服务配置的 `AccessibilityServiceInfo.flags`（兼容真机 Binder 连接与 Robolectric 离线单测）。 */
+    internal fun currentAppliedServiceInfoFlags(): Int =
+        runCatching { serviceInfo?.flags }.getOrNull() ?: lastAppliedServiceInfoFlags
 
     /** 动态接收 `ACTION_SCREEN_ON` 并统一交由 [BootReceiver.handleStrScreenOn] 按严格默认桌面守卫判定。 */
     private val strScreenOnReceiver = object : BroadcastReceiver() {
@@ -170,8 +205,9 @@ class CarAccessibilityService : AccessibilityService() {
     public override fun onServiceConnected() {
         super.onServiceConnected()
         activeServiceInstance = this
+        // 连接瞬间立即按需同步按键拦截 Flag：默认关闭时不挂载 FLAG_REQUEST_FILTER_KEY_EVENTS，让物理键零延迟直通原车系统
+        syncKeyEventFilterFlag()
         registerStrScreenOnReceiverIfNeeded()
-        // 仅当开启了开机自启、当前迪核已是系统默认 HOME 桌面、车主未主动停留在原车桌面且宿主尚未在前台时补偿唤醒一次
         if (!initialConnectBootHandled) {
             initialConnectBootHandled = true
             if (BootFlagStore.isBootAutoLaunchEnabled(this) &&
@@ -185,9 +221,43 @@ class CarAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacks(learningExpirySyncRunnable)
         unregisterStrScreenOnReceiverIfNeeded()
         if (activeServiceInstance === this) activeServiceInstance = null
         super.onDestroy()
+    }
+
+    private fun onLearningWindowUpdated(started: Boolean) {
+        mainHandler.removeCallbacks(learningExpirySyncRunnable)
+        syncKeyEventFilterFlag()
+        if (started) {
+            mainHandler.postDelayed(learningExpirySyncRunnable, KEY_LEARNING_WINDOW_MS + 50L)
+        }
+    }
+
+    /**
+     * 动态同步 `AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS`：
+     * - 仅当 `keys.master_enabled == "true"` 或处于 15 秒学习态时挂载 `FLAG_REQUEST_FILTER_KEY_EVENTS`；
+     * - 其余时刻立即卸下该 Flag，确保系统 `InputDispatcher` 物理按键事件完全绕过无障碍 Binder 直达原车系统。
+     */
+    internal fun syncKeyEventFilterFlag(): Boolean {
+        val shouldFilterKeys = isMasterKeyFilterEnabled() || isLearningActive()
+        val info = runCatching { serviceInfo }.getOrNull() ?: AccessibilityServiceInfo().apply {
+            eventTypes = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+            feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC
+            flags = AccessibilityServiceInfo.DEFAULT
+            notificationTimeout = 80L
+        }
+        val targetFlags = if (shouldFilterKeys) {
+            info.flags or AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS
+        } else {
+            info.flags and AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS.inv()
+        }
+        info.flags = targetFlags
+        lastAppliedServiceInfoFlags = targetFlags
+        isKeyEventFilterFlagActive = shouldFilterKeys
+        runCatching { serviceInfo = info }
+        return shouldFilterKeys
     }
 
     private fun registerStrScreenOnReceiverIfNeeded() {
@@ -214,7 +284,6 @@ class CarAccessibilityService : AccessibilityService() {
 
         lastWindowPkg = pkg
         if (OemLauncherResolver.isOemLauncherPackage(this, pkg)) {
-            // 车主进入原车桌面（如点击返回原车桌面或选择比亚迪桌面）：安静记录状态并保持在原车桌面，绝不反跳劫持
             BootFlagStore.setUserStayingOnOemHome(this, true)
         } else if (pkg == packageName) {
             BootFlagStore.setUserStayingOnOemHome(this, false)
@@ -228,37 +297,53 @@ class CarAccessibilityService : AccessibilityService() {
         val ke = event ?: return false
         val code = ke.keyCode
 
-        if (isLearningActive() && ke.action == KeyEvent.ACTION_DOWN && ke.repeatCount == 0) {
-            learningUntilClockMs = 0L
-            val payload = JSONObject()
-                .put("keyCode", code)
-                .put("keyName", KeyEvent.keyCodeToString(code))
-                .put("learning", true)
-                .put("longPress", false)
-                .put("holdMs", 0)
-            MainActivity.dispatchGlobalEvent("hardware.key_raw", payload.toString())
-            return true
+        // 1. 15 秒显式按键学习态：捕获单次 ACTION_DOWN 后立即退出学习态并按总开关同步回收按键过滤 Flag
+        if (isLearningActive()) {
+            if (ke.action == KeyEvent.ACTION_DOWN && ke.repeatCount == 0) {
+                learningUntilClockMs = 0L
+                mainHandler.removeCallbacks(learningExpirySyncRunnable)
+                syncKeyEventFilterFlag()
+                val payload = JSONObject()
+                    .put("keyCode", code)
+                    .put("keyName", KeyEvent.keyCodeToString(code))
+                    .put("learning", true)
+                    .put("longPress", false)
+                    .put("holdMs", 0)
+                MainActivity.dispatchGlobalEvent("hardware.key_raw", payload.toString())
+                return true
+            }
+            return false
         }
 
-        if (RustCoreBridge.getKv("keys.master_enabled", "true") == "false") {
-            return super.onKeyEvent(event)
+        // 2. 方控自定义总开关默认关闭 ("false")：立即 return false 原样放行并确保卸下按键过滤 Flag
+        if (!isMasterKeyFilterEnabled()) {
+            if (isKeyEventFilterFlagActive) {
+                syncKeyEventFilterFlag()
+            }
+            return false
         }
 
+        // 3. 解析键码槽位与绑定状态：凡未匹配，或该按键尚未绑定任何非 "none" 自定义动作 (hasAnyBoundAction == false)，
+        //    必须在 ACTION_DOWN 与 ACTION_UP 时立即 return false 交回原车系统，严禁吞掉任何“不自定义（默认）”物理按键！
         val resolved = runCatching {
             JSONObject(RustCoreBridge.resolveSteeringKey(code, "single"))
-        }.getOrNull() ?: return super.onKeyEvent(event)
+        }.getOrNull() ?: return false
         if (!resolved.optBoolean("matched", false)) {
-            return super.onKeyEvent(event)
+            return false
+        }
+        if (!resolved.optBoolean("hasAnyBoundAction", false)) {
+            return false
         }
 
         val slot = resolved.optString("slot", "")
         val dedicatedLp = resolved.optBoolean("dedicatedLongPress", false)
 
-        if (ke.action == KeyEvent.ACTION_DOWN && ke.repeatCount == 0) {
-            downTimestampMs = clockMsProvider()
-            if (dedicatedLp) {
-                dispatchSteeringKey(code, slot, holdMs = 550L, isLong = true)
-                return true
+        if (ke.action == KeyEvent.ACTION_DOWN) {
+            if (ke.repeatCount == 0) {
+                downTimestampMs = clockMsProvider()
+                if (dedicatedLp) {
+                    dispatchSteeringKey(code, slot, holdMs = 550L, isLong = true)
+                }
             }
             return true
         }
@@ -270,7 +355,7 @@ class CarAccessibilityService : AccessibilityService() {
             }
             return true
         }
-        return super.onKeyEvent(event)
+        return false
     }
 
     private fun launchMainActivityFromService(fromHomeIntercept: Boolean) {
@@ -336,21 +421,28 @@ class CarAccessibilityService : AccessibilityService() {
             JSONObject(RustCoreBridge.resolveSteeringKey(keyCode, gesture))
         }.getOrNull()
         val boundAct = resolved?.optString("boundAction", "").orEmpty()
+        val doubleAct = if (!isLong) {
+            runCatching {
+                JSONObject(RustCoreBridge.resolveSteeringKey(keyCode, "double"))
+                    .optString("boundAction", "")
+            }.getOrDefault("")
+        } else {
+            ""
+        }
+
+        // 若该槽位仅绑定了长按动作而短按与双击均为 "none"，短按松手时不得触发前端 plugin.js 的硬编码默认回退动作
+        if (boundAct.isEmpty() && (isLong || doubleAct.isEmpty())) {
+            return
+        }
+
         var handledNative = false
         if (boundAct == "go_home") {
             launchMainActivityFromService(fromHomeIntercept = true)
             MainActivity.dispatchGlobalEvent("nav.home", "{}")
             handledNative = true
-        } else if (boundAct == "rotate_screen" ||
-            (slot == "Rotate" && !isLong && (boundAct.isEmpty() || boundAct == "none"))
-        ) {
+        } else if (boundAct == "rotate_screen") {
             ScreenRotationCoordinator.toggleScreenRotation(this)
             handledNative = true
-        }
-        if (slot == "Voice" && !isLong) {
-            MainActivity.dispatchGlobalEvent("hardware.voice_key", JSONObject().put("keyCode", keyCode).toString())
-        } else if (slot == "Phone" && !isLong) {
-            MainActivity.dispatchGlobalEvent("hardware.phone_key", JSONObject().put("keyCode", keyCode).toString())
         }
         val rawPayload = JSONObject()
             .put("keyCode", keyCode)

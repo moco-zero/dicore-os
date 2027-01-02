@@ -1,6 +1,9 @@
 //! 车况遥测、`SimCar` 仿真、`BYDAutoFeatureIds` 检索、快捷车控与 LRC/方控领域的 JNI 安全出口。
 
-use dicore_auto::{lyric_window_at, parse_lrc, resolve_bound_action, resolve_byd_steering_key};
+use dicore_auto::{
+    has_any_bound_action, lyric_window_at, parse_lrc, resolve_bound_action,
+    resolve_byd_steering_key,
+};
 use dicore_bus::execute_quick_action;
 use dicore_plugin::{is_bundled_core_plugin, CapabilityDomain};
 use dicore_protocol::{
@@ -353,6 +356,8 @@ pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeResolveStee
                 return Ok(json!({ "matched": false }));
             };
             let bindings = rt.kv_store.get_kv("keys.bindings", "{}");
+            let has_any_bound =
+                has_any_bound_action(&bindings, matched.slot, matched.dedicated_long_press);
             let eff_gesture = if matched.dedicated_long_press {
                 "long"
             } else if gest.is_empty() {
@@ -365,6 +370,7 @@ pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeResolveStee
                 "matched": true,
                 "slot": matched.slot.as_str(),
                 "dedicatedLongPress": matched.dedicated_long_press,
+                "hasAnyBoundAction": has_any_bound,
                 "boundAction": bound_action,
             }))
         })

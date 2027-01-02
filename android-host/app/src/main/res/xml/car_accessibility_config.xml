@@ -1,13 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  比亚迪车机方控实体按键捕获与原车主页键无障碍秒级接管配置：
-  仅监听窗口顶层切换事件（typeWindowStateChanged）与物理按键事件（flagRequestFilterKeyEvents），
-  严禁开启 canRetrieveWindowContent，确保 100% 零读屏、零屏幕隐私文本采集。
+  比亚迪车机无障碍辅助配置（v0.2.7-sim 按需物理按键过滤与零隐私采集）：
+  1. 默认仅监听窗口顶层切换事件（typeWindowStateChanged），移除静态常驻的 flagRequestFilterKeyEvents，
+     确保默认关闭方控自定义（keys.master_enabled="false"）时系统 InputDispatcher 物理按键完全绕过无障碍 Binder 零延迟直达原车系统；
+  2. 保留 canRequestFilterKeyEvents="true" 能力声明，仅当车主显式开启 keys.master_enabled="true" 或进入 15 秒按键学习态时，
+     由 CarAccessibilityService 动态挂载 FLAG_REQUEST_FILTER_KEY_EVENTS；
+  3. 严禁开启 canRetrieveWindowContent，确保 100% 零读屏、零屏幕隐私文本采集。
 -->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
     android:accessibilityEventTypes="typeWindowStateChanged"
     android:accessibilityFeedbackType="feedbackGeneric"
-    android:accessibilityFlags="flagDefault|flagRequestFilterKeyEvents"
+    android:accessibilityFlags="flagDefault"
     android:canRequestFilterKeyEvents="true"
     android:canRetrieveWindowContent="false"
     android:description="@string/accessibility_desc"
