@@ -4,6 +4,7 @@ import android.bluetooth.BluetoothAdapter
 import android.content.Context
 import android.net.wifi.WifiManager
 import cc.dicore.caros.ffi.RustCoreBridge
+import cc.dicore.caros.shizuku.Uid2000PrivilegeEngine
 import org.json.JSONObject
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -37,8 +38,13 @@ class BydAutoController(
         featureIds = featureIds,
         autoServiceProvider = autoServiceProvider,
         classResolver = classResolver,
-        localAdbProber = { RustCoreBridge.probeLocalAdb() },
-        localAdbExecutor = { cmd, timeoutMs -> RustCoreBridge.execLocalAdb(cmd, timeoutMs) }
+        localAdbProber = {
+            Uid2000PrivilegeEngine.isUid2000Ready(allowBlockingAdbProbe = true) ||
+                RustCoreBridge.probeLocalAdb()
+        },
+        localAdbExecutor = { cmd, timeoutMs ->
+            Uid2000PrivilegeEngine.execPrivilegedCommand(cmd, timeoutMs, allowAdbEnroll = false).toString()
+        }
     )
 
     companion object {

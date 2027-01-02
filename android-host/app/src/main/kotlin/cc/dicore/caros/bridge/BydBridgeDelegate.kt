@@ -15,15 +15,16 @@ import org.json.JSONObject
 class BydBridgeDelegate(
     private val bydRawBridge: BydRawBridge,
     private val emitter: HostEventEmitter,
-    private val submitIo: (() -> Unit) -> Unit
+    private val submitIo: (() -> Unit) -> Unit,
+    private val telemetryEnricher: (String) -> String = { it }
 ) {
 
     /** 构造标准 `bydCapabilities` 诊断 JSON。 */
     fun capabilities(privilegeCoreJson: String): String =
         RustCoreBridge.getBydCapabilities(privilegeCoreJson)
 
-    /** 读取最新 45+ 项标准 `car.telemetry` 快照 JSON。 */
-    fun telemetry(): String = RustCoreBridge.getBydTelemetry()
+    /** 读取最新 45+ 项标准 `car.telemetry` 快照 JSON（自动注入顶层 Shizuku/特权状态字段）。 */
+    fun telemetry(): String = telemetryEnricher(RustCoreBridge.getBydTelemetry())
 
     /** 多关键词 `|` 检索 `BYDAutoFeatureIds`。 */
     fun searchFids(keyword: String, limit: Int): String =
@@ -33,9 +34,10 @@ class BydBridgeDelegate(
         if (!emitter.isTelemetryDispatchActive()) return
         val delta = bydRawBridge.sampleRealTelemetryDeltaOnWorker(force = true)
         if (delta != null && emitter.isTelemetryDispatchActive()) {
-            emitter.dispatchEventToJs("car.telemetry", delta.telemetryJson)
+            val enriched = telemetryEnricher(delta.telemetryJson)
+            emitter.dispatchEventToJs("car.telemetry", enriched)
             if (delta.peripheralChanged) {
-                emitter.dispatchEventToJs("car.peripherals", delta.telemetryJson)
+                emitter.dispatchEventToJs("car.peripherals", enriched)
             }
         }
     }
@@ -59,9 +61,10 @@ class BydBridgeDelegate(
             return hwOut.toString()
         }
         val delta = RustCoreBridge.pollTelemetryIfChanged(force = true)
-        val snap = delta?.telemetryJson
+        val rawSnap = delta?.telemetryJson
             ?: rustObj.optJSONObject("telemetry")?.toString()
             ?: RustCoreBridge.getBydTelemetry()
+        val snap = telemetryEnricher(rawSnap)
         emitter.dispatchEventToJs("car.telemetry", snap)
         if (delta?.peripheralChanged == true) {
             emitter.dispatchEventToJs("car.peripherals", snap)

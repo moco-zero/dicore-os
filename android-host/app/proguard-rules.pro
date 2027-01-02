@@ -38,3 +38,9 @@
 -keep class cc.dicore.caros.overlay.GlobalBarService
 -keep class cc.dicore.caros.service.CarAccessibilityService
 -keep class cc.dicore.caros.service.MediaNotificationService
+
+# 保留 Shizuku 13.x Binder 客户端 Provider 与 IShizukuService / IRemoteProcess AIDL 跨进程接口
+-keep class rikka.shizuku.** { *; }
+-keep class moe.shizuku.** { *; }
+-dontwarn rikka.shizuku.**
+-dontwarn moe.shizuku.**

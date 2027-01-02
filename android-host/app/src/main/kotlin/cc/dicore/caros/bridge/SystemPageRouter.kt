@@ -15,6 +15,9 @@ import cc.dicore.caros.MainActivity
 import cc.dicore.caros.ffi.RustCoreBridge
 import cc.dicore.caros.service.CarAccessibilityService
 import cc.dicore.caros.service.OemLauncherResolver
+import cc.dicore.caros.shizuku.ShizukuPrivilegeClient
+import org.json.JSONObject
+import java.util.concurrent.Executors
 
 /**
  * 100% 对齐原版 `HostJsBridge.openSystemPage` 与 `ShellShizukuBridge.openSystemPage` 的 16+ 项系统与车机页面路由器。
@@ -28,6 +31,10 @@ import cc.dicore.caros.service.OemLauncherResolver
 object SystemPageRouter {
 
     private const val REQUEST_CODE_ROLE_HOME = 4190
+
+    private val fallbackAccessExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "dicore-router-adb").apply { isDaemon = true }
+    }
 
     private val KNOWN_BYD_ACCESSIBILITY_COMPONENTS = arrayOf(
         "com.byd.systemsettings" to "com.byd.systemsettings.accessibility.AccessibilityMainActivity",
@@ -50,7 +57,8 @@ object SystemPageRouter {
         emitter: HostEventEmitter? = null,
         activeActivityProvider: () -> Activity? = { MainActivity.getActiveActivity() },
         isBydDirect: Boolean = BuildConfig.BYD_DIRECT_INSTALL,
-        privilegedAutoGrantRunner: ((isBydDirect: Boolean) -> Boolean)? = null
+        privilegedAutoGrantRunner: ((isBydDirect: Boolean) -> Boolean)? = null,
+        vehicleReadAccessHandler: (() -> Boolean)? = null
     ): Boolean {
         val page = rawPage.trim().lowercase()
         return try {
@@ -72,8 +80,11 @@ object SystemPageRouter {
                     }
                 }
                 "vehicle_read_access" -> {
-                    emitter?.showToast("可在「车机权限与工具」开启无线 ADB 或一键授权以激活 UID 2000 全量读写")
-                    true
+                    if (vehicleReadAccessHandler != null) {
+                        vehicleReadAccessHandler.invoke()
+                    } else {
+                        handleDefaultVehicleReadAccess(context, emitter)
+                    }
                 }
                 "wifi" -> launchSafeOrStart(context, Intent(Settings.ACTION_WIFI_SETTINGS))
                 "bluetooth" -> launchSafeOrStart(context, Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
@@ -87,7 +98,7 @@ object SystemPageRouter {
                     Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:${context.packageName}"))
                 )
                 "adb_settings", "adb", "developer" ->
-                    launchSafeOrStart(context, Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
+                    openDeveloperSettings(context)
                 "running_services" -> {
                     val pm = context.packageManager
                     val running = Intent().setClassName(
@@ -188,6 +199,57 @@ object SystemPageRouter {
         val opened = openDefaultHomeRoleOrSettings(context, activity)
         dispatchHostResumedRefresh(emitter)
         return opened
+    }
+
+    internal fun openDeveloperSettings(context: Context): Boolean =
+        launchSafeOrStart(context, Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
+
+    private fun handleDefaultVehicleReadAccess(context: Context, emitter: HostEventEmitter?): Boolean {
+        if (ShizukuPrivilegeClient.isBinderAlive() && !ShizukuPrivilegeClient.isAuthorized()) {
+            if (ShizukuPrivilegeClient.requestAuthorization()) {
+                notifyToast(context, emitter, "已发起 Shizuku 授权请求，请在弹窗中点击「允许」")
+            } else {
+                ShizukuPrivilegeClient.openManagerApp(context)
+                notifyToast(context, emitter, "请在 Shizuku 管理器中开启迪核 CarOS 授权")
+            }
+            return true
+        }
+        if (ShizukuPrivilegeClient.isAuthorized()) {
+            notifyToast(context, emitter, "Shizuku (UID 2000) 已连接就绪")
+            ShizukuPrivilegeClient.triggerAsyncSelfAuthorizeRefresh()
+            dispatchHostResumedRefresh(emitter)
+            return true
+        }
+        if (ShizukuPrivilegeClient.isManagerInstalled(context)) {
+            ShizukuPrivilegeClient.openManagerApp(context)
+            notifyToast(context, emitter, "请先在 Shizuku 管理器中启动服务，返回迪核即可自动连接")
+            return true
+        }
+        if (RustCoreBridge.probeLocalAdb()) {
+            notifyToast(context, emitter, "检测到无线 ADB (5555) 在线，正在发起配对与一键授权…")
+            val task = {
+                val out = runCatching {
+                    JSONObject(
+                        RustCoreBridge.execLocalAdb(
+                            RustCoreBridge.getOneClickAuthorizeScript(),
+                            timeoutMs = 10_000,
+                            allowEnroll = true
+                        )
+                    )
+                }.getOrNull()
+                if (out?.optBoolean("ok", false) == true) {
+                    notifyToast(context, emitter, "本机无线 ADB (UID 2000) 授权已就绪")
+                } else {
+                    notifyToast(context, emitter, out?.optString("error", "本机无线 ADB 授权未通过").orEmpty())
+                }
+                dispatchHostResumedRefresh(emitter)
+                MainActivity.notifyPrivilegeStateChanged()
+            }
+            if (ShizukuPrivilegeClient.syncWorkerForTest) task() else fallbackAccessExecutor.execute(task)
+            return true
+        }
+        notifyToast(context, emitter, "请启动 Shizuku 服务，或在开发者选项开启无线调试 (5555)")
+        return openDeveloperSettings(context)
     }
 
     private fun handleBydDirectResetDefaultHome(context: Context, emitter: HostEventEmitter?): Boolean {

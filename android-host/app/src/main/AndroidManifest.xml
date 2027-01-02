@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  DiCore（迪核 CarOS / cc.dicore.caros）v0.2.5 Android 双层 WebView 宿主主清单配置
+  DiCore（迪核 CarOS / cc.dicore.caros）v0.2.6 Android 双层 WebView 宿主主清单配置
   职责：
   1. 默认适配比亚迪 DiLink 4.0 (5G) 免拦截直装模式（bydDirect），仅声明普通应用启动器入口，
      彻底剥离桌面类类别以 100% 规避比亚迪车机 PackageInstaller 桌面类应用安装拦截弹窗；
@@ -97,6 +97,9 @@
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
+    <!-- Shizuku 13.x (API v23+) Binder 特权授权请求权限 -->
+    <uses-permission android:name="moe.shizuku.privileged.api.permission.API_V23" />
+
     <application
         android:allowBackup="false"
         android:hardwareAccelerated="true"
@@ -178,6 +181,19 @@
             android:authorities="${applicationId}.fileprovider"
             android:exported="false"
             android:grantUriPermissions="true" />
+
+        <!-- Shizuku 13.x Binder 分发接收器与 V3 客户端协议支持声明 -->
+        <meta-data
+            android:name="moe.shizuku.client.V3_SUPPORT"
+            android:value="true" />
+
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:enabled="true"
+            android:exported="true"
+            android:multiprocess="false"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
 
     </application>
 

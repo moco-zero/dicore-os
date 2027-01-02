@@ -6,9 +6,11 @@ import android.content.pm.PackageManager
 import android.location.LocationManager
 import android.media.AudioManager
 import android.os.Build
+import android.os.Looper
 import android.provider.Settings
 import android.view.KeyEvent
 import cc.dicore.caros.BuildConfig
+import cc.dicore.caros.MainActivity
 import cc.dicore.caros.adb.AndroidKeyStoreAdbSigner
 import cc.dicore.caros.ffi.RustCoreBridge
 import cc.dicore.caros.hardware.BridgeOperatingMode
@@ -18,8 +20,11 @@ import cc.dicore.caros.pip.PipDisplayHost
 import cc.dicore.caros.service.CarAccessibilityService
 import cc.dicore.caros.service.MediaNotificationService
 import cc.dicore.caros.service.SodaMusicController
+import cc.dicore.caros.shizuku.ShizukuPrivilegeClient
+import cc.dicore.caros.shizuku.Uid2000PrivilegeEngine
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 /**
@@ -52,7 +57,17 @@ class SystemMediaDelegate(
     @Volatile
     private var adbAuthState: AdbAuthVerificationState = AdbAuthVerificationState.UNKNOWN
 
+    @Volatile
+    private var cachedLocalAdbReady: Boolean = false
+
+    @Volatile
+    private var lastAdbProbeAtMs: Long = 0L
+
     companion object {
+        private val asyncAccessExecutor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "dicore-priv-access").apply { isDaemon = true }
+        }
+
         @Volatile
         private var logCollectProcess: Process? = null
 
@@ -124,7 +139,10 @@ class SystemMediaDelegate(
         val adbGlobalFlag = runCatching {
             Settings.Global.getInt(context.contentResolver, Settings.Global.ADB_ENABLED, 0)
         }.getOrDefault(0)
-        val (localAdbReady, uid2000Ready) = resolveAdbPrivilegeReadiness()
+        val shizukuInstalled = ShizukuPrivilegeClient.isManagerInstalled(context)
+        val shizukuRunning = ShizukuPrivilegeClient.isBinderAlive()
+        val shizukuConnected = ShizukuPrivilegeClient.isAuthorized()
+        val (localAdbReady, localAdbVerified) = resolveAdbPrivilegeReadiness()
         val propAdbPort = readSystemProperty("service.adb.tcp.port")
         val adbTcpPort = when {
             propAdbPort.isNotBlank() -> propAdbPort
@@ -137,7 +155,14 @@ class SystemMediaDelegate(
             File("/sbin/su").exists()
 
         val bydReady = bydRawBridge.operatingMode == BridgeOperatingMode.BYD_HARDWARE_REFLECTION
-        val privCore = buildPrivilegeCoreObj(localAdbReady, uid2000Ready, bydReady)
+        val privCore = buildPrivilegeCoreObj(
+            shizukuInstalled = shizukuInstalled,
+            shizukuRunning = shizukuRunning,
+            shizukuConnected = shizukuConnected,
+            localAdbReady = localAdbReady,
+            localAdbVerified = localAdbVerified,
+            bydReady = bydReady
+        )
 
         return JSONObject().apply {
             put("ok", true)
@@ -162,6 +187,8 @@ class SystemMediaDelegate(
             put("bydSdkAvailable", bydReady)
             put("bydFeatureCount", if (bydReady) bydRawBridge.reflectedFeatureCount else 66)
             // 1:1 顶层扁平特权底座字段（直接供 core-settings-studio renderPrivilegeCard 读取）
+            put("shizukuInstalled", privCore.optBoolean("shizukuInstalled", false))
+            put("shizukuRunning", privCore.optBoolean("shizukuRunning", false))
             put("shizukuConnected", privCore.optBoolean("shizukuConnected", false))
             put("localAdbReady", privCore.optBoolean("localAdbReady", false))
             put("uid2000Ready", privCore.optBoolean("uid2000Ready", false))
@@ -175,28 +202,77 @@ class SystemMediaDelegate(
 
     /** 构造供 `privilegeStatus` / `privilegeMatrix` / `bydCapabilities` 注入的 `privilegeCore` JSON。 */
     fun buildPrivilegeCoreJson(): String {
-        val (localAdbReady, uid2000Ready) = resolveAdbPrivilegeReadiness()
+        val shizukuInstalled = ShizukuPrivilegeClient.isManagerInstalled(context)
+        val shizukuRunning = ShizukuPrivilegeClient.isBinderAlive()
+        val shizukuConnected = ShizukuPrivilegeClient.isAuthorized()
+        val (localAdbReady, localAdbVerified) = resolveAdbPrivilegeReadiness()
         val bydReady = bydRawBridge.operatingMode == BridgeOperatingMode.BYD_HARDWARE_REFLECTION
-        return buildPrivilegeCoreObj(localAdbReady, uid2000Ready, bydReady).toString()
+        return buildPrivilegeCoreObj(
+            shizukuInstalled = shizukuInstalled,
+            shizukuRunning = shizukuRunning,
+            shizukuConnected = shizukuConnected,
+            localAdbReady = localAdbReady,
+            localAdbVerified = localAdbVerified,
+            bydReady = bydReady
+        ).toString()
+    }
+
+    /** 供后台工作线程在宿主启动/恢复时零阻塞预热一次本机 ADB 授信态。 */
+    fun refreshPrivilegeReadinessOnWorker() {
+        val (_, wasVerified) = cachedLocalAdbReady to (adbAuthState == AdbAuthVerificationState.VERIFIED)
+        val (_, nowVerified) = resolveAdbPrivilegeReadiness()
+        if (!wasVerified && nowVerified) {
+            MainActivity.notifyPrivilegeStateChanged()
+        }
     }
 
     /**
-     * 严格拆分本机无线 ADB 端口可达态 (`localAdbReady`) 与 `UID 2000` 特权 Shell 已授信就绪态 (`uid2000Ready`)：
+     * 动态向输出给前端的 `car.telemetry` JSON 注入原版 `core-settings-studio` 所需的 Shizuku 顶层状态字段。
+     *
+     * 主线程推送时（`allowBlockingProbe = false`）仅读取内存缓存与 Binder 存活位，绝对零 TCP 阻塞。
+     */
+    fun enrichTelemetryJson(rawTelemetryJson: String, allowBlockingProbe: Boolean = false): String {
+        val shizukuConnected = ShizukuPrivilegeClient.isAuthorized()
+        val shizukuRunning = ShizukuPrivilegeClient.isBinderAlive()
+        val shizukuInstalled = ShizukuPrivilegeClient.isManagerInstalled(context)
+        if (!shizukuConnected && allowBlockingProbe && Looper.myLooper() != Looper.getMainLooper()) {
+            val nowMs = System.currentTimeMillis()
+            if (adbAuthState == AdbAuthVerificationState.UNKNOWN || (nowMs - lastAdbProbeAtMs) > 2_500L) {
+                resolveAdbPrivilegeReadiness()
+            }
+        }
+        val localAdbVerified = adbAuthState == AdbAuthVerificationState.VERIFIED
+        val uid2000Ready = shizukuConnected || localAdbVerified
+        return Uid2000PrivilegeEngine.enrichTelemetryWithPrivilegeState(
+            rawTelemetryJson = rawTelemetryJson,
+            uid2000Ready = uid2000Ready,
+            shizukuRunning = shizukuRunning,
+            shizukuInstalled = shizukuInstalled,
+            localAdbReady = cachedLocalAdbReady
+        )
+    }
+
+    /**
+     * 严格拆分本机无线 ADB 端口可达态 (`localAdbReady`) 与 `UID 2000` 特权 Shell 已授信就绪态 (`localAdbVerified`)：
      * 1. `localAdbProber()` 为 `false` 时立即将 [adbAuthState] 重置回 `UNKNOWN`（防 `adbd`/车机重启后沿用旧授信缓存）；
      * 2. 废除对 `hasExistingIdentity()` 的默认乐观信任：当端口可达且 KeyStore 已有密钥、但 [adbAuthState] 处于 `UNKNOWN` 时，
      *    执行一次零弹窗、零子进程的 [localAdbAuthVerifier] 真实握手确认拿到 `CMD_CNXN` 后才置 `VERIFIED`；
-     * 3. 仅当 [adbAuthState] 为 `VERIFIED` 时 `uid2000Ready` 方为 `true`，彻底根治冷启动未授信与配对取消 EOF 假阳。
+     * 3. 仅当 [adbAuthState] 为 `VERIFIED` 时 `localAdbVerified` 方为 `true`，彻底根治冷启动未授信与配对取消 EOF 假阳。
      */
     private fun resolveAdbPrivilegeReadiness(): Pair<Boolean, Boolean> {
+        lastAdbProbeAtMs = System.currentTimeMillis()
         val localAdbReady = localAdbProber()
+        cachedLocalAdbReady = localAdbReady
         if (!localAdbReady) {
             adbAuthState = AdbAuthVerificationState.UNKNOWN
+            Uid2000PrivilegeEngine.updateSyncedLocalAdbVerified(false)
             return false to false
         }
         if (!adbIdentityChecker()) {
             if (adbAuthState == AdbAuthVerificationState.VERIFIED) {
                 adbAuthState = AdbAuthVerificationState.UNKNOWN
             }
+            Uid2000PrivilegeEngine.updateSyncedLocalAdbVerified(false)
             return true to false
         }
         if (adbAuthState == AdbAuthVerificationState.UNKNOWN) {
@@ -212,36 +288,53 @@ class SystemMediaDelegate(
                 }
             }
         }
-        return true to (adbAuthState == AdbAuthVerificationState.VERIFIED)
+        val verified = adbAuthState == AdbAuthVerificationState.VERIFIED
+        Uid2000PrivilegeEngine.updateSyncedLocalAdbVerified(verified)
+        return true to verified
     }
 
     /** 根据最近一次本机 ADB 执行结果推进 [adbAuthState] 显式三态转移。 */
     internal fun recordAdbExecAuthOutcome(adbResult: JSONObject) {
         if (isAdbAuthRejection(adbResult)) {
             adbAuthState = AdbAuthVerificationState.REJECTED
+            Uid2000PrivilegeEngine.updateSyncedLocalAdbVerified(false)
             return
         }
         val errorCode = adbResult.optString("error_code", "")
         val exitCode = adbResult.optInt("exitCode", -1)
         if (adbResult.optBoolean("ok", false) || (errorCode.isEmpty() && exitCode >= 0)) {
             adbAuthState = AdbAuthVerificationState.VERIFIED
+            Uid2000PrivilegeEngine.updateSyncedLocalAdbVerified(true)
         }
     }
 
     private fun buildPrivilegeCoreObj(
+        shizukuInstalled: Boolean,
+        shizukuRunning: Boolean,
+        shizukuConnected: Boolean,
         localAdbReady: Boolean,
-        uid2000Ready: Boolean,
+        localAdbVerified: Boolean,
         bydReady: Boolean
-    ): JSONObject =
-        JSONObject().apply {
+    ): JSONObject {
+        val uid2000Ready = shizukuConnected || localAdbVerified
+        val channel = when {
+            shizukuConnected -> "Shizuku"
+            localAdbVerified -> "LocalADB"
+            else -> "App"
+        }
+        return JSONObject().apply {
             put("ok", true)
-            put("shizukuConnected", false)
+            put("shizukuInstalled", shizukuInstalled)
+            put("shizukuRunning", shizukuRunning)
+            put("shizukuConnected", shizukuConnected)
             put("localAdbReady", localAdbReady)
+            put("localAdbVerified", localAdbVerified)
             put("uid2000Ready", uid2000Ready)
-            put("channel", if (uid2000Ready) "LocalADB" else "App")
+            put("channel", channel)
             put("bydGenericReadReady", !bydReady || uid2000Ready)
             put("bydGenericWriteReady", !bydReady || uid2000Ready)
         }
+    }
 
     private fun resolveCurrentDefaultLauncher(selfPkg: String): Pair<Boolean, String> {
         val pm = context.packageManager ?: return (false to "")
@@ -270,15 +363,101 @@ class SystemMediaDelegate(
             isBydDirect = isBydDirectProvider(),
             privilegedAutoGrantRunner = { isDirect ->
                 tryAutoAuthorizeDefaultHomeViaUid2000(isDirect)
+            },
+            vehicleReadAccessHandler = {
+                handleVehicleReadAccess()
             }
         )
 
     /**
-     * 当本机无线 ADB `UID 2000` 已授信就绪时，点击「设为默认桌面」自动静默执行幂等自授权脚本，
+     * 处理基础设置页 `[连接读取 / 申请授权 / 打开管理器]`（`openSystemPage("vehicle_read_access")`）真实四态闭环：
+     * 1. Shizuku 正在运行但未授权：立即弹出 Shizuku 原生授权框（若被设为“不再询问”则打开 Shizuku 管理器）；
+     * 2. Shizuku 已授权：执行一次幂等特权自授权刷新并提示「Shizuku (UID 2000) 已连接就绪」；
+     * 3. Shizuku 已安装但服务未启动：直接拉起 `moe.shizuku.privileged.api` 管理器引导启动；
+     * 4. 未安装 Shizuku 但本机无线 ADB `5555` 可达：异步触发 `oneClickAuthorize`（`allowEnroll = true`）发起本机 ADB 配对授权；否则跳开发者选项。
+     */
+    internal fun handleVehicleReadAccess(): Boolean {
+        // ① Shizuku 正在运行但尚未授权
+        if (ShizukuPrivilegeClient.isBinderAlive() && !ShizukuPrivilegeClient.isAuthorized()) {
+            val requested = ShizukuPrivilegeClient.requestAuthorization()
+            if (requested) {
+                emitter.showToast("已发起 Shizuku 授权请求，请在弹窗中点击「允许」")
+            } else {
+                ShizukuPrivilegeClient.openManagerApp(context)
+                emitter.showToast("请在 Shizuku 管理器中开启迪核 CarOS 授权")
+            }
+            return true
+        }
+
+        // ② Shizuku 已授权
+        if (ShizukuPrivilegeClient.isAuthorized()) {
+            emitter.showToast("Shizuku (UID 2000) 已连接就绪")
+            dispatchAsyncPrivilegeRefresh(allowEnroll = false)
+            return true
+        }
+
+        // ③ Shizuku 已安装但尚未启动服务
+        if (ShizukuPrivilegeClient.isManagerInstalled(context)) {
+            val opened = ShizukuPrivilegeClient.openManagerApp(context)
+            emitter.showToast(
+                if (opened) "请先在 Shizuku 管理器中启动服务，返回迪核即可自动连接"
+                else "未能拉起 Shizuku 管理器，请手动打开 Shizuku 启动服务"
+            )
+            return opened || true
+        }
+
+        // ④ 未安装 Shizuku：检查本机无线 ADB 5555 是否可达
+        val (adbPortOpen, adbVerified) = resolveAdbPrivilegeReadiness()
+        if (adbPortOpen) {
+            if (adbVerified) {
+                emitter.showToast("本机无线 ADB (UID 2000) 已连接就绪")
+                dispatchAsyncPrivilegeRefresh(allowEnroll = false)
+            } else {
+                emitter.showToast("检测到无线 ADB (5555) 在线，正在发起配对与一键授权…")
+                dispatchAsyncPrivilegeRefresh(allowEnroll = true, notifyEnrollResult = true)
+            }
+            return true
+        }
+
+        emitter.showToast("请启动 Shizuku 服务，或在开发者选项开启无线调试 (5555)")
+        return SystemPageRouter.openDeveloperSettings(context)
+    }
+
+    private fun dispatchAsyncPrivilegeRefresh(
+        allowEnroll: Boolean,
+        notifyEnrollResult: Boolean = false
+    ) {
+        val task = {
+            val script = RustCoreBridge.getOneClickAuthorizeScript()
+            val res = execShellInternal(script, usePrivileged = true, timeoutMs = 10_000, allowEnroll = allowEnroll)
+            if (notifyEnrollResult) {
+                val ok = res.optBoolean("ok", false)
+                if (ok) {
+                    emitter.showToast("本机无线 ADB (UID 2000) 授权已就绪")
+                } else {
+                    emitter.showToast(res.optString("error", "本机无线 ADB 配对或授权未通过"))
+                }
+            }
+            emitter.dispatchEventToJs("host.resumed", "{}")
+            emitter.dispatchEventToJs(
+                "car.telemetry",
+                enrichTelemetryJson(RustCoreBridge.getBydTelemetry(), allowBlockingProbe = false)
+            )
+            MainActivity.notifyPrivilegeStateChanged()
+        }
+        if (ShizukuPrivilegeClient.syncWorkerForTest) {
+            task()
+        } else {
+            asyncAccessExecutor.execute(task)
+        }
+    }
+
+    /**
+     * 当 `UID 2000`（`Shizuku` 或已授信本机无线 ADB）就绪时，点击「设为默认桌面」自动静默执行幂等自授权脚本，
      * 一键打通无障碍、悬浮窗与媒体通知监听（标准桌面版额外尝试 `cmd package set-home-activity`）。
      */
     internal fun tryAutoAuthorizeDefaultHomeViaUid2000(isBydDirect: Boolean): Boolean {
-        val (_, uid2000Ready) = resolveAdbPrivilegeReadiness()
+        val uid2000Ready = ShizukuPrivilegeClient.isAuthorized() || resolveAdbPrivilegeReadiness().second
         if (!uid2000Ready) return false
         val baseScript = RustCoreBridge.getOneClickAuthorizeScript()
         val fullCmd = if (!isBydDirect) {
@@ -377,12 +556,27 @@ class SystemMediaDelegate(
     ): JSONObject {
         if (cmd.isBlank()) return JSONObject().put("ok", false).put("error", "命令不能为空")
         if (usePrivileged) {
-            if (!localAdbProber()) {
+            // 双擎优先级 1：Shizuku 13.x Binder 已授权时优先走零网络开销的 Shizuku UID 2000 执行器
+            if (ShizukuPrivilegeClient.isAuthorized()) {
+                val szOut = ShizukuPrivilegeClient.execCommand(cmd, timeoutMs)
+                if (!szOut.optBoolean("binderDead", false) || !localAdbProber()) {
+                    return szOut
+                }
+            }
+            // 双擎优先级 2：回退至已开启的本机无线 ADB (127.0.0.1:5555)
+            val portOpen = localAdbProber()
+            cachedLocalAdbReady = portOpen
+            if (!portOpen) {
+                val errMsg = if (ShizukuPrivilegeClient.isBinderAlive()) {
+                    "Shizuku 正在运行但尚未授权，请先点击「申请授权」开启 UID 2000 特权"
+                } else {
+                    "Shizuku 与本机无线 ADB (127.0.0.1:5555) 均未开启或未就绪，已拒绝降级至非特权 Shell"
+                }
                 return JSONObject()
                     .put("ok", false)
-                    .put("mode", "local_adb")
+                    .put("mode", if (ShizukuPrivilegeClient.isBinderAlive()) "shizuku" else "local_adb")
                     .put("exitCode", -1)
-                    .put("error", "本机无线 ADB (127.0.0.1:5555) 未开启或未就绪，已拒绝降级至非特权 Shell")
+                    .put("error", errMsg)
             }
             val adbOut = runCatching {
                 JSONObject(localAdbExecutor(cmd, timeoutMs, allowEnroll))

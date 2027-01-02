@@ -34,6 +34,7 @@ import cc.dicore.caros.pip.PipDisplayHost
 import cc.dicore.caros.service.CarAccessibilityService
 import cc.dicore.caros.service.MediaNotificationService
 import cc.dicore.caros.service.SodaMusicController
+import cc.dicore.caros.shizuku.ShizukuPrivilegeClient
 import cc.dicore.caros.ui.CarDashboardWebView
 import cc.dicore.caros.ui.StudioWindow
 import cc.dicore.caros.ui.TouchPassThroughController
@@ -134,6 +135,16 @@ class MainActivity : Activity(), HostEventEmitter {
                 active.emitTelemetryDelta(delta)
             } else {
                 active.dispatchEventToJs("car.telemetry", telemetryJson)
+            }
+        }
+
+        /** 供 Shizuku 动态授权完成、Binder 连接变更或无线 ADB 授信状态切换后实时刷新桌面与设置面板。 */
+        fun notifyPrivilegeStateChanged() {
+            val active = activeRef?.get() ?: return
+            active.mainHandler.post {
+                if (active.isFinishing) return@post
+                active.dispatchEventToJs("host.resumed", "{}")
+                active.flushLatestTelemetryToWebViewForce()
             }
         }
     }
@@ -239,9 +250,10 @@ class MainActivity : Activity(), HostEventEmitter {
         }
         activeRef = WeakReference(this)
 
-        // 1. 初始化 BYD 硬件反射探针与 Rust 微内核（自动绑定 filesDir 持久化存储）
+        // 1. 初始化 BYD 硬件反射探针、Shizuku 13.x Binder 生命周期监听与 Rust 微内核（自动绑定 filesDir 持久化存储）
         bydRawBridge = BydRawBridge(applicationContext)
         bydRawBridge.initialize()
+        ShizukuPrivilegeClient.registerHostListeners()
 
         // 2. 首次启动将 APK 内全部 14 个 core-* 内置插件原子解包至 files/plugins/
         PluginAssetUnpacker.ensureAllBuiltinsExtracted(applicationContext)
@@ -343,6 +355,13 @@ class MainActivity : Activity(), HostEventEmitter {
             pendingForegroundTelemetryFlush = true
         }
         RustCoreBridge.setTelemetryActive(true)
+        if (autoScheduleOnTelemetryWorker && ::carOsBridge.isInitialized) {
+            runCatching {
+                telemetryWorker.execute {
+                    carOsBridge.systemDelegate.refreshPrivilegeReadinessOnWorker()
+                }
+            }
+        }
         if (hostScreenInteractive) {
             startBackgroundTelemetryLoop()
         }
@@ -747,7 +766,14 @@ class MainActivity : Activity(), HostEventEmitter {
             // 后台非前台可见态严禁向 WebView 发起 evaluateJavascript，确保跨应用期间 WebView 0 开销
             return
         }
-        layer1DashboardWeb.emitEventToJs(type, payloadJson)
+        val effectivePayload = if ((type == "car.telemetry" || type == "car.peripherals") &&
+            ::carOsBridge.isInitialized
+        ) {
+            carOsBridge.systemDelegate.enrichTelemetryJson(payloadJson, allowBlockingProbe = false)
+        } else {
+            payloadJson
+        }
+        layer1DashboardWeb.emitEventToJs(type, effectivePayload)
     }
 
     /**

@@ -50,7 +50,12 @@ class CarOSNativeBridge(
     }
 
     val systemDelegate = SystemMediaDelegate(context, bydRawBridge, pipHostProvider, emitter)
-    val bydDelegate = BydBridgeDelegate(bydRawBridge, emitter) { task -> submitIo(task) }
+    val bydDelegate = BydBridgeDelegate(
+        bydRawBridge = bydRawBridge,
+        emitter = emitter,
+        submitIo = { task -> submitIo(task) },
+        telemetryEnricher = { raw -> systemDelegate.enrichTelemetryJson(raw, allowBlockingProbe = true) }
+    )
     val sysProviderDelegate = SysProviderDelegate(context, emitter)
     val lanCompanionServer = LanCompanionServer(context, emitter)
     private val contextRegistry = PluginContextRegistry()

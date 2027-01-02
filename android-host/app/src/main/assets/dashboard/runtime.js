@@ -2133,14 +2133,24 @@
       },
       {
         key: 'wireless_adb',
-        label: '无线 ADB 特权通道',
+        label: sys.shizukuConnected || sys.shizukuRunning || sys.shizukuInstalled ? 'Shizuku / ADB 特权' : '无线 ADB 特权通道',
         ok: adbOk,
-        sub: adbOk ? ('UID 2000 就绪' + (sys.adbTcpPort ? ' · ' + String(sys.adbTcpPort) : '')) : (sys.localAdbReady ? '端口已开 · 点此配对' : '未开启 · 可选特权'),
+        sub: sys.shizukuConnected
+          ? 'Shizuku UID 2000 就绪'
+          : (adbOk
+              ? ('UID 2000 就绪' + (sys.adbTcpPort ? ' · ' + String(sys.adbTcpPort) : ''))
+              : (sys.shizukuRunning
+                  ? 'Shizuku 待点此授权'
+                  : (sys.localAdbReady
+                      ? '端口已开 · 点此配对'
+                      : (sys.shizukuInstalled ? 'Shizuku 未启动 · 点打开' : '未开启 · 可选特权')))),
         act: () => {
-          if (sys.localAdbReady && !adbOk) {
+          if (sys.shizukuRunning && !sys.shizukuConnected && typeof native.openSystemPageFor === 'function') {
+            native.openSystemPageFor(contextToken, 'vehicle_read_access');
+          } else if (sys.localAdbReady && !adbOk) {
             authBtn.click();
           } else if (typeof native.openSystemPageFor === 'function') {
-            native.openSystemPageFor(contextToken, 'adb_settings');
+            native.openSystemPageFor(contextToken, sys.shizukuInstalled ? 'vehicle_read_access' : 'adb_settings');
           }
         }
       }

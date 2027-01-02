@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-DiCore v0.2.5 双 Flavor L4 APK 产物静态合规审计与 SHA-256 清单生成脚本。
+DiCore v0.2.6 双 Flavor L4 APK 产物静态合规审计与 SHA-256 清单生成脚本。
 
 在 GitHub Actions 组装完成双版本 Release 签名 APK 后强制执行六大硬门禁：
 1. 双包齐备与体积红线：
-   - `dist/cc.dicore.caros-v0.2.5-byd-direct-release.apk`（比亚迪宋PLUS DM-i / DiLink 4.0 免拦截直装版）
-   - `dist/cc.dicore.caros-v0.2.5-standard-launcher-release.apk`（标准系统桌面版）
+   - `dist/cc.dicore.caros-v0.2.6-byd-direct-release.apk`（比亚迪宋PLUS DM-i / DiLink 4.0 免拦截直装版）
+   - `dist/cc.dicore.caros-v0.2.6-standard-launcher-release.apk`（标准系统桌面版）
    两个 APK 体积均须 `<= 8.50 MB`；
 2. 二进制 `AndroidManifest.xml` (AXML String Pool + 原始 UTF-8/UTF-16LE 字节流 + `aapt2 dump xmltree`) 三重硬断言：
    - `byd-direct` 直装包：**严禁出现任何 `android.intent.category.HOME` 或 `HOME_ONLY` 字符串**（100% 杜绝比亚迪安装器拦截）；
    - `standard-launcher` 标准桌面包：**必须包含 `android.intent.category.HOME` 与 `android.intent.category.HOME_ONLY`**；
-   - 两个包均须具备 `package='cc.dicore.caros'`、`versionCode='205'`、`versionName='0.2.5'`、`targetSdkVersion:'30'` 及 46+ 项比亚迪权限；
+   - 两个包均须具备 `package='cc.dicore.caros'`、`versionCode='206'`、`versionName='0.2.6'`、`targetSdkVersion:'30'` 及 46+ 项比亚迪权限；
 3. V1/V2/V3 证书签名与零入库密钥校验：必须通过 `apksigner verify --verbose --print-certs` 全方案验证，证书主体含 `CN=DiCore CarOS`（或由外部 Secret 注入）、双包证书指纹一致，且仓库工作树零 `.p12/.jks/.keystore` 私钥文件与零遗留硬编码口令；
 4. 双 ABI 原生库完整性：必须包含 `arm64-v8a` 与 `armeabi-v7a` `libdicore_jni.so`，已剥离调试符号且 `arm64-v8a` 满足 `>= 16384` (16KB) 页对齐；
 5. 1:1 原版前端资产完整性：`dashboard`、12 套主题壁纸及全部 14 个 `core-*` 内置插件 100% 齐备；
@@ -32,8 +32,8 @@ import zipfile
 from dataclasses import dataclass
 
 EXPECTED_PACKAGE = "cc.dicore.caros"
-EXPECTED_VERSION_CODE = "205"
-EXPECTED_VERSION_NAME = "0.2.5"
+EXPECTED_VERSION_CODE = "206"
+EXPECTED_VERSION_NAME = "0.2.6"
 EXPECTED_TARGET_SDK = "30"
 
 HOME_CATEGORY = "android.intent.category.HOME"

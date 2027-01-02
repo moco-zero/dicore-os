@@ -19,8 +19,8 @@ android {
         minSdk = 24
         // 对齐小迪原版 targetSdk=30，规避 DiLink 4.0 (Android 10) 高 targetSdk 隐藏 API 反射与后台拉起限制
         targetSdk = 30
-        versionCode = 205
-        versionName = "0.2.5"
+        versionCode = 206
+        versionName = "0.2.6"
 
         // 仅打包车机主流 64 位与 32 位 ARM 双架构动态库，严控含 12 主题高清壁纸的通用 APK 体积 <= 8.5 MB
         ndk {
@@ -149,7 +149,10 @@ tasks.register("testDebugUnitTest") {
 }
 
 dependencies {
-    // 生产运行期保持零臃肿第三方 UI 依赖，100% 采用原生轻量视图以确保 APK 远小于 6.5 MB 红线
+    // 官方极简纯客户端 Shizuku 13.x Binder 特权引擎（R8 裁剪后仅 ~35KB，零 UI 膨胀，与 LocalADB 互为 UID 2000 双擎热备）
+    implementation("dev.rikka.shizuku:api:13.1.5")
+    implementation("dev.rikka.shizuku:provider:13.1.5")
+
     // L3 无头宿主组件测试依赖（JUnit 4 + Robolectric 模拟 API 24~34 视图事件与降级环境）
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.robolectric:robolectric:4.13")
