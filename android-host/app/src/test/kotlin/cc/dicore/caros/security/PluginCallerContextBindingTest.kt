@@ -321,6 +321,10 @@ class PluginCallerContextBindingTest {
                 "const Map_Ctor = Map;",
                 "const Set_Ctor = Set;",
                 "const Promise_Ctor = Promise;",
+                "const Promise_then = Function_call.bind(Promise.prototype.then);",
+                "const Promise_catch = Function_call.bind(Promise.prototype.catch);",
+                "const Promise_finally = Function_call.bind(Promise.prototype.finally);",
+                "const String_trim = Function_call.bind(String.prototype.trim);",
                 "const Array_push = Function_call.bind(Array.prototype.push);",
                 "const Array_slice = Function_call.bind(Array.prototype.slice);",
                 "const Array_filter = Function_call.bind(Array.prototype.filter);",
@@ -337,7 +341,14 @@ class PluginCallerContextBindingTest {
             assertFalse("捕获区之后严禁出现动态全局 JSON.stringify 调用", bodyAfterCapture.contains("JSON.stringify("))
             assertFalse("捕获区之后严禁出现动态全局 Object.freeze 调用", bodyAfterCapture.contains("Object.freeze("))
             assertFalse("捕获区之后严禁出现未快照的 .push( 调用", bodyAfterCapture.contains(".push("))
+            assertFalse("捕获区之后严禁出现未快照的 .trim( 调用防热重载票据截留", bodyAfterCapture.contains(".trim("))
+            assertFalse("捕获区之后严禁出现动态 Function_call.call( 原型方法查找", bodyAfterCapture.contains("Function_call.call("))
+            assertFalse("捕获区之后严禁依赖可被污染的 for..of 迭代器协议", Regex("""for\s*\(\s*(?:const|let|var)\s+[^\)]+?\s+of\s+""").containsMatchIn(bodyAfterCapture))
             assertFalse("捕获区之后严禁出现动态 new Function 调用", bodyAfterCapture.contains("new Function("))
+            assertTrue("初始化必须锁定 Promise_Ctor[Symbol_species] 为不可写不可配置", bodyAfterCapture.contains("defineOwnDataProp(Promise_Ctor, Symbol_species, Promise_Ctor, false, false, false)"))
+            assertTrue("初始化必须锁定 Array[Symbol_species] 为不可写不可配置", bodyAfterCapture.contains("defineOwnDataProp(Array, Symbol_species, Array, false, false, false)"))
+            assertTrue("必须提供异步 Promise 自有属性封印器 sealSafePromise 防 Promise.prototype.{constructor,then} 劫持", bodyAfterCapture.contains("function sealSafePromise(p)"))
+            assertTrue("makeRpc 必须通过 sealSafePromise 包裹返回 Promise", bodyAfterCapture.contains("return sealSafePromise(new Promise_Ctor("))
             assertTrue("必须通过无原型 defineFrozenRecord 构造特权闭包容器", bodyAfterCapture.contains("function defineFrozenRecord()"))
             assertTrue("必须提供零 toJSON 触发的自有属性递归序列化器 safeJsonStringify", bodyAfterCapture.contains("function safeJsonStringify(val)"))
             assertTrue("必须提供无原型异步事件/RPC 克隆器 toNullProtoClone 防 Object.prototype.then 劫持", bodyAfterCapture.contains("function toNullProtoClone("))

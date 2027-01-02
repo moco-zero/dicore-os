@@ -20,18 +20,22 @@
   const Map_has = Function_call.bind(Map.prototype.has);
   const Map_delete = Function_call.bind(Map.prototype.delete);
   const Map_forEach = Function_call.bind(Map.prototype.forEach);
-  const Map_values = Function_call.bind(Map.prototype.values);
-  const Map_keys = Function_call.bind(Map.prototype.keys);
   const Set_Ctor = Set;
   const Set_add = Function_call.bind(Set.prototype.add);
   const Set_has = Function_call.bind(Set.prototype.has);
   const Set_delete = Function_call.bind(Set.prototype.delete);
   const Set_forEach = Function_call.bind(Set.prototype.forEach);
+  const WeakSet_Ctor = WeakSet;
+  const WeakSet_add = Function_call.bind(WeakSet.prototype.add);
+  const WeakSet_has = Function_call.bind(WeakSet.prototype.has);
+  const Symbol_species = typeof Symbol === 'function' ? Symbol.species : undefined;
   const Promise_Ctor = Promise;
   const Promise_prototype = Promise.prototype;
+  const Promise_raw_then = Promise.prototype.then;
   const Promise_resolve = Promise.resolve.bind(Promise);
   const Promise_then = Function_call.bind(Promise.prototype.then);
-  const Array_from = Array.from;
+  const Promise_catch = Function_call.bind(Promise.prototype.catch);
+  const Promise_finally = Function_call.bind(Promise.prototype.finally);
   const Array_isArray = Array.isArray;
   const Array_push = Function_call.bind(Array.prototype.push);
   const Array_slice = Function_call.bind(Array.prototype.slice);
@@ -41,6 +45,13 @@
   const Array_forEach = Function_call.bind(Array.prototype.forEach);
   const Array_some = Function_call.bind(Array.prototype.some);
   const Array_join = Function_call.bind(Array.prototype.join);
+  const String_trim = Function_call.bind(String.prototype.trim);
+  const String_slice = Function_call.bind(String.prototype.slice);
+  const String_toLowerCase = Function_call.bind(String.prototype.toLowerCase);
+  const String_indexOf = Function_call.bind(String.prototype.indexOf);
+  const String_startsWith = Function_call.bind(String.prototype.startsWith);
+  const String_replace = Function_call.bind(String.prototype.replace);
+  const RegExp_test = Function_call.bind(RegExp.prototype.test);
   const setTimeout_fn = window.setTimeout.bind(window);
   const clearTimeout_fn = window.clearTimeout.bind(window);
   const setInterval_fn = window.setInterval.bind(window);
@@ -54,6 +65,49 @@
     desc.configurable = !!configurable;
     Object_defineProperty(target, key, desc);
     return target;
+  }
+
+  // 锁定内置 Promise 与 Array 的 @@species 为不可写不可配置自有属性，阻断派生链构造函数劫持。
+  if (Symbol_species) {
+    defineOwnDataProp(Promise_Ctor, Symbol_species, Promise_Ctor, false, false, false);
+    defineOwnDataProp(Array, Symbol_species, Array, false, false, false);
+  }
+
+  const sealedPromises = new WeakSet_Ctor();
+
+  function safePromiseFinally(p, onFinally) {
+    const thenDesc = Object_getOwnPropertyDescriptor(Promise_prototype, 'then');
+    if (thenDesc && Object_hasOwn(thenDesc, 'value') && thenDesc.value === Promise_raw_then) {
+      return sealSafePromise(Promise_finally(p, onFinally));
+    }
+    if (typeof onFinally !== 'function') {
+      return sealSafePromise(Promise_then(p, onFinally, onFinally));
+    }
+    return sealSafePromise(Promise_then(
+      p,
+      (val) => {
+        const finOut = onFinally();
+        if (finOut && (typeof finOut === 'object' || typeof finOut === 'function')) sealSafePromise(finOut);
+        return sealSafePromise(Promise_then(sealSafePromise(Promise_resolve(finOut)), () => val));
+      },
+      (err) => {
+        const finOut = onFinally();
+        if (finOut && (typeof finOut === 'object' || typeof finOut === 'function')) sealSafePromise(finOut);
+        return sealSafePromise(Promise_then(sealSafePromise(Promise_resolve(finOut)), () => { throw err; }));
+      }
+    ));
+  }
+
+  // 为所有异步 RPC 返回的 Promise 实例固化自有不可变 constructor/then/catch/finally，阻断 V8 await 与 Promise.prototype 劫持。
+  function sealSafePromise(p) {
+    if (!p || (typeof p !== 'object' && typeof p !== 'function')) return p;
+    if (WeakSet_has(sealedPromises, p)) return p;
+    WeakSet_add(sealedPromises, p);
+    defineOwnDataProp(p, 'constructor', Promise_Ctor, false, false, false);
+    defineOwnDataProp(p, 'then', (onFulfilled, onRejected) => sealSafePromise(Promise_then(p, onFulfilled, onRejected)), false, false, false);
+    defineOwnDataProp(p, 'catch', (onRejected) => sealSafePromise(Promise_catch(p, onRejected)), false, false, false);
+    defineOwnDataProp(p, 'finally', (onFinally) => safePromiseFinally(p, onFinally), false, false, false);
+    return p;
   }
 
   function createNullRecord(props) {
@@ -120,7 +174,7 @@
           const desc = Object_getOwnPropertyDescriptor(val, i);
           if (desc) {
             if (Object_hasOwn(desc, 'value')) elem = desc.value;
-            else if (Object_hasOwn(desc, 'get') && typeof desc.get === 'function') elem = Function_call.call(desc.get, val);
+            else if (Object_hasOwn(desc, 'get') && typeof desc.get === 'function') elem = Function_apply(desc.get, val, []);
           }
           const encoded = serializeJsonNode(elem, seen, true);
           Array_push(items, encoded === undefined ? 'null' : encoded);
@@ -135,7 +189,7 @@
         if (!desc || !desc.enumerable) continue;
         let propVal;
         if (Object_hasOwn(desc, 'value')) propVal = desc.value;
-        else if (Object_hasOwn(desc, 'get') && typeof desc.get === 'function') propVal = Function_call.call(desc.get, val);
+        else if (Object_hasOwn(desc, 'get') && typeof desc.get === 'function') propVal = Function_apply(desc.get, val, []);
         const encoded = serializeJsonNode(propVal, seen, false);
         if (encoded !== undefined) {
           Array_push(pairs, JSON_stringify(String(k)) + ':' + encoded);
@@ -167,7 +221,7 @@
           const desc = Object_getOwnPropertyDescriptor(val, i);
           if (desc) {
             if (Object_hasOwn(desc, 'value')) elem = desc.value;
-            else if (Object_hasOwn(desc, 'get') && typeof desc.get === 'function') elem = Function_call.call(desc.get, val);
+            else if (Object_hasOwn(desc, 'get') && typeof desc.get === 'function') elem = Function_apply(desc.get, val, []);
           }
           defineOwnDataProp(arr, i, toNullProtoClone(elem, seen), true, true, true);
         }
@@ -182,7 +236,7 @@
         if (!desc || !desc.enumerable) continue;
         let propVal;
         if (Object_hasOwn(desc, 'value')) propVal = desc.value;
-        else if (Object_hasOwn(desc, 'get') && typeof desc.get === 'function') propVal = Function_call.call(desc.get, val);
+        else if (Object_hasOwn(desc, 'get') && typeof desc.get === 'function') propVal = Function_apply(desc.get, val, []);
         defineOwnDataProp(out, k, toNullProtoClone(propVal, seen), true, true, true);
       }
       return out;
@@ -201,7 +255,7 @@
         const desc = Object_getOwnPropertyDescriptor(val, i);
         if (desc) {
           if (Object_hasOwn(desc, 'value')) elem = desc.value;
-          else if (Object_hasOwn(desc, 'get') && typeof desc.get === 'function') elem = Function_call.call(desc.get, val);
+          else if (Object_hasOwn(desc, 'get') && typeof desc.get === 'function') elem = Function_apply(desc.get, val, []);
         }
         defineOwnDataProp(arr, i, deepFreezeNullProto(elem), true, false, false);
       }
@@ -216,7 +270,7 @@
       if (!desc || !desc.enumerable) continue;
       let propVal;
       if (Object_hasOwn(desc, 'value')) propVal = desc.value;
-      else if (Object_hasOwn(desc, 'get') && typeof desc.get === 'function') propVal = Function_call.call(desc.get, val);
+      else if (Object_hasOwn(desc, 'get') && typeof desc.get === 'function') propVal = Function_apply(desc.get, val, []);
       defineOwnDataProp(out, k, deepFreezeNullProto(propVal), true, false, false);
     }
     return Object_freeze(out);
@@ -233,7 +287,7 @@
   const runtimeSecret = Object_hasOwn(bootSession, 'runtimeSecret') ? String(bootSession.runtimeSecret || '') : '';
   const dashboardToken = Object_hasOwn(bootSession, 'dashboardToken') ? String(bootSession.dashboardToken || '') : '';
   const unboundDeniedSync = () => defineFrozenRecord({ ok: false, denied: true, forgedCaller: true, error: '需通过已挂载插件上下文 ctx.api 调用' });
-  const unboundDeniedAsync = () => Promise_resolve(unboundDeniedSync());
+  const unboundDeniedAsync = () => sealSafePromise(Promise_resolve(unboundDeniedSync()));
   const listeners = new Map_Ctor();
   const pendingRpc = new Map_Ctor();
   const mountedPlugins = new Map_Ctor();
@@ -304,7 +358,7 @@
   function makeRpc(invoker) {
     const owner=currentId;
     if (owner && !Map_has(timers, owner)) Map_set(timers, owner, new Set_Ctor());
-    return new Promise_Ctor((resolve, reject) => {
+    return sealSafePromise(new Promise_Ctor((resolve, reject) => {
       const reqId = 'rpc_' + (rpcSeq++);
       const timer = setTimeout_fn(() => {
         Map_delete(pendingRpc, reqId);
@@ -323,7 +377,7 @@
         Map_delete(pendingRpc, reqId);
         reject(e);
       }
-    });
+    }));
   }
 
   Object_defineProperty(window, '__carosEvent', defineFrozenRecord({
@@ -363,8 +417,15 @@
     // 逆向描摹地图镂空区内轮廓并保留当前主题圆角半径。
     const radius = Math.min(parseFloat(getComputedStyle(hole).borderRadius)||0,r.width/2,r.height/2);
     const contour = [];
-    for (const [x,y,start] of [[r.left+radius,r.top+radius,270],[r.left+radius,r.bottom-radius,180],
-                               [r.right-radius,r.bottom-radius,90],[r.right-radius,r.top+radius,0]]) {
+    const corners = [
+      [r.left + radius, r.top + radius, 270],
+      [r.left + radius, r.bottom - radius, 180],
+      [r.right - radius, r.bottom - radius, 90],
+      [r.right - radius, r.top + radius, 0]
+    ];
+    for (let c = 0; c < corners.length; c++) {
+      const corner = corners[c];
+      const x = corner[0], y = corner[1], start = corner[2];
       for (let i=0;i<=8;i++) {
         const angle = (start-i*90/8)*Math.PI/180;
         Array_push(contour, (x+radius*Math.cos(angle))+'px '+(y+radius*Math.sin(angle))+'px');
@@ -392,12 +453,12 @@
 
   function hexToRgba(hex, alpha) {
     if (!hex || typeof hex !== 'string') return hex;
-    if (hex.startsWith('rgba(') || hex.startsWith('rgb(')) return hex;
-    const h = hex.replace('#', '').trim();
+    if (String_startsWith(hex, 'rgba(') || String_startsWith(hex, 'rgb(')) return hex;
+    const h = String_trim(String_replace(hex, '#', ''));
     if (h.length !== 6) return hex;
-    const r = parseInt(h.slice(0, 2), 16);
-    const g = parseInt(h.slice(2, 4), 16);
-    const b = parseInt(h.slice(4, 6), 16);
+    const r = parseInt(String_slice(h, 0, 2), 16);
+    const g = parseInt(String_slice(h, 2, 4), 16);
+    const b = parseInt(String_slice(h, 4, 6), 16);
     return 'rgba(' + r + ',' + g + ',' + b + ',' + alpha + ')';
   }
 
@@ -464,8 +525,8 @@
     root.style.setProperty('--radius', Math.max(10, Math.min(20, Number(pal.radius || 14))) + 'px');
     // 计算供桌面各卡片插件共享的主题着色与半透明表面色板变量。
     const accent = pal.accent || '#1677ff';
-    const rgb = /^#[0-9a-f]{6}$/i.test(accent)
-      ? Array_map([1,3,5], i => parseInt(accent.slice(i,i+2),16)) : [22,119,255];
+    const rgb = RegExp_test(/^#[0-9a-f]{6}$/i, accent)
+      ? Array_map([1,3,5], i => parseInt(String_slice(accent, i, i+2),16)) : [22,119,255];
     const luminance = Array_map(Array_map(rgb, x => x / 255), x => x <= .04045 ? x / 12.92 : Math.pow((x+.055)/1.055,2.4));
     const light = .2126*luminance[0]+.7152*luminance[1]+.0722*luminance[2];
     const mix = isDarkSurface ? .30 : .22;
@@ -527,7 +588,7 @@
       if (!a || !a.pkg) return false;
       if (kind === 'nav') return !!mapApps[a.pkg];
       return Object_hasOwn(categoryRules, kind) &&
-        !mapApps[a.pkg] && categoryRules[kind].test((a.name || '')+' '+a.pkg);
+        !mapApps[a.pkg] && RegExp_test(categoryRules[kind], (a.name || '')+' '+a.pkg);
     }), a => defineFrozenRecord({pkg:a.pkg,name:a.name||a.pkg,label:a.name||a.pkg,icon:a.icon||''}));
   }
   function chooseApp(kind,pkg) {
@@ -583,12 +644,12 @@
       set: (slotIdOrName) => {
         const list = getThemesList();
         let target = null;
-        if (typeof slotIdOrName === 'number' || /^\d+$/.test(String(slotIdOrName))) {
+        if (typeof slotIdOrName === 'number' || RegExp_test(/^\d+$/, String(slotIdOrName))) {
           const idx = parseInt(String(slotIdOrName), 10);
           target = Array_find(list, (t) => t.id === idx);
         } else {
-          const kw = String(slotIdOrName || '').toLowerCase();
-          target = Array_find(list, (t) => String(t.name || '').toLowerCase().includes(kw) || String(t.slug || '').toLowerCase().includes(kw));
+          const kw = String_toLowerCase(String(slotIdOrName || ''));
+          target = Array_find(list, (t) => String_indexOf(String_toLowerCase(String(t.name || '')), kw) >= 0 || String_indexOf(String_toLowerCase(String(t.slug || '')), kw) >= 0);
         }
         if (!target) return null;
         CarOS.kv.set('theme.slot', String(target.id));
@@ -701,10 +762,10 @@
         appsCacheAt = now;
       }
       if (!key) return Array_slice(appsCache);
-      const q = key.toLowerCase();
+      const q = String_toLowerCase(key);
       return Array_filter(appsCache, a => a && (
-        String(a.name || '').toLowerCase().indexOf(q) >= 0 ||
-        String(a.pkg || '').toLowerCase().indexOf(q) >= 0
+        String_indexOf(String_toLowerCase(String(a.name || '')), q) >= 0 ||
+        String_indexOf(String_toLowerCase(String(a.pkg || '')), q) >= 0
       ));
     },
     launchApp: (nameOrPkg) => native ? !!native.launchApp(nameOrPkg) : false,
@@ -712,7 +773,7 @@
     plugins: defineFrozenRecord({
       list: () => safeJsonParse(native ? native.pluginsList() : '[]', []),
       readFile: (id, file) => native ? native.pluginRead(id, file || 'plugin.js') : '',
-      readFileAsync: (id, file) => new Promise_Ctor((resolve,reject)=> { const reqId='file_'+(++rpcSeq); const timer=setTimeout_fn(()=>{ Map_delete(pendingRpc, reqId); reject(new Error('读取超时')); },65000); Map_set(pendingRpc, reqId, (res)=>{clearTimeout_fn(timer); if(isResultOk(res))resolve(toNullProtoClone(res));else reject(new Error(res&&Object_hasOwn(res,'error')&&res.error||'无法读取插件'));}); native.readPluginAsync(reqId,id,file||'plugin.js'); }),
+      readFileAsync: (id, file) => sealSafePromise(new Promise_Ctor((resolve,reject)=> { const reqId='file_'+(++rpcSeq); const timer=setTimeout_fn(()=>{ Map_delete(pendingRpc, reqId); reject(new Error('读取超时')); },65000); Map_set(pendingRpc, reqId, (res)=>{clearTimeout_fn(timer); if(isResultOk(res))resolve(toNullProtoClone(res));else reject(new Error(res&&Object_hasOwn(res,'error')&&res.error||'无法读取插件'));}); native.readPluginAsync(reqId,id,file||'plugin.js'); })),
       writeFileAsync: unboundDeniedAsync,
       writeFile: unboundDeniedSync,
       create: unboundDeniedSync,
@@ -729,12 +790,15 @@
     studio: studioFacade,
     settingsUI: settingsUiFacade,
     getAiTools: () => {
-      const arr = Array_map(Array_from(Map_values(aiTools)), (entry) => defineFrozenRecord({
-        name: entry.name,
-        description: entry.description,
-        parameters: cloneFrozenMetadata(entry.parameters),
-        pluginId: entry.pluginId
-      }));
+      const arr = [];
+      Map_forEach(aiTools, (entry) => {
+        Array_push(arr, defineFrozenRecord({
+          name: entry.name,
+          description: entry.description,
+          parameters: cloneFrozenMetadata(entry.parameters),
+          pluginId: entry.pluginId
+        }));
+      });
       defineOwnDataProp(arr, 'then', undefined, false, false, false);
       return Object_freeze(arr);
     },
@@ -859,7 +923,7 @@
   }
   function createScopedPlugins(contextToken, pluginId, priv) {
     return defineFrozenRecord(CarOS.plugins, {
-      writeFileAsync: (id, file, content) => Promise_then(makeRpc((reqId) => native.writePluginForAsync(reqId, contextToken, String(id || ''), file || 'plugin.js', content || '')), x => toNullProtoClone(x && Object_hasOwn(x, 'data') && x.data ? x.data : x)),
+      writeFileAsync: (id, file, content) => sealSafePromise(Promise_then(makeRpc((reqId) => native.writePluginForAsync(reqId, contextToken, String(id || ''), file || 'plugin.js', content || '')), x => toNullProtoClone(x && Object_hasOwn(x, 'data') && x.data ? x.data : x))),
       writeFile: (id, file, content) => safeJsonParse(native && native.pluginWriteFor ? native.pluginWriteFor(contextToken, String(id || ''), file || 'plugin.js', content || '') : '{"ok":false}', defineFrozenRecord({ ok: false })),
       create: (spec) => safeJsonParse(native && native.pluginCreateFor ? native.pluginCreateFor(contextToken, safeJsonStringify(spec || createNullRecord())) : '{"ok":false}', defineFrozenRecord({ ok: false })),
       setEnabled: (id, en) => safeJsonParse(native && native.pluginSetEnabledFor ? native.pluginSetEnabledFor(contextToken, String(id || ''), !!en) : '{"ok":false}', defineFrozenRecord({ ok: false })),
@@ -868,7 +932,7 @@
       remove: (id) => safeJsonParse(native && native.pluginDeleteFor ? native.pluginDeleteFor(contextToken, String(id || '')) : '{"ok":false}', defineFrozenRecord({ ok: false })),
       installZipUrl: (url) => makeRpc((reqId) => native.pluginInstallZipUrlForAsync(reqId, contextToken, String(url || ''))),
       hotReload: (id) => reloadScopedPlugin(contextToken, pluginId, id),
-      hotReloadAsync: (id) => Promise_resolve(reloadScopedPlugin(contextToken, pluginId, id)),
+      hotReloadAsync: (id) => sealSafePromise(Promise_resolve(reloadScopedPlugin(contextToken, pluginId, id))),
       reloadAll: () => reloadAllScopedPlugins(contextToken),
       permissions: (targetId) => safeJsonParse(native && native.privilegeStatus ? native.privilegeStatus(String(targetId || pluginId)) : '{}', defineFrozenRecord({ ok: false })),
       matrix: priv.matrix,
@@ -876,7 +940,7 @@
     });
   }
   function createScopedInvokeAiTool(contextToken) {
-    return (name, args) => new Promise_Ctor((resolve, reject) => {
+    return (name, args) => sealSafePromise(new Promise_Ctor((resolve, reject) => {
       const toolName = String(name || '');
       const t = Map_get(aiTools, toolName);
       if (!t) {
@@ -897,6 +961,7 @@
         const safeArgs = (args && typeof args === 'object') ? toNullProtoClone(args) : createNullRecord();
         const rawOut = t.handler(safeArgs);
         if (rawOut && typeof rawOut === 'object' && Object_getPrototypeOf(rawOut) === Promise_prototype) {
+          sealSafePromise(rawOut);
           Promise_then(rawOut, (val) => resolve(toNullProtoClone(val)), (err) => reject(err));
         } else {
           resolve(toNullProtoClone(rawOut));
@@ -904,7 +969,7 @@
       } catch (err) {
         reject(err);
       }
-    });
+    }));
   }
   function bindApi(extraProps, contextToken, pluginId) {
     const tok = String(contextToken || '');
@@ -969,12 +1034,24 @@
     return domId ? document.getElementById(domId) : null;
   }
 
+  function runPluginCleanups(id) {
+    const stops = Map_get(cleanups, id);
+    Map_delete(cleanups, id);
+    if (Array_isArray(stops)) {
+      for (let i = 0; i < stops.length; i++) {
+        const stop = stops[i];
+        if (typeof stop === 'function') {
+          try { stop(); } catch (_) {}
+        }
+      }
+    }
+  }
+
   function unmountPlugin(id) {
     if (native && typeof native.revokePluginContext === 'function') {
       try { native.revokePluginContext(runtimeSecret, id); } catch (_) {}
     }
-    for (const stop of Map_get(cleanups, id) || []) { try { stop(); } catch(_) {} }
-    Map_delete(cleanups, id);
+    runPluginCleanups(id);
     const pluginTimers = Map_get(timers, id);
     if (pluginTimers) {
       Set_forEach(pluginTimers, (timer) => clearTimeout_fn(timer));
@@ -993,11 +1070,15 @@
     try {
       if (prev.instance && typeof prev.instance.unmount === 'function') prev.instance.unmount();
     } catch (e) { console.error('[UnmountErr]', id, e); }
-    for (const stop of Map_get(cleanups, id) || []) { try { stop(); } catch(_) {} }
-    Map_delete(cleanups, id);
+    runPluginCleanups(id);
     if (prev.rootEl && prev.rootEl.parentNode) prev.rootEl.parentNode.removeChild(prev.rootEl);
     if (prev.styleEl && prev.styleEl.parentNode) prev.styleEl.parentNode.removeChild(prev.styleEl);
-    Array_forEach(prev.tools || [], (tn) => Map_delete(aiTools, tn));
+    const prevTools = prev.tools;
+    if (Array_isArray(prevTools)) {
+      for (let i = 0; i < prevTools.length; i++) {
+        Map_delete(aiTools, prevTools[i]);
+      }
+    }
     Map_delete(mountedPlugins, id);
   }
 
@@ -1053,7 +1134,7 @@
       const slotName = (Object_hasOwn(manifest, 'slot') && manifest.slot) ? String(manifest.slot) : '';
       const code=CarOS.plugins.readFile(id,entryName);
       const css=styleName ? CarOS.plugins.readFile(id,styleName) : '';
-      if(!code.trim()) throw new Error('插件入口为空');
+      if(!String_trim(String(code || ''))) throw new Error('插件入口为空');
       const bindRes=safeJsonParse(native && typeof native.bindPluginContext==='function' ? native.bindPluginContext(runtimeSecret,id) : '{}', defineFrozenRecord({ok:false}));
       if(!isResultOk(bindRes) || !Object_hasOwn(bindRes, 'contextToken') || !bindRes.contextToken) {
         throw new Error((bindRes && Object_hasOwn(bindRes, 'error') && bindRes.error) || '宿主插件上下文句柄签发失败');
@@ -1067,11 +1148,11 @@
         if(slotName==='extra-cards'||slotName==='overlay'){rootEl.style.width='auto';rootEl.style.height='auto';}
         slotParent.appendChild(rootEl);
       }
-      if(css&&css.trim()){styleEl=document.createElement('style');styleEl.setAttribute('data-plugin-id',id);styleEl.textContent=css;document.head.appendChild(styleEl);}
+      if(css&&String_trim(String(css))){styleEl=document.createElement('style');styleEl.setAttribute('data-plugin-id',id);styleEl.textContent=css;document.head.appendChild(styleEl);}
       const registeredTools=[];
       const scopedApi=bindApi({
         registerAiTool:(name,description,parameters,handler)=>{
-          const toolName = String(name || '').trim();
+          const toolName = String_trim(String(name || ''));
           if (!toolName || typeof handler !== 'function') return false;
           const existing = Map_get(aiTools, toolName);
           if (existing && existing.pluginId !== id) return false;
@@ -1105,8 +1186,7 @@
       }
       console.error('[MountErr]',id,err);
       if(native && native.reportPluginDiagnostics) native.reportPluginDiagnostics(id,'mount',false,String(err&&err.message||err));
-      for(const stop of Map_get(cleanups, id)||[]){try{stop();}catch(_){}}
-      Map_delete(cleanups, id);
+      runPluginCleanups(id);
       if(rootEl&&rootEl.parentNode)rootEl.parentNode.removeChild(rootEl);
       if(styleEl&&styleEl.parentNode)styleEl.parentNode.removeChild(styleEl);
       Map_forEach(aiTools, (entry, name) => {
@@ -1142,8 +1222,8 @@
 
   Object_defineProperty(window, '__carosHotReload', defineFrozenRecord({
     value: function (id, oneTimeTicket) {
-      const targetId = String(id || '').trim();
-      const rawTicket = String(oneTimeTicket || '').trim();
+      const targetId = typeof id === 'string' ? String_trim(id) : String_trim(String(id || ''));
+      const rawTicket = typeof oneTimeTicket === 'string' ? String_trim(oneTimeTicket) : '';
       if (!targetId || !rawTicket || !native || typeof native.consumeHotReloadTicket !== 'function' || !native.consumeHotReloadTicket(rawTicket, targetId)) {
         return defineFrozenRecord({ ok: false, denied: true, forgedCaller: true, error: '拒绝未授权或已核销的全局热重载票据' });
       }
@@ -1155,10 +1235,23 @@
   }));
   function bootAllPlugins() {
     if (modalDepth > 0) { modalOwner = currentId; setModalOpen(false); }
-    Array_forEach(Array_from(Map_keys(mountedPlugins)), (id) => unmountPlugin(id));
+    const mountedIds = [];
+    Map_forEach(mountedPlugins, (_, id) => { Array_push(mountedIds, id); });
+    for (let i = 0; i < mountedIds.length; i++) {
+      unmountPlugin(mountedIds[i]);
+    }
     const list = CarOS.plugins.list();
-    Array_forEach(list, m => { if (m && Object_hasOwn(m, 'id') && m.id) inOwner(m.id, () => mountFor(m, false))(); });
-    emit('plugins.ready', defineFrozenRecord({ count: list.length }));
+    if (Array_isArray(list)) {
+      for (let i = 0; i < list.length; i++) {
+        const m = list[i];
+        if (m && Object_hasOwn(m, 'id') && m.id) {
+          inOwner(m.id, () => mountFor(m, false))();
+        }
+      }
+      emit('plugins.ready', defineFrozenRecord({ count: list.length }));
+    } else {
+      emit('plugins.ready', defineFrozenRecord({ count: 0 }));
+    }
   }
   window.addEventListener('DOMContentLoaded', () => {
     console.log('[CarOSBoot] DOM ready');
@@ -1181,7 +1274,7 @@
         const type=mapApps[preferred];
         if(type!==CarOS.config.get().nav_map)setDashboardUiConfig('nav_map',type);
         const r=CarOS.pip.open(type);
-        if(!retry && r && !isResultOk(r) && /尚未就绪/.test(r.error||''))setTimeout_fn(()=>openMap(true),2500);
+        if(!retry && r && !isResultOk(r) && RegExp_test(/尚未就绪/, String(r.error||'')))setTimeout_fn(()=>openMap(true),2500);
       };
       setTimeout_fn(openMap, 3000);
     }
