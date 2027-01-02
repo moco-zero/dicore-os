@@ -17,14 +17,20 @@ import android.media.session.PlaybackState
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.Base64
 import android.view.KeyEvent
+import cc.dicore.caros.MainActivity
 import cc.dicore.caros.ffi.RustCoreBridge
 import cc.dicore.caros.pip.MapPackageCatalog
+import cc.dicore.caros.pip.PipDisplayHost
+import cc.dicore.caros.shizuku.ShizukuPrivilegeClient
+import cc.dicore.caros.shizuku.Uid2000PrivilegeEngine
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.util.Locale
+import java.util.concurrent.Executors
 
 /**
  * 汽水音乐（`com.luna.music*` / `com.ss.android.soda.music`）及车载音乐全系 `MediaSession` 原生直连、
@@ -111,6 +117,37 @@ object SodaMusicController {
     private var lockedSongArtist: String = ""
     private val rollingLyricHistory = ArrayDeque<String>()
 
+    /** 冷启动汽水音乐后等待 `MediaSession` 上线自动触发 `play()` 的有效窗口（毫秒）。 */
+    const val DEFAULT_COLD_START_TTL_MS: Long = 6_000L
+
+    /** `UID 2000` 后台拉起汽水音乐后将迪核桌面平滑切回前台的缓冲延迟（毫秒）。 */
+    private const val RETURN_HOST_FOREGROUND_DELAY_MS: Long = 450L
+
+    /** 冷启动音乐应用建连期的五阶梯轮询兜底时间点（毫秒，覆盖 DiLink 4.0 实车 `1.8s ~ 3.5s` 冷启动建会话耗时）。 */
+    internal val COLD_START_RETRY_STEP_DELAYS_MS: LongArray =
+        longArrayOf(700L, 1_500L, 2_500L, 3_800L, 5_000L)
+
+    private val coldStartWorker = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "dicore-music-coldstart").apply { isDaemon = true }
+    }
+
+    /** 可注入单调时钟（供 L3 单元测试推进冷启动 6 秒有效期与多阶梯重试）。 */
+    internal var clockMsProvider: () -> Long = { SystemClock.uptimeMillis() }
+
+    /** 可选测试钩子：记录冷启动唤醒所采用的实际启动通道（`"uid2000"` | `"foreground_activity"` | `"accessibility"` | `"app_context"`）。 */
+    @Volatile
+    internal var lastWakeChannelForTest: String = ""
+        private set
+
+    /** 累计在冷启动会话上线或阶梯轮询中触发 `play()` 的次数（供 L3 单元测试验证上线即播与进入播放态立即停试）。 */
+    @Volatile
+    internal var coldStartAutoPlayTriggerCountForTest: Int = 0
+        private set
+
+    private var pendingColdStartPlayPkg: String = ""
+    private var pendingColdStartExpireAtMs: Long = 0L
+    private val scheduledColdStartRunnables = ArrayList<Runnable>()
+
     /** 可选测试桩：注入模拟的活跃控制器操作钩子（供 Robolectric L3 无头测试验证定向播控与 `playFromSearch`）。 */
     internal interface TransportTestHook {
         val packageName: String
@@ -128,6 +165,7 @@ object SodaMusicController {
     /** 重置全部内存缓存与会话监听（供服务断开或 L3 单元测试隔离使用）。 */
     fun resetStateForTest() {
         unregisterSessionListeners()
+        clearPendingColdStartPlay()
         synchronized(stateLock) {
             cachedCoverKey = ""
             cachedCoverDataUrl = ""
@@ -135,16 +173,28 @@ object SodaMusicController {
             lockedSongArtist = ""
             rollingLyricHistory.clear()
         }
+        clockMsProvider = { SystemClock.uptimeMillis() }
+        lastWakeChannelForTest = ""
+        coldStartAutoPlayTriggerCountForTest = 0
         transportHookForTest = null
     }
 
-    /** 判断指定包名是否属于汽水音乐家族。 */
-    fun isSodaMusicPackage(rawPkg: String?): Boolean {
+    /** 判断指定包名（或应用展示标题）是否属于汽水音乐全变体家族。 */
+    @JvmOverloads
+    fun isSodaMusicPackage(rawPkg: String?, appLabel: String? = null): Boolean {
         val low = rawPkg?.trim()?.lowercase(Locale.ROOT).orEmpty()
-        if (low.isEmpty()) return false
-        return low in SODA_MUSIC_PACKAGES ||
-            low.startsWith("com.luna.music") ||
-            low.startsWith("com.ss.android.soda")
+        if (low == "cc.dicore.caros" || low == "com.xiaodi.caros") return false
+        if (low.isNotEmpty() && (
+                low in SODA_MUSIC_PACKAGES ||
+                    low.startsWith("com.luna.") ||
+                    low.contains("soda.music") ||
+                    low.startsWith("com.ss.android.soda")
+                )
+        ) {
+            return true
+        }
+        val lbl = appLabel?.trim().orEmpty()
+        return lbl.contains("汽水音乐")
     }
 
     /** 解析音乐包名对应的友好中文应用名称（消除未播放或无副标题时回退显示“酷狗音乐车机版”的问题）。 */
@@ -199,6 +249,7 @@ object SodaMusicController {
                 return sodaPkg
             }
         }
+        scanDynamicInstalledSodaMusicPackage(pm)?.let { return it }
         synchronized(stateLock) {
             activeBindings.keys.firstOrNull { isSodaMusicPackage(it) }?.let { return it }
             activeBindings.keys.firstOrNull()?.let { return it }
@@ -209,6 +260,34 @@ object SodaMusicController {
             }
         }
         return saved
+    }
+
+    /**
+     * 动态扫描车机已安装应用中所有标题含 `"汽水音乐"` 或包名含 `com.luna.` / `soda.music` 的可启动变体包（覆盖共存版与车友定制版）。
+     */
+    private fun scanDynamicInstalledSodaMusicPackage(pm: android.content.pm.PackageManager?): String? {
+        if (pm == null) return null
+        val apps = runCatching { pm.getInstalledApplications(0) }.getOrNull().orEmpty()
+        for (ai in apps) {
+            val pkg = ai.packageName?.trim().orEmpty()
+            if (pkg.isEmpty()) continue
+            val lbl = MapPackageCatalog.resolveInstalledAppLabelOrNull(pm, ai)
+            if (isSodaMusicPackage(pkg, lbl) && MapPackageCatalog.resolveLaunchIntent(pm, pkg) != null) {
+                return pkg
+            }
+        }
+        val probe = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val activities = runCatching { pm.queryIntentActivities(probe, 0) }.getOrNull().orEmpty()
+        for (ri in activities) {
+            val pkg = ri.activityInfo?.packageName?.trim().orEmpty()
+            if (pkg.isEmpty()) continue
+            val lbl = runCatching { ri.loadLabel(pm)?.toString()?.trim() }.getOrNull()
+                ?: MapPackageCatalog.resolveInstalledAppLabelOrNull(pm, ri.activityInfo?.applicationInfo)
+            if (isSodaMusicPackage(pkg, lbl) && MapPackageCatalog.resolveLaunchIntent(pm, pkg) != null) {
+                return pkg
+            }
+        }
+        return null
     }
 
     /**
@@ -252,7 +331,7 @@ object SodaMusicController {
         val pkg = rawPkg.trim()
         if (pkg.isEmpty() || !MediaNotificationService.isAllowedMediaSourcePackage(pkg)) return
         val controller = runCatching { MediaController(context.applicationContext, token) }.getOrNull() ?: return
-        attachSingleController(context.applicationContext, controller)
+        attachSingleController(context.applicationContext, controller, explicitPkg = pkg)
     }
 
     private fun bindActiveControllers(context: Context, controllers: List<MediaController>) {
@@ -276,22 +355,32 @@ object SodaMusicController {
         }
     }
 
-    private fun attachSingleController(appCtx: Context, controller: MediaController) {
-        val pkg = controller.packageName?.trim().orEmpty()
+    private fun attachSingleController(
+        appCtx: Context,
+        controller: MediaController,
+        explicitPkg: String? = null
+    ) {
+        val pkg = explicitPkg?.trim()?.takeIf { it.isNotEmpty() }
+            ?: controller.packageName?.trim().orEmpty()
         if (pkg.isEmpty() || !MediaNotificationService.isAllowedMediaSourcePackage(pkg)) return
         synchronized(stateLock) {
             val existing = activeBindings[pkg]
             if (existing != null && existing.controller.sessionToken == controller.sessionToken) {
+                // 会话已绑定但仍可能处于冷启动待开播窗口，立即复检触发一次
+                checkAndTriggerPendingColdStartOnController(appCtx, pkg, controller)
                 return
             }
             existing?.let { runCatching { it.controller.unregisterCallback(it.callback) } }
             val cb = object : MediaController.Callback() {
                 override fun onMetadataChanged(metadata: MediaMetadata?) {
-                    pushFromController(appCtx, controller)
+                    pushFromController(appCtx, controller, pkg)
                 }
 
                 override fun onPlaybackStateChanged(state: PlaybackState?) {
-                    pushFromController(appCtx, controller)
+                    if (isPlaybackStatePlaying(state) && isPendingColdStartMatch(appCtx, pkg)) {
+                        clearPendingColdStartPlay()
+                    }
+                    pushFromController(appCtx, controller, pkg)
                 }
 
                 override fun onSessionDestroyed() {
@@ -304,11 +393,185 @@ object SodaMusicController {
             runCatching { controller.registerCallback(cb, mainHandler) }
             activeBindings[pkg] = ControllerBinding(pkg, controller, cb)
         }
-        pushFromController(appCtx, controller)
+        checkAndTriggerPendingColdStartOnController(appCtx, pkg, controller)
+        pushFromController(appCtx, controller, pkg)
     }
 
-    private fun pushFromController(context: Context, controller: MediaController) {
-        val pkg = controller.packageName?.trim().orEmpty()
+    /**
+     * 登记冷启动待自动开播状态（`ttlMs = 6000ms`），并同时挂载 `700 / 1500 / 2500 / 3800 / 5000ms` 五阶梯轮询兜底：
+     * - 一旦汽水音乐 `MediaSession` 通过 `OnActiveSessionsChangedListener` 或 `MediaNotificationService.onNotificationPosted` 上线，
+     *   [attachSingleController] 0 延迟立即调用 `transportControls.play()`；
+     * - 若上线瞬间播放器内部解码器尚未准备完毕，后续阶梯轮询会自动补发 `play()`，一旦进入 `STATE_PLAYING` 立即停止全部重试并刷新歌词卡。
+     */
+    fun armPendingColdStartPlay(
+        context: Context,
+        targetPkg: String,
+        ttlMs: Long = DEFAULT_COLD_START_TTL_MS
+    ) {
+        val cleanPkg = targetPkg.trim()
+        if (cleanPkg.isEmpty()) return
+        val appCtx = context.applicationContext ?: context
+        clearPendingColdStartPlay()
+        synchronized(stateLock) {
+            pendingColdStartPlayPkg = cleanPkg
+            pendingColdStartExpireAtMs = clockMsProvider() + ttlMs.coerceIn(1_000L, 15_000L)
+            for (delayMs in COLD_START_RETRY_STEP_DELAYS_MS) {
+                val stepTask = Runnable {
+                    executeColdStartLadderStep(appCtx, delayMs)
+                }
+                scheduledColdStartRunnables.add(stepTask)
+                mainHandler.postDelayed(stepTask, delayMs)
+            }
+        }
+    }
+
+    /** 清空待自动开播挂起状态并取消所有尚未触发的阶梯重试定时器。 */
+    fun clearPendingColdStartPlay() {
+        val toCancel: List<Runnable>
+        synchronized(stateLock) {
+            pendingColdStartPlayPkg = ""
+            pendingColdStartExpireAtMs = 0L
+            toCancel = scheduledColdStartRunnables.toList()
+            scheduledColdStartRunnables.clear()
+        }
+        for (r in toCancel) {
+            mainHandler.removeCallbacks(r)
+        }
+    }
+
+    internal fun hasPendingColdStartPlayForTest(): Boolean = synchronized(stateLock) {
+        pendingColdStartPlayPkg.isNotEmpty() && clockMsProvider() < pendingColdStartExpireAtMs
+    }
+
+    /** 供 L3 单元测试模拟汽水音乐进程完成冷启动并注册上线 `MediaSession` 时的即时触发路径。 */
+    internal fun notifySessionOnlineForTest(context: Context, pkg: String): Boolean {
+        val cleanPkg = pkg.trim()
+        if (!isPendingColdStartMatch(context, cleanPkg)) return false
+        val hook = transportHookForTest
+        if (hook != null && (hook.packageName == cleanPkg || isSodaMusicPackage(hook.packageName))) {
+            if (!hook.isPlaying) {
+                coldStartAutoPlayTriggerCountForTest++
+                hook.play()
+            }
+            if (hook.isPlaying) {
+                clearPendingColdStartPlay()
+            }
+            return true
+        }
+        val ctrl = findBestControllerForControl(cleanPkg) ?: return false
+        checkAndTriggerPendingColdStartOnController(context.applicationContext ?: context, cleanPkg, ctrl)
+        return true
+    }
+
+    private fun isPendingColdStartMatch(context: Context?, candidatePkg: String): Boolean {
+        val clean = candidatePkg.trim()
+        if (clean.isEmpty()) return false
+        val pending: String
+        val expireAt: Long
+        synchronized(stateLock) {
+            pending = pendingColdStartPlayPkg
+            expireAt = pendingColdStartExpireAtMs
+        }
+        if (pending.isEmpty()) return false
+        if (clockMsProvider() >= expireAt) {
+            clearPendingColdStartPlay()
+            return false
+        }
+        if (clean.equals(pending, ignoreCase = true)) return true
+        val pm = context?.packageManager
+        val candLbl = MapPackageCatalog.resolveInstalledAppLabelOrNull(pm, clean)
+        val pendLbl = MapPackageCatalog.resolveInstalledAppLabelOrNull(pm, pending)
+        return isSodaMusicPackage(clean, candLbl) && isSodaMusicPackage(pending, pendLbl)
+    }
+
+    private fun checkAndTriggerPendingColdStartOnController(
+        appCtx: Context,
+        pkg: String,
+        controller: MediaController
+    ) {
+        if (!isPendingColdStartMatch(appCtx, pkg)) return
+        transportHookForTest?.let { hook ->
+            if (hook.packageName == pkg || isSodaMusicPackage(hook.packageName)) {
+                if (hook.isPlaying) {
+                    clearPendingColdStartPlay()
+                    return
+                }
+                coldStartAutoPlayTriggerCountForTest++
+                hook.play()
+                if (hook.isPlaying) {
+                    clearPendingColdStartPlay()
+                }
+                return
+            }
+        }
+        val pb = runCatching { controller.playbackState }.getOrNull()
+        if (isPlaybackStatePlaying(pb)) {
+            clearPendingColdStartPlay()
+            return
+        }
+        coldStartAutoPlayTriggerCountForTest++
+        runCatching { controller.transportControls.play() }
+        if (isPlaybackStatePlaying(runCatching { controller.playbackState }.getOrNull())) {
+            clearPendingColdStartPlay()
+        }
+    }
+
+    private fun executeColdStartLadderStep(appCtx: Context, stepDelayMs: Long) {
+        val pendingPkg: String
+        val expireAt: Long
+        synchronized(stateLock) {
+            pendingPkg = pendingColdStartPlayPkg
+            expireAt = pendingColdStartExpireAtMs
+        }
+        if (pendingPkg.isEmpty()) return
+        if (clockMsProvider() >= expireAt) {
+            clearPendingColdStartPlay()
+            return
+        }
+
+        transportHookForTest?.let { hook ->
+            if (hook.packageName == pendingPkg || isSodaMusicPackage(hook.packageName)) {
+                if (hook.isPlaying) {
+                    clearPendingColdStartPlay()
+                    return
+                }
+                coldStartAutoPlayTriggerCountForTest++
+                hook.play()
+                if (hook.isPlaying) {
+                    clearPendingColdStartPlay()
+                }
+                return
+            }
+        }
+
+        val ctrl = findBestControllerForControl(pendingPkg)
+        if (ctrl != null) {
+            val pb = runCatching { ctrl.playbackState }.getOrNull()
+            if (isPlaybackStatePlaying(pb)) {
+                clearPendingColdStartPlay()
+                pushFromController(appCtx, ctrl, pendingPkg)
+                return
+            }
+            coldStartAutoPlayTriggerCountForTest++
+            runCatching { ctrl.transportControls.play() }
+            if (isPlaybackStatePlaying(runCatching { ctrl.playbackState }.getOrNull())) {
+                clearPendingColdStartPlay()
+            }
+            pushFromController(appCtx, ctrl, pendingPkg)
+            return
+        }
+
+        // 会话尚未注册上线：发送定向 MEDIA_BUTTON 唤醒广播（中后段阶梯同步辅以系统音频媒体播放键）
+        coldStartAutoPlayTriggerCountForTest++
+        sendTargetedMediaButtonBroadcast(appCtx, pendingPkg, KeyEvent.KEYCODE_MEDIA_PLAY)
+        if (stepDelayMs >= 2_500L) {
+            dispatchGlobalAudioMediaKey(appCtx, KeyEvent.KEYCODE_MEDIA_PLAY)
+        }
+    }
+
+    private fun pushFromController(context: Context, controller: MediaController, explicitPkg: String? = null) {
+        val pkg = explicitPkg?.trim()?.takeIf { it.isNotEmpty() }
+            ?: controller.packageName?.trim().orEmpty()
         if (pkg.isEmpty()) return
         val meta = runCatching { controller.metadata }.getOrNull()
         val pb = runCatching { controller.playbackState }.getOrNull()
@@ -732,16 +995,12 @@ object SodaMusicController {
             if (invoked) return true
         }
 
-        // 若是播放/切换播放指令且目标音乐应用尚未建立会话，先定向发送 MEDIA_BUTTON 广播或温和拉起唤醒
+        // 若是播放/切换播放指令且目标音乐应用尚未建立会话（冷态）：登记 6s 待开播状态 + 可靠拉起 + 会话上线 0 延迟开播与五阶梯重试
         val wantsPlay = cmd == "play" || ((cmd == "play_pause" || cmd.isEmpty()) && !isCurrentlyPlaying())
         if (wantsPlay && targetPkg.isNotBlank()) {
+            armPendingColdStartPlay(context, targetPkg, ttlMs = DEFAULT_COLD_START_TTL_MS)
             sendTargetedMediaButtonBroadcast(context, targetPkg, KeyEvent.KEYCODE_MEDIA_PLAY)
             if (wakeMusicPackageBackgroundOrLaunch(context, targetPkg)) {
-                mainHandler.postDelayed({
-                    findBestControllerForControl(targetPkg)?.let { c ->
-                        runCatching { c.transportControls.play() }
-                    } ?: dispatchGlobalAudioMediaKey(context, KeyEvent.KEYCODE_MEDIA_PLAY)
-                }, 900L)
                 return true
             }
         }
@@ -861,8 +1120,9 @@ object SodaMusicController {
             }
         }
 
-        // 4. 兜底唤醒目标汽水音乐并延迟触发会话 playFromSearch / play()
+        // 4. 兜底冷启动唤醒目标汽水音乐并挂载多阶梯会话 playFromSearch / play()
         val woke = if (targetPkg.isNotBlank()) {
+            armPendingColdStartPlay(context, targetPkg, ttlMs = DEFAULT_COLD_START_TTL_MS)
             wakeMusicPackageBackgroundOrLaunch(context, targetPkg)
         } else {
             false
@@ -872,10 +1132,8 @@ object SodaMusicController {
             if (lateCtrl != null) {
                 runCatching { lateCtrl.transportControls.playFromSearch(searchPhrase, extras) }
                 runCatching { lateCtrl.transportControls.play() }
-            } else {
-                dispatchGlobalAudioMediaKey(context, KeyEvent.KEYCODE_MEDIA_PLAY)
             }
-        }, 1_100L)
+        }, 1_500L)
 
         return JSONObject()
             .put("ok", woke || targetPkg.isNotBlank())
@@ -942,12 +1200,114 @@ object SodaMusicController {
         }.getOrDefault(false)
     }
 
-    private fun wakeMusicPackageBackgroundOrLaunch(context: Context, pkg: String): Boolean {
+    /**
+     * 冷态唤醒目标音乐应用进程（专治 DiLink 4.0 后台关联启动拦截器静默吞掉 `AccessibilityService.startActivity` 的缺陷）：
+     * 1. **优先级 ①（`UID 2000` 特权唤醒）**：当 `Shizuku` 已授权或 `LocalADB` 已授信时，执行 `am start -n <pkg>/<launchCls>` 可靠拉起进程，
+     *    若迪核原本处于前台（`MainActivity.isCurrentlyResumed()`），在 `450ms` 后自动将 `cc.dicore.caros/.MainActivity` 拉回前台保持桌面不丢失；
+     * 2. **优先级 ②（无 `UID 2000` 前台关联直拉）**：优先通过当前前台 `MainActivity.getActiveActivity()?.startActivity(launch)` 直接拉起
+     *    （彻底规避后台 Service `startActivity` 被 ROM 静默吞掉），仅在无活跃前台 Activity 时才回退 `CarAccessibilityService` 与 `applicationContext`。
+     */
+    internal fun wakeMusicPackageBackgroundOrLaunch(context: Context, pkg: String): Boolean {
         val pm = context.packageManager ?: return false
         val launch = MapPackageCatalog.resolveLaunchIntent(pm, pkg) ?: return false
+        val hostWasResumed = MainActivity.isCurrentlyResumed()
+        val selfPkg = context.packageName
+
+        val resolvedComp = launch.component ?: runCatching {
+            pm.resolveActivity(launch, 0)?.activityInfo?.let { ai ->
+                if (!ai.packageName.isNullOrBlank() && !ai.name.isNullOrBlank()) {
+                    ComponentName(ai.packageName, ai.name)
+                } else null
+            }
+        }.getOrNull()
+
+        // ① UID 2000（Shizuku / LocalADB）已就绪：am start 可靠唤醒 + 450ms 自动切回迪核前台
+        if ((Uid2000PrivilegeEngine.isUid2000Ready(allowBlockingAdbProbe = false) ||
+                ShizukuPrivilegeClient.isAuthorized()) &&
+            resolvedComp != null &&
+            PipDisplayHost.isSafeShellPackageName(resolvedComp.packageName) &&
+            PipDisplayHost.isSafeShellComponentClass(resolvedComp.className)
+        ) {
+            lastWakeChannelForTest = "uid2000"
+            val wakeCmd = "am start --activity-single-top -n ${resolvedComp.packageName}/${resolvedComp.className}"
+            val dispatchWake = {
+                val res = Uid2000PrivilegeEngine.execPrivilegedCommand(
+                    cmd = wakeCmd,
+                    timeoutMs = 3_000,
+                    allowAdbEnroll = false
+                )
+                res.optBoolean("ok", false)
+            }
+            if (ShizukuPrivilegeClient.syncWorkerForTest) {
+                dispatchWake()
+            } else {
+                coldStartWorker.execute { runCatching { dispatchWake() } }
+            }
+            if (hostWasResumed && PipDisplayHost.isSafeShellPackageName(selfPkg)) {
+                mainHandler.postDelayed({
+                    val returnCmd =
+                        "am start --activity-reorder-to-front --activity-single-top -n $selfPkg/.MainActivity"
+                    if (ShizukuPrivilegeClient.syncWorkerForTest) {
+                        Uid2000PrivilegeEngine.execPrivilegedCommand(returnCmd, timeoutMs = 2_500, allowAdbEnroll = false)
+                    } else {
+                        coldStartWorker.execute {
+                            runCatching {
+                                Uid2000PrivilegeEngine.execPrivilegedCommand(
+                                    returnCmd,
+                                    timeoutMs = 2_500,
+                                    allowAdbEnroll = false
+                                )
+                            }
+                        }
+                    }
+                }, RETURN_HOST_FOREGROUND_DELAY_MS)
+            }
+            return true
+        }
+
+        // ② 无 UID 2000：优先通过当前前台 MainActivity 直接前台关联拉起（绝不再优先走易被静默吞掉的后台 Service startActivity）
+        val activeActivity = MainActivity.getActiveActivity()?.takeIf { !it.isFinishing }
+        if (activeActivity != null) {
+            val startedFromFg = runCatching {
+                val fgLaunch = Intent(launch).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                activeActivity.startActivity(fgLaunch)
+                true
+            }.getOrDefault(false)
+            if (startedFromFg) {
+                lastWakeChannelForTest = "foreground_activity"
+                if (hostWasResumed && CarAccessibilityService.isConnected()) {
+                    mainHandler.postDelayed({
+                        val backToDesktop = Intent(context, MainActivity::class.java).apply {
+                            addFlags(
+                                Intent.FLAG_ACTIVITY_NEW_TASK or
+                                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                                    Intent.FLAG_ACTIVITY_NO_ANIMATION
+                            )
+                        }
+                        CarAccessibilityService.launchActivitySafe(backToDesktop)
+                    }, 550L)
+                }
+                return true
+            }
+        }
+
+        // ③ 无前台 Activity（如后台悬浮胶囊双击或方控按键触发）时才回退无障碍服务上下文与 applicationContext
         launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        return CarAccessibilityService.launchActivitySafe(launch) ||
-            runCatching { context.startActivity(launch); true }.getOrDefault(false)
+        if (CarAccessibilityService.launchActivitySafe(launch)) {
+            lastWakeChannelForTest = "accessibility"
+            return true
+        }
+        val appStarted = runCatching {
+            context.startActivity(launch)
+            true
+        }.getOrDefault(false)
+        if (appStarted) {
+            lastWakeChannelForTest = "app_context"
+        }
+        return appStarted
     }
 
     private fun dispatchGlobalAudioMediaKey(context: Context, keyCode: Int): Boolean {
