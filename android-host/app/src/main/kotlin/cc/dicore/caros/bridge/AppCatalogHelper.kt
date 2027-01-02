@@ -1,5 +1,6 @@
 package cc.dicore.caros.bridge
 
+import android.app.ActivityOptions
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
@@ -7,13 +8,25 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.drawable.Drawable
+import android.os.Build
+import android.os.Bundle
+import android.os.Looper
 import android.util.Base64
+import android.view.Display
+import cc.dicore.caros.MainActivity
 import cc.dicore.caros.pip.MapPackageCatalog
 import cc.dicore.caros.pip.PipDisplayHost
 import cc.dicore.caros.service.CarAccessibilityService
+import cc.dicore.caros.service.SodaBgAudioHost
+import cc.dicore.caros.service.SodaMusicController
+import cc.dicore.caros.shizuku.ShizukuPrivilegeClient
+import cc.dicore.caros.shizuku.Uid2000PrivilegeEngine
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * 车机已安装应用列表检索、双高德/多地图家族智能区分标注、`64x64` PNG Base64 图标有界缓存与应用安全拉起辅助器。
@@ -28,6 +41,9 @@ object AppCatalogHelper {
     internal const val MAX_ICON_CACHE_ENTRIES = 96
 
     private val iconCacheLock = Any()
+    private val appLaunchExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "dicore-app-launch-uid2000").apply { isDaemon = true }
+    }
     private val appIconCache = object : LinkedHashMap<String, String>(96, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean =
             size > MAX_ICON_CACHE_ENTRIES
@@ -196,16 +212,15 @@ object AppCatalogHelper {
         }
         val pm = context.packageManager ?: return false
         val resolvedIntent = MapPackageCatalog.resolveLaunchIntent(pm, cleanPkg) ?: return false
-        resolvedIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        if (CarAccessibilityService.launchActivitySafe(resolvedIntent)) return true
-        return runCatching {
-            context.startActivity(resolvedIntent)
-            true
-        }.getOrDefault(false)
+        return launchAppOnMainDisplay(context, pm, cleanPkg, resolvedIntent)
     }
 
     /**
-     * 按包名或应用名称安全启动目标应用（全系高德/百度地图优先投射入画中画虚拟屏，对应 `CarOSNative.launchApp`）。
+     * 按包名或应用名称安全启动目标应用（全系高德/百度地图优先投射入画中画虚拟屏，对应 `CarOSNative.launchApp`）：
+     * 1. 若目标音乐应用此前曾在离屏微缩虚拟屏 `DiCoreBgAudioHost` 中静默冷启动过，优先通过 `UID 2000` `--display 0`
+     *    或 `ActivityOptions.setLaunchDisplayId(Display.DEFAULT_DISPLAY)` 将其平滑迁回主屏 `Display 0` 全屏展示并移出离屏驻留表；
+     * 2. 普通应用启动优先使用当前前台 `MainActivity.getActiveActivity()?.startActivity(resolvedIntent, opts)`
+     *    （消除 DiLink 4.0 拦截后台无障碍 `Service.startActivity` 静默失败隐患），仅在宿主不在前台时回退无障碍与 `Context`。
      */
     fun launchApp(context: Context, pipHost: PipDisplayHost?, nameOrPkg: String): Boolean {
         val target = nameOrPkg.trim()
@@ -220,6 +235,7 @@ object AppCatalogHelper {
         }
 
         if (pm == null) return false
+        var resolvedPkg = target
         var intent = MapPackageCatalog.resolveLaunchIntent(pm, target)
         if (intent == null) {
             val matches = JSONArray(listInstalledAppsJson(context, target))
@@ -234,16 +250,146 @@ object AppCatalogHelper {
                     ) {
                         return true
                     }
+                    resolvedPkg = matchedPkg
                     intent = MapPackageCatalog.resolveLaunchIntent(pm, matchedPkg)
                 }
             }
         }
         val resolvedIntent = intent ?: return false
+        resolvedIntent.component?.packageName?.takeIf { it.isNotBlank() }?.let { compPkg ->
+            resolvedPkg = compPkg
+        }
+        return launchAppOnMainDisplay(context, pm, resolvedPkg, resolvedIntent)
+    }
+
+    private fun launchAppOnMainDisplay(
+        context: Context,
+        pm: PackageManager,
+        resolvedPkg: String,
+        resolvedIntent: Intent
+    ): Boolean {
+        val mainDisplayOpts = buildMainDisplayOptionsBundle()
+
+        // 协同分支：若目标包此前在离屏微缩虚拟屏 DiCoreBgAudioHost 上静默冷启动过，显式将其迁回主屏 Display 0 全屏展示
+        if (SodaMusicController.isHostedOnBackgroundDisplay(resolvedPkg)) {
+            val launchComp = resolvedIntent.component
+                ?.takeIf { it.packageName.isNotBlank() && it.className.isNotBlank() }
+                ?: SodaBgAudioHost.resolveMainLaunchComponent(pm, resolvedPkg)
+            val moveCmd = launchComp?.let { SodaBgAudioHost.buildMoveToMainDisplayCommand(it) }
+            if (moveCmd != null && Uid2000PrivilegeEngine.isUid2000Ready(allowBlockingAdbProbe = false)) {
+                if (execUid2000MoveToMainDisplayBounded(moveCmd)) {
+                    SodaMusicController.clearHostedOnBackgroundDisplay(resolvedPkg)
+                    return true
+                }
+            }
+            resolvedIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            val movedByIntent = startActivityPrioritizingForegroundHost(context, resolvedIntent, mainDisplayOpts)
+            if (movedByIntent) {
+                SodaMusicController.clearHostedOnBackgroundDisplay(resolvedPkg)
+            }
+            return movedByIntent
+        }
+
         resolvedIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return startActivityPrioritizingForegroundHost(context, resolvedIntent, mainDisplayOpts)
+    }
+
+    private fun buildMainDisplayOptionsBundle(): Bundle? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching {
+                ActivityOptions.makeBasic().setLaunchDisplayId(Display.DEFAULT_DISPLAY).toBundle()
+            }.getOrNull()
+        } else {
+            null
+        }
+
+    private fun execUid2000MoveToMainDisplayBounded(moveCmd: String): Boolean {
+        val callDirect = ShizukuPrivilegeClient.syncWorkerForTest ||
+            Uid2000PrivilegeEngine.testOverride != null ||
+            Looper.myLooper() != Looper.getMainLooper()
+        return if (callDirect) {
+            Uid2000PrivilegeEngine.execPrivilegedCommand(
+                cmd = moveCmd,
+                timeoutMs = 2_500,
+                allowAdbEnroll = false
+            ).optBoolean("ok", false)
+        } else {
+            runCatching {
+                appLaunchExecutor.submit(Callable {
+                    Uid2000PrivilegeEngine.execPrivilegedCommand(
+                        cmd = moveCmd,
+                        timeoutMs = 2_500,
+                        allowAdbEnroll = false
+                    ).optBoolean("ok", false)
+                }).get(2_600L, TimeUnit.MILLISECONDS)
+            }.getOrDefault(false)
+        }
+    }
+
+    /**
+     * 主屏 `Display 0` 应用启动顺序：
+     * 1. 当迪核宿主处于前台可见态（`MainActivity.isCurrentlyResumed()`）时，优先使用前台 `MainActivity.getActiveActivity()?.startActivity(intent, opts)`
+     *    直接关联拉起（彻底规避 DiLink 4.0 静默拦截后台 `AccessibilityService.startActivity` 的隐患）；
+     * 2. 仅当宿主不在前台时才回退 `CarAccessibilityService.launchActivitySafe` 与 `Context.startActivity`。
+     */
+    private fun startActivityPrioritizingForegroundHost(
+        context: Context,
+        resolvedIntent: Intent,
+        opts: Bundle?
+    ): Boolean {
+        val fgActivity = if (MainActivity.isCurrentlyResumed()) {
+            MainActivity.getActiveActivity()?.takeIf { !it.isFinishing }
+        } else {
+            null
+        }
+        if (fgActivity != null) {
+            val startedFromFg = if (opts != null) {
+                runCatching {
+                    fgActivity.startActivity(resolvedIntent, opts)
+                    true
+                }.getOrElse {
+                    runCatching {
+                        fgActivity.startActivity(resolvedIntent)
+                        true
+                    }.getOrDefault(false)
+                }
+            } else {
+                runCatching {
+                    fgActivity.startActivity(resolvedIntent)
+                    true
+                }.getOrDefault(false)
+            }
+            if (startedFromFg) return true
+        }
+
         if (CarAccessibilityService.launchActivitySafe(resolvedIntent)) return true
-        return runCatching {
-            context.startActivity(resolvedIntent)
-            true
-        }.getOrDefault(false)
+
+        // 兜底：若宿主 Activity 实例存活但尚未进入 resumed（如无头单测态），或仅持有 Application Context
+        val nonResumedAct = MainActivity.getActiveActivity()?.takeIf { !it.isFinishing && it !== fgActivity }
+        if (nonResumedAct != null) {
+            val started = runCatching {
+                if (opts != null) nonResumedAct.startActivity(resolvedIntent, opts)
+                else nonResumedAct.startActivity(resolvedIntent)
+                true
+            }.getOrDefault(false)
+            if (started) return true
+        }
+
+        return if (opts != null) {
+            runCatching {
+                context.startActivity(resolvedIntent, opts)
+                true
+            }.getOrElse {
+                runCatching {
+                    context.startActivity(resolvedIntent)
+                    true
+                }.getOrDefault(false)
+            }
+        } else {
+            runCatching {
+                context.startActivity(resolvedIntent)
+                true
+            }.getOrDefault(false)
+        }
     }
 }

@@ -672,7 +672,10 @@ class MainActivity : Activity(), HostEventEmitter {
         if (::layer0PipHost.isInitialized) {
             runCatching { layer0PipHost.releaseVirtualDisplay() }
         }
-        if (activeRef?.get() === this) activeRef = null
+        if (activeRef?.get() === this) {
+            runCatching { SodaMusicController.releaseHostResourcesOnDestroy() }
+            activeRef = null
+        }
         super.onDestroy()
     }
 

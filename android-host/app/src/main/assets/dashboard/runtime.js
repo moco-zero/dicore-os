@@ -1500,7 +1500,13 @@
         if (activeMusicPkg && Array_some(list, a => a && a.pkg === activeMusicPkg)) {
           return activeMusicPkg;
         }
-        const sodaApp = Array_find(list, a => a && RegExp_test(/^(?:com\.luna\.music|com\.ss\.android\.soda)(?:$|\.)/i, String(a.pkg || '')));
+        const sodaApp = Array_find(
+          list,
+          a => a && (
+            RegExp_test(/(?:^com\.luna\.|soda\.music|^com\.ss\.android\.soda)/i, String(a.pkg || '')) ||
+            String_indexOf(String(a.name || ''), '汽水音乐') >= 0
+          )
+        );
         if (sodaApp && sodaApp.pkg) return sodaApp.pkg;
       }
       return (list[0] || createNullRecord()).pkg || '';
