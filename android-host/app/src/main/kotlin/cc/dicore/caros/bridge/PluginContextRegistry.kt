@@ -33,6 +33,45 @@ class PluginContextRegistry(
         private const val MAX_PENDING_HOT_RELOAD_TICKETS: Int = 64
         private val HEX_DIGITS: CharArray = "0123456789abcdef".toCharArray()
 
+        /** 严禁任何 JS 插件通过 `emit` 伪造派发的宿主专有事件集合。 */
+        internal val HOST_EXCLUSIVE_EVENTS: Set<String> = setOf(
+            "rpc.result",
+            "car.telemetry",
+            "car.peripherals",
+            "car.steering",
+            "hardware.key_raw",
+            "host.resumed",
+            "host.settings.open",
+            "host.settings.close",
+            "system.appearance",
+            "pip.visibility",
+            "music.state",
+            "clock.tick",
+            "kv.changed",
+            "theme.changed",
+            "plugins.changed",
+            "plugins.ready",
+            "voice.name"
+        )
+
+        /** 必须持有 `sys.control` 权限域方可跨插件派发的受控控制事件集合。 */
+        internal val SYS_CONTROL_PLUGIN_EVENTS: Set<String> = setOf(
+            "keys.learn_start",
+            "keys.learn_cancel",
+            "keys.learned",
+            "hardware.voice_key",
+            "hardware.phone_key",
+            "reports.clear",
+            "reports.add_supply",
+            "reports.record_now",
+            "ai.capsule_click",
+            "ui.toggleAiChat",
+            "ai.overlay_sync",
+            "ai.voice_state",
+            "ai.state",
+            "linkage.preview"
+        )
+
         /** 反查微内核插件列表，校验目标 `pluginId` 真实已安装且未被停用。 */
         internal fun isPluginInstalledAndEnabled(pluginId: String): Boolean {
             val target = pluginId.trim()
@@ -245,6 +284,46 @@ class PluginContextRegistry(
             .put("ok", true)
             .put("callerPluginId", boundCaller)
             .put("targetPluginId", target)
+            .toString()
+    }
+
+    /**
+     * 校验插件通过 `ctx.api.emit(type, data)` 派发跨插件事件的权限边界，封堵事件总线 Confused Deputy 困惑副手提权：
+     * 1. 宿主专有事件（[HOST_EXCLUSIVE_EVENTS] 与 `speech.*` 前缀）一律硬拒绝；
+     * 2. `linkage.exec_action` 强制核验调用方真实句柄持有 `byd.write`；
+     * 3. [SYS_CONTROL_PLUGIN_EVENTS] 强制核验调用方真实句柄持有 `sys.control`。
+     */
+    fun authorizePluginEvent(callerToken: String?, eventType: String?): String {
+        val ev = eventType?.trim().orEmpty()
+        if (ev.isEmpty()) {
+            return JSONObject().put("ok", false).put("denied", true).put("error", "事件名称不能为空").toString()
+        }
+        if (ev in HOST_EXCLUSIVE_EVENTS || ev.startsWith("speech.")) {
+            return JSONObject()
+                .put("ok", false)
+                .put("denied", true)
+                .put("permission", "host.event.exclusive")
+                .put("error", "安全沙箱禁止插件伪造宿主专有事件: $ev")
+                .toString()
+        }
+        val requiredDomain = when {
+            ev == "linkage.exec_action" -> "byd.write"
+            ev in SYS_CONTROL_PLUGIN_EVENTS -> "sys.control"
+            else -> null
+        }
+        if (requiredDomain == null) {
+            val boundCaller = resolveBoundPluginId(callerToken)
+                ?: return buildForgedCallerDeniedJson(callerToken, "plugin.event")
+            return JSONObject().put("ok", true).put("callerPluginId", boundCaller).put("eventType", ev).toString()
+        }
+        val boundCaller = resolveBoundPluginId(callerToken)
+            ?: return buildForgedCallerDeniedJson(callerToken, requiredDomain)
+        val chk = JSONObject(RustCoreBridge.checkPluginDomain(boundCaller, requiredDomain))
+        if (!chk.optBoolean("ok", false)) return chk.toString()
+        return JSONObject()
+            .put("ok", true)
+            .put("callerPluginId", boundCaller)
+            .put("eventType", ev)
             .toString()
     }
 

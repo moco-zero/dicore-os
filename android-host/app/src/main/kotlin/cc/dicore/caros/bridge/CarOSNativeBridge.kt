@@ -190,6 +190,10 @@ class CarOSNativeBridge(
         contextRegistry.authorizePluginHotReload(callerToken, targetPluginId)
 
     @JavascriptInterface
+    fun authorizePluginEvent(callerToken: String?, eventType: String?): String =
+        contextRegistry.authorizePluginEvent(callerToken, eventType)
+
+    @JavascriptInterface
     fun consumeHotReloadTicket(ticket: String?, pluginId: String?): Boolean =
         contextRegistry.consumeHotReloadTicket(ticket, pluginId)
 

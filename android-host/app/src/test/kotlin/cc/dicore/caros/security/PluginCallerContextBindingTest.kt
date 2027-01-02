@@ -348,7 +348,10 @@ class PluginCallerContextBindingTest {
             assertTrue("初始化必须锁定 Promise_Ctor[Symbol_species] 为不可写不可配置", bodyAfterCapture.contains("defineOwnDataProp(Promise_Ctor, Symbol_species, Promise_Ctor, false, false, false)"))
             assertTrue("初始化必须锁定 Array[Symbol_species] 为不可写不可配置", bodyAfterCapture.contains("defineOwnDataProp(Array, Symbol_species, Array, false, false, false)"))
             assertTrue("必须提供异步 Promise 自有属性封印器 sealSafePromise 防 Promise.prototype.{constructor,then} 劫持", bodyAfterCapture.contains("function sealSafePromise(p)"))
-            assertTrue("makeRpc 必须通过 sealSafePromise 包裹返回 Promise", bodyAfterCapture.contains("return sealSafePromise(new Promise_Ctor("))
+            assertTrue("makeRpcFor 必须通过 sealSafePromise 包裹返回 Promise", bodyAfterCapture.contains("return sealSafePromise(new Promise_Ctor("))
+            assertTrue("__carosEvent 处理 rpc.result 后必须无条件闭合返回，严禁跌落公共事件总线", bodyAfterCapture.contains("if (evType === 'rpc.result')") && !bodyAfterCapture.contains("if (type === 'rpc.result' && Object_hasOwn"))
+            assertTrue("必须拆分内部 emitInternal 与受控 scopedEmit，并经宿主 authorizePluginEvent 鉴权", bodyAfterCapture.contains("function emitInternal(") && bodyAfterCapture.contains("native.authorizePluginEvent("))
+            assertTrue("bindApi 必须按词法 pid 强绑定 onFor/setTimeoutFor/setModalOpenFor/makeRpcFor", bodyAfterCapture.contains("onFor(pid,") && bodyAfterCapture.contains("setTimeoutFor(pid,") && bodyAfterCapture.contains("setModalOpenFor(pid,") && bodyAfterCapture.contains("makeRpcFor(pid,"))
             assertTrue("必须通过无原型 defineFrozenRecord 构造特权闭包容器", bodyAfterCapture.contains("function defineFrozenRecord()"))
             assertTrue("必须提供零 toJSON 触发的自有属性递归序列化器 safeJsonStringify", bodyAfterCapture.contains("function safeJsonStringify(val)"))
             assertTrue("必须提供无原型异步事件/RPC 克隆器 toNullProtoClone 防 Object.prototype.then 劫持", bodyAfterCapture.contains("function toNullProtoClone("))
@@ -402,6 +405,24 @@ class PluginCallerContextBindingTest {
             assertTrue("dashboardToken 越界写 wake_word 必须被 sys.control 拒绝", JSONObject(bridge.setConfigFor(dashToken, "wake_word", "劫持词")).optBoolean("denied", false))
             assertTrue(JSONObject(bridge.setConfigFor(voiceToken, "wake_word", "小迪同学")).optBoolean("ok", false))
             assertEquals("小迪同学", JSONObject(bridge.getConfig()).optString("wake_word"))
+
+            // 5. P1-RT7: 宿主专有事件（含 speech.*）硬拒绝任何插件伪造；跨插件受控事件（linkage.exec_action / keys.* / reports.* / ai.*）强制核验 byd.write 或 sys.control
+            for (hostOnly in listOf("rpc.result", "car.telemetry", "hardware.key_raw", "speech.wake", "speech.final", "kv.changed", "plugins.ready")) {
+                assertFalse("连特权内置插件亦严禁通过 emit 伪造宿主专有事件: $hostOnly", JSONObject(bridge.authorizePluginEvent(settingsToken, hostOnly)).optBoolean("ok", true))
+                assertFalse(JSONObject(bridge.authorizePluginEvent(zeroToken, hostOnly)).optBoolean("ok", true))
+            }
+            val execDenied = JSONObject(bridge.authorizePluginEvent(zeroToken, "linkage.exec_action"))
+            assertFalse("0 权限插件严禁通过 linkage.exec_action 借权控车", execDenied.optBoolean("ok", true))
+            assertEquals("byd.write", execDenied.optString("permission"))
+            assertTrue(JSONObject(bridge.authorizePluginEvent(voiceToken, "linkage.exec_action")).optBoolean("ok", false))
+
+            for (sysCtrlEv in listOf("keys.learn_start", "keys.learned", "hardware.voice_key", "reports.clear", "reports.add_supply", "ui.toggleAiChat", "ai.overlay_sync", "linkage.preview")) {
+                val deniedEv = JSONObject(bridge.authorizePluginEvent(zeroToken, sysCtrlEv))
+                assertFalse("0 权限插件严禁派发受控事件: $sysCtrlEv", deniedEv.optBoolean("ok", true))
+                assertEquals("sys.control", deniedEv.optString("permission"))
+                assertTrue("内置插件持有 sys.control 应正常获准派发: $sysCtrlEv", JSONObject(bridge.authorizePluginEvent(voiceToken, sysCtrlEv)).optBoolean("ok", false))
+            }
+            assertTrue("伪造明文 caller 调 authorizePluginEvent 必须标记 forgedCaller", JSONObject(bridge.authorizePluginEvent("core-ai-voice", "ui.toggleAiChat")).optBoolean("forgedCaller", false))
         } finally {
             bridge.shutdown()
         }
