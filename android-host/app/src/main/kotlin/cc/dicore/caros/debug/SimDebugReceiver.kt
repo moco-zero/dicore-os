@@ -5,8 +5,11 @@ import android.content.Context
 import android.content.Intent
 import android.os.Binder
 import android.os.Process
+import cc.dicore.caros.BuildConfig
 import cc.dicore.caros.MainActivity
 import cc.dicore.caros.ffi.RustCoreBridge
+import cc.dicore.caros.ota.OtaHttpsDownloader
+import java.util.Locale
 
 /**
  * ADB 仿真车况广播注入入口（供电脑端 1920x1080@280dpi 车机模拟器实时驱动桌面卡片与联动）。
@@ -50,7 +53,15 @@ class SimDebugReceiver internal constructor(
     companion object {
         const val ACTION_DICORE_SIM_STATE = "cc.dicore.caros.SIM_STATE"
         const val ACTION_LEGACY_XIAODI_SIM_STATE = "com.xiaodi.caros.SIM_STATE"
+        const val EXTRA_OTA_SIM_FEED_URL = "ota_sim_feed_url"
+        const val EXTRA_OTA_SIM_CERT_SHA256 = "ota_sim_cert_sha256"
         const val ADB_SHELL_UID = 2000
+
+        /** 仅供 L3 单元测试验证非 `-sim` 正式版硬禁用模拟 OTA 源注入。 */
+        @Volatile
+        @get:JvmSynthetic
+        @set:JvmSynthetic
+        internal var versionNameProviderForTest: () -> String = { BuildConfig.VERSION_NAME }
 
         /** Android 14+ (API 34+) 反射读取异步广播真实发送方 UID；低版本系统不支持时返回 `-1` 交由 Manifest `DUMP` 权限兜底。 */
         internal fun resolveSentFromUidReflective(receiver: BroadcastReceiver): Int = runCatching {
@@ -82,9 +93,27 @@ class SimDebugReceiver internal constructor(
             return
         }
 
-        // 3. 确保微内核已挂载持久化路径（即使桌面尚未启动先收到广播也能正确落盘 sim_car.json）
+        // 3. 确保微内核已挂载持久化路径（即使桌面尚未启动先收到广播也能正确落盘 sim_car.json / kv_store.json）
         if (context != null && !MainActivity.hasActiveInstance()) {
             RustCoreBridge.initKernel(useMockSource = true, filesDir = context.filesDir.absolutePath)
+        }
+
+        // 3.5 仅在 -sim 开发模拟包且非真车硬件环境下，支持注入模拟器本地 HTTPS OTA 源与固定证书指纹
+        if (versionNameProviderForTest().endsWith("-sim")) {
+            var otaKvUpdated = false
+            if (ev.hasExtra(EXTRA_OTA_SIM_FEED_URL)) {
+                val feedUrl = ev.getStringExtra(EXTRA_OTA_SIM_FEED_URL)?.trim().orEmpty()
+                RustCoreBridge.setKv(OtaHttpsDownloader.KV_CUSTOM_MANIFEST_URL, feedUrl)
+                otaKvUpdated = true
+            }
+            if (ev.hasExtra(EXTRA_OTA_SIM_CERT_SHA256)) {
+                val certSha = ev.getStringExtra(EXTRA_OTA_SIM_CERT_SHA256)?.trim()?.lowercase(Locale.ROOT).orEmpty()
+                RustCoreBridge.setKv(OtaHttpsDownloader.KV_SIM_LOOPBACK_CERT_SHA256, certSha)
+                otaKvUpdated = true
+            }
+            if (otaKvUpdated) {
+                RustCoreBridge.flushStorage()
+            }
         }
 
         // 4. 按 reset -> state JSON 补丁 -> key/value 优先级更新 Rust SimCar

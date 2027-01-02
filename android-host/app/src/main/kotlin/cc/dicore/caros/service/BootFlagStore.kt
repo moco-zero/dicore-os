@@ -23,6 +23,17 @@ object BootFlagStore {
     private const val KEY_INTERCEPT_OEM_HOME = "nav.intercept_oem_home"
     private const val KEY_INTERCEPT_OEM_HOME_EXPLICIT = "nav.intercept_oem_home.explicit"
     private const val KEY_USER_STAYING_ON_OEM_HOME = "nav.user_staying_on_oem_home"
+    private const val KEY_PENDING_OTA_VERSION = "ota.pending_relaunch_version"
+    private const val KEY_PENDING_OTA_EXPIRES_AT = "ota.pending_relaunch_expires_at"
+    private const val KEY_PENDING_OTA_TOAST_VERSION = "ota.pending_upgrade_toast_version"
+    private const val KEY_PENDING_OTA_TOAST_EXPIRES_AT = "ota.pending_upgrade_toast_expires_at"
+
+    /** 主动在线升级触发安装后的一次性自唤醒标记有效期（3 分钟 = 180,000 毫秒）。 */
+    const val PENDING_OTA_RELAUNCH_TTL_MS = 3L * 60L * 1_000L
+
+    /** 可注入系统纪元时钟（供 L3 单元测试精确验证 3 分钟有效期与超时自动失效）。 */
+    @Volatile
+    internal var clockEpochMsProvider: () -> Long = { System.currentTimeMillis() }
 
     private fun openDePrefs(context: Context): SharedPreferences? = runCatching {
         val appCtx = context.applicationContext ?: context
@@ -158,8 +169,91 @@ object BootFlagStore {
         return parseTruthy(RustCoreBridge.getKv(KEY_INTERCEPT_OEM_HOME, "false"))
     }
 
+    /**
+     * 在触发 OTA 或自身覆盖升级安装前落盘 `3 分钟` 有效的一次性升级自唤醒与升级成功 Toast 标记（DE 区同步 `commit()`）。
+     */
+    fun markPendingOtaRelaunch(context: Context, targetVersionName: String) {
+        val prefs = openDePrefs(context) ?: return
+        val cleanVer = normalizeVersionLabel(targetVersionName).ifEmpty { "latest" }
+        val expiresAt = clockEpochMsProvider() + PENDING_OTA_RELAUNCH_TTL_MS
+        runCatching {
+            prefs.edit()
+                .putString(KEY_PENDING_OTA_VERSION, cleanVer)
+                .putLong(KEY_PENDING_OTA_EXPIRES_AT, expiresAt)
+                .putString(KEY_PENDING_OTA_TOAST_VERSION, cleanVer)
+                .putLong(KEY_PENDING_OTA_TOAST_EXPIRES_AT, expiresAt)
+                .commit()
+        }
+    }
+
+    /**
+     * 在 `BootReceiver` 收到 `ACTION_MY_PACKAGE_REPLACED` 时原子消费一次性升级自唤醒标记：
+     * - 首次读取即立即从磁盘移除标记（严格单次即焚，绝不污染后续常规安装或冷启动）；
+     * - 若在 `3 分钟` 有效期内则返回目标版本号字符串（如 `"0.2.9-sim"`），否则返回 `null`。
+     */
+    fun consumePendingOtaRelaunch(context: Context): String? {
+        val prefs = openDePrefs(context) ?: return null
+        val ver = runCatching { prefs.getString(KEY_PENDING_OTA_VERSION, null)?.trim().orEmpty() }.getOrDefault("")
+        val exp = runCatching { prefs.getLong(KEY_PENDING_OTA_EXPIRES_AT, 0L) }.getOrDefault(0L)
+        if (ver.isEmpty() && exp == 0L) return null
+        val now = clockEpochMsProvider()
+        val valid = ver.isNotEmpty() && exp > 0L && now <= exp
+        runCatching {
+            val editor = prefs.edit()
+                .remove(KEY_PENDING_OTA_VERSION)
+                .remove(KEY_PENDING_OTA_EXPIRES_AT)
+            if (!valid) {
+                editor.remove(KEY_PENDING_OTA_TOAST_VERSION)
+                    .remove(KEY_PENDING_OTA_TOAST_EXPIRES_AT)
+            }
+            editor.commit()
+        }
+        return if (valid) ver else null
+    }
+
+    /** 原子消费一次性升级成功 Toast 提示文本（供 `BootReceiver` 覆盖替换唤醒或 `MainActivity.onResume` 展示）。 */
+    fun consumePendingOtaUpgradeToast(
+        context: Context,
+        requireCurrentVersionMatch: String? = null
+    ): String? {
+        val prefs = openDePrefs(context) ?: return null
+        val ver = runCatching { prefs.getString(KEY_PENDING_OTA_TOAST_VERSION, null)?.trim().orEmpty() }.getOrDefault("")
+        val exp = runCatching { prefs.getLong(KEY_PENDING_OTA_TOAST_EXPIRES_AT, 0L) }.getOrDefault(0L)
+        if (ver.isEmpty() || exp <= 0L) return null
+        val now = clockEpochMsProvider()
+        if (now > exp) {
+            runCatching {
+                prefs.edit()
+                    .remove(KEY_PENDING_OTA_TOAST_VERSION)
+                    .remove(KEY_PENDING_OTA_TOAST_EXPIRES_AT)
+                    .commit()
+            }
+            return null
+        }
+        if (requireCurrentVersionMatch != null) {
+            val normCur = normalizeVersionLabel(requireCurrentVersionMatch)
+            if (ver != "latest" && normCur.isNotEmpty() && normCur != ver) {
+                // 用户若在系统安装器点了取消返回旧版本宿主，不提前弹假成功提示
+                return null
+            }
+        }
+        runCatching {
+            prefs.edit()
+                .remove(KEY_PENDING_OTA_TOAST_VERSION)
+                .remove(KEY_PENDING_OTA_TOAST_EXPIRES_AT)
+                .remove(KEY_PENDING_OTA_VERSION)
+                .remove(KEY_PENDING_OTA_EXPIRES_AT)
+                .commit()
+        }
+        return "🎉 已成功升级至 v$ver"
+    }
+
+    private fun normalizeVersionLabel(raw: String): String =
+        raw.trim().removePrefix("v").removePrefix("V").trim()
+
     /** 清空 DE 区测试标记（仅供 L3 单元测试隔离使用）。 */
     internal fun resetForTest(context: Context?) {
+        clockEpochMsProvider = { System.currentTimeMillis() }
         val ctx = context ?: return
         runCatching { openDePrefs(ctx)?.edit()?.clear()?.commit() }
     }

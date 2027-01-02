@@ -125,6 +125,10 @@ android {
         unitTests {
             isIncludeAndroidResources = true
             isReturnDefaultValues = true
+            all {
+                // 允许 Robolectric 内置 Conscrypt TLS 引擎在 JDK 17+ 模块系统下完成真实本地 HTTPS 握手单测
+                it.jvmArgs("--add-opens=java.base/java.net=ALL-UNNAMED")
+            }
         }
     }
 

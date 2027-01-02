@@ -52,7 +52,8 @@ class PluginContextRegistry(
             "plugins.changed",
             "plugins.perm_changed",
             "plugins.ready",
-            "voice.name"
+            "voice.name",
+            "ota.state"
         )
 
         /** 必须持有 `sys.control` 权限域方可跨插件派发的受控控制事件集合。 */

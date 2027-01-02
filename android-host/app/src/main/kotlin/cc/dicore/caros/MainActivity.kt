@@ -145,6 +145,9 @@ class MainActivity : Activity(), HostEventEmitter {
         fun pushTelemetryToActiveWebView(telemetryJson: String) {
             val active = activeRef?.get() ?: return
             active.restoreFastRealCarPollingOnWakeup()
+            if (active::carOsBridge.isInitialized) {
+                active.carOsBridge.otaCoordinator.onTelemetryUpdated(telemetryJson)
+            }
             val delta = RustCoreBridge.pollTelemetryIfChanged(force = true)
             if (delta != null) {
                 active.emitTelemetryDelta(delta)
@@ -217,6 +220,7 @@ class MainActivity : Activity(), HostEventEmitter {
     private val pendingJsReconcileLock = Any()
     private val pendingRpcResultsOnResume = ArrayDeque<String>()
     private var pendingPluginsChangedPayload: String? = null
+    private var pendingOtaStatePayload: String? = null
     private var pendingReportsUpdatedOnResume: Boolean = false
 
     private var screenReceiverRegistered = false
@@ -601,6 +605,13 @@ class MainActivity : Activity(), HostEventEmitter {
         reconcileDeferredBackgroundJsEventsOnResume()
         if (::carOsBridge.isInitialized) {
             carOsBridge.lanCompanionServer.onHostResumed(this)
+            carOsBridge.otaCoordinator.onHostResumed(this)
+        }
+        BootFlagStore.consumePendingOtaUpgradeToast(
+            context = applicationContext,
+            requireCurrentVersionMatch = BuildConfig.VERSION_NAME
+        )?.let { msg ->
+            showToast(msg)
         }
         if (pendingNavHomeOnResume) {
             pendingNavHomeOnResume = false
@@ -783,6 +794,9 @@ class MainActivity : Activity(), HostEventEmitter {
                 "plugins.changed" -> synchronized(pendingJsReconcileLock) {
                     pendingPluginsChangedPayload = payloadJson
                 }
+                "ota.state" -> synchronized(pendingJsReconcileLock) {
+                    pendingOtaStatePayload = payloadJson
+                }
                 "reports.updated" -> synchronized(pendingJsReconcileLock) {
                     pendingReportsUpdatedOnResume = true
                 }
@@ -807,12 +821,15 @@ class MainActivity : Activity(), HostEventEmitter {
     private fun reconcileDeferredBackgroundJsEventsOnResume() {
         val rpcBatch: List<String>
         val pluginsPayload: String?
+        val otaPayload: String?
         val reportsUpdated: Boolean
         synchronized(pendingJsReconcileLock) {
             rpcBatch = pendingRpcResultsOnResume.toList()
             pendingRpcResultsOnResume.clear()
             pluginsPayload = pendingPluginsChangedPayload
             pendingPluginsChangedPayload = null
+            otaPayload = pendingOtaStatePayload
+            pendingOtaStatePayload = null
             reportsUpdated = pendingReportsUpdatedOnResume
             pendingReportsUpdatedOnResume = false
         }
@@ -821,6 +838,9 @@ class MainActivity : Activity(), HostEventEmitter {
         }
         if (pluginsPayload != null) {
             dispatchEventToJs("plugins.changed", pluginsPayload)
+        }
+        if (otaPayload != null) {
+            dispatchEventToJs("ota.state", otaPayload)
         }
         if (reportsUpdated) {
             dispatchEventToJs("reports.updated", "{}")
@@ -953,6 +973,9 @@ class MainActivity : Activity(), HostEventEmitter {
         MapDayNightSyncHelper.onTelemetryUpdated(applicationContext, delta.telemetryJson)
         if (::cabinLinkageCoordinator.isInitialized) {
             cabinLinkageCoordinator.onTelemetryUpdated(delta.telemetryJson)
+        }
+        if (::carOsBridge.isInitialized) {
+            carOsBridge.otaCoordinator.onTelemetryUpdated(delta.telemetryJson)
         }
         GlobalBarService.notifyContentUpdatedIfShowing()
         if (currentlyResumed) {

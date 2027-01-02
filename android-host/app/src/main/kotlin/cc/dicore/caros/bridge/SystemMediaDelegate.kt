@@ -163,6 +163,10 @@ class SystemMediaDelegate(
         return JSONObject().apply {
             put("ok", true)
             put("pkg", pkg)
+            put("versionName", BuildConfig.VERSION_NAME)
+            put("versionCode", BuildConfig.VERSION_CODE)
+            put("rustKernelReady", RustCoreBridge.isNativeLoaded || RustCoreBridge.otaGetPubkeyHex().length == 64)
+            put("rustNativeLoaded", RustCoreBridge.isNativeLoaded)
             put("bydDirectInstall", isBydDirect)
             put("accessibilityEnabled", accEnabled)
             put("notificationEnabled", nlEnabled)

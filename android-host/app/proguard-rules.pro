@@ -30,6 +30,11 @@
     *;
 }
 
+# 保留主动在线升级（OTA）协调器与公共 APK 安装核验器
+-keep class cc.dicore.caros.ota.** {
+    *;
+}
+
 # 显式保留全部 Android 四大组件派生类的 public 无参构造器（防止 R8 fullMode 裁剪 <init>()V 导致 InstantiationException）
 -keep public class * extends android.app.Activity { public <init>(); }
 -keep public class * extends android.app.Service { public <init>(); }

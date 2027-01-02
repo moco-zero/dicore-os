@@ -112,6 +112,34 @@ internal object BridgeAccessGuard {
         allowDashboard: Boolean = false
     ): String? = checkDomainOrDeniedJson(registry, callerToken, "sys.control", allowDashboard)
 
+    /**
+     * 校验 `callerToken` 是否为真实已绑定的内置设置中心（`core-settings-studio`）且持有 `sys.control`（联网操作还须持有 `net.access`）。
+     *
+     * 严格限制 OTA 在线升级入口仅供 `core-settings-studio` 调用，阻断未绑定调用、`__dashboard__` 与第三方插件越权触发下载或安装。
+     */
+    fun checkSettingsOtaAccessOrDeniedJson(
+        registry: PluginContextRegistry,
+        callerToken: String?,
+        requireNetAccess: Boolean = false
+    ): String? {
+        val boundPluginId = registry.resolveBoundPluginId(callerToken)
+            ?: return registry.buildForgedCallerDeniedJson(callerToken, "sys.control")
+        if (boundPluginId != "core-settings-studio") {
+            return JSONObject()
+                .put("ok", false)
+                .put("denied", true)
+                .put("pluginId", boundPluginId)
+                .put("permission", "ota.settings_only")
+                .put("error", "安全沙箱禁止非系统设置插件 [$boundPluginId] 调用宿主 OTA 升级接口")
+                .toString()
+        }
+        checkDomainOrDeniedJson(registry, callerToken, "sys.control")?.let { return it }
+        if (requireNetAccess) {
+            checkDomainOrDeniedJson(registry, callerToken, "net.access")?.let { return it }
+        }
+        return null
+    }
+
     /** 执行带句柄绑定、敏感密钥禁写与 `sys.control` 鉴权的 `setConfigFor` 写入。 */
     fun executeSetConfigFor(
         registry: PluginContextRegistry,

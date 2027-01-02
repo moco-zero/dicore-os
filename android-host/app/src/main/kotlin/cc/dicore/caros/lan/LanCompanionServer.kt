@@ -14,7 +14,7 @@ import cc.dicore.caros.MainActivity
 import cc.dicore.caros.bridge.HostEventEmitter
 import cc.dicore.caros.bridge.PluginAssetUnpacker
 import cc.dicore.caros.ffi.RustCoreBridge
-import cc.dicore.caros.pip.PipDisplayHost
+import cc.dicore.caros.ota.ApkUpgradeExecutor
 import cc.dicore.caros.service.BootFlagStore
 import cc.dicore.caros.service.CarAccessibilityService
 import cc.dicore.caros.shizuku.ShizukuPrivilegeClient
@@ -234,6 +234,7 @@ class LanCompanionServer(
     private val lock = Any()
     private val secureRandom = SecureRandom()
     private val mainHandler = Handler(Looper.getMainLooper())
+    internal val apkUpgradeExecutor = ApkUpgradeExecutor(context, emitter)
 
     private var serverSocket: ServerSocket? = null
     private var sessionToken: String = ""
@@ -243,7 +244,6 @@ class LanCompanionServer(
     private var watchdogScheduler: ScheduledExecutorService? = null
     private var watchdogFuture: ScheduledFuture<*>? = null
     private var lastUploadedApkFile: File? = null
-    private var pendingInstallAfterPermApk: File? = null
     private var deferredPromptApk: File? = null
 
     /** 可注入单调时钟（供 L3 单元测试精确验证 10 分钟空闲超时自动关闭）。 */
@@ -258,19 +258,17 @@ class LanCompanionServer(
         private set
 
     internal fun hasPendingInstallAfterPermForTest(): Boolean =
-        synchronized(lock) { pendingInstallAfterPermApk != null }
+        apkUpgradeExecutor.hasPendingInstallAfterPerm()
 
     internal fun hasDeferredPromptApkForTest(): Boolean =
         synchronized(lock) { deferredPromptApk != null }
 
-    /** 可注入「允许安装未知应用」权限探针（供 L3 单元测试覆盖 Android 8.0+ 未授权引导与已授权 `content://` 安装双分支）。 */
-    internal var canRequestPackageInstallsChecker: (Context) -> Boolean = { ctx ->
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            runCatching { ctx.packageManager?.canRequestPackageInstalls() != false }.getOrDefault(true)
-        } else {
-            true
+    /** 可注入「允许安装未知应用」权限探针（委托至公共 [ApkUpgradeExecutor]）。 */
+    internal var canRequestPackageInstallsChecker: (Context) -> Boolean
+        get() = apkUpgradeExecutor.canRequestPackageInstallsChecker
+        set(value) {
+            apkUpgradeExecutor.canRequestPackageInstallsChecker = value
         }
-    }
 
     /** 可注入离线 APK 包名解析钩子（供 L3 单元测试分别验证第三方应用静默安装与 `cc.dicore.caros` 自身免拦截直升 `standard-launcher`）。 */
     internal var archivePackageResolverForTest: ((File) -> String?)? = null
@@ -382,9 +380,9 @@ class LanCompanionServer(
             boundHost = ""
             boundPort = 0
             lastUploadedApkFile = null
-            pendingInstallAfterPermApk = null
             deferredPromptApk = null
         }
+        apkUpgradeExecutor.clearPendingState()
         runCatching { sockToClose?.close() }
         runCatching { schedToStop?.shutdownNow() }
         return JSONObject().put("ok", true).put("running", false)
@@ -784,20 +782,9 @@ class LanCompanionServer(
      * 2. 若大体积 APK 在后台（如车主切去听汽水音乐期间）完成传输，回桌面立即补弹安装确认对话框。
      */
     fun onHostResumed(activityContext: Context? = MainActivity.getActiveActivity()): Boolean {
-        val pendingPermApk = synchronized(lock) { pendingInstallAfterPermApk }
-        if (pendingPermApk != null) {
-            if (!pendingPermApk.isFile) {
-                synchronized(lock) { pendingInstallAfterPermApk = null }
-            } else {
-                val targetCtx = activityContext ?: context
-                if (canRequestPackageInstallsChecker(targetCtx)) {
-                    synchronized(lock) {
-                        pendingInstallAfterPermApk = null
-                        deferredPromptApk = null
-                    }
-                    return launchSystemPackageInstaller(targetCtx, pendingPermApk)
-                }
-            }
+        if (apkUpgradeExecutor.resumePendingSystemInstallIfPermitted(activityContext)) {
+            synchronized(lock) { deferredPromptApk = null }
+            return true
         }
         val deferredApk = synchronized(lock) {
             val cur = deferredPromptApk
@@ -917,177 +904,28 @@ class LanCompanionServer(
      *   车主按下车机 `Home` 主页键时由 Android 系统原生弹出「选择主屏幕应用（比亚迪桌面 / 迪核 CarOS）」选择器，对齐布丁 UI 与手机桌面体验。
      */
     internal fun installApkViaUid2000(apkFile: File): JSONObject {
-        if (!apkFile.isFile) {
-            return JSONObject().put("ok", false).put("error", "待安装的 APK 文件不存在")
-        }
-        val uid2000Ready = Uid2000PrivilegeEngine.isUid2000Ready(allowBlockingAdbProbe = true) ||
-            ShizukuPrivilegeClient.isAuthorized()
-        if (!uid2000Ready) {
-            return JSONObject()
-                .put("ok", false)
-                .put("privileged", false)
-                .put("error", "当前 Shizuku 或本机无线 ADB (UID 2000) 未就绪，请先授权特权通道")
-        }
-
-        val shellReadableFile = prepareShellReadableApkSource(apkFile)
-        val quotedSrc = quoteSingleForPosixSh(shellReadableFile.absolutePath)
-        val archivePkg = resolveArchivePackageNameOrNull(apkFile)
-        val selfPkg = context.packageName
-        val isSelfUpgrade = archivePkg == selfPkg ||
-            (archivePkg == null && apkFile.name.startsWith("cc.dicore.caros", ignoreCase = true))
-
-        if (isSelfUpgrade && PipDisplayHost.isSafeShellPackageName(selfPkg)) {
-            val selfUpgCmd = "STAGE='$PRIVILEGED_STAGE_APK_PATH'; " +
-                "cp -f $quotedSrc \"\$STAGE\" && chmod 644 \"\$STAGE\" || exit \$?; " +
-                "nohup sh -c 'sleep 0.4; pm install -r -d \"$PRIVILEGED_STAGE_APK_PATH\" >/data/local/tmp/dicore_upg.log 2>&1; " +
-                "rc=\$?; rm -f \"$PRIVILEGED_STAGE_APK_PATH\" >/dev/null 2>&1 || true; " +
-                "if [ \"\$rc\" -eq 0 ]; then " +
-                "am start -n $selfPkg/.MainActivity >/dev/null 2>&1 || true; " +
-                "fi' >/dev/null 2>&1 & echo SELF_UPGRADE_DISPATCHED"
-
-            val res = Uid2000PrivilegeEngine.execPrivilegedCommand(
-                cmd = selfUpgCmd,
-                timeoutMs = 25_000,
-                allowAdbEnroll = false
-            )
-            if (shellReadableFile != apkFile) runCatching { shellReadableFile.delete() }
-            if (!res.optBoolean("ok", false)) {
-                return JSONObject()
-                    .put("ok", false)
-                    .put("privileged", true)
-                    .put("selfUpgrade", true)
-                    .put("channel", res.optString("channel", ""))
-                    .put("error", res.optString("error", "中转 APK 至 /data/local/tmp 失败"))
-            }
-            val ch = res.optString("channel", "UID 2000")
-            val msg = "⚡ 已通过 $ch 启动免拦截覆盖安装（不静默锁死默认桌面），安装后按主页键可由系统原生选择主屏幕应用"
-            emitter.showToast(msg)
-            return JSONObject()
-                .put("ok", true)
-                .put("privileged", true)
-                .put("selfUpgrade", true)
-                .put("channel", ch)
-                .put("fileName", apkFile.name)
-                .put("message", msg)
-        }
-
-        val installCmd = "STAGE='$PRIVILEGED_STAGE_APK_PATH'; " +
-            "cp -f $quotedSrc \"\$STAGE\" && chmod 644 \"\$STAGE\" && pm install -r -d \"\$STAGE\"; " +
-            "rc=\$?; rm -f \"\$STAGE\" >/dev/null 2>&1 || true; exit \$rc"
-        val res = Uid2000PrivilegeEngine.execPrivilegedCommand(
-            cmd = installCmd,
-            timeoutMs = 110_000,
-            allowAdbEnroll = false
+        val overridePkg = archivePackageResolverForTest?.invoke(apkFile)
+        val res = apkUpgradeExecutor.installViaUid2000(
+            apkFile = apkFile,
+            isOtaMode = false,
+            resolvedPackageOverride = overridePkg
         )
-        if (shellReadableFile != apkFile) runCatching { shellReadableFile.delete() }
-        val rawOutput = res.optString("output", "").trim()
-        val ok = res.optBoolean("ok", false) &&
-            !rawOutput.contains("Failure [", ignoreCase = true)
-        val ch = res.optString("channel", "UID 2000")
-        return if (ok) {
-            synchronized(lock) {
-                deferredPromptApk = null
-                pendingInstallAfterPermApk = null
-            }
-            val msg = "⚡ 已通过 $ch 特权免拦截静默安装完成：${apkFile.name}"
-            emitter.showToast(msg)
-            JSONObject()
-                .put("ok", true)
-                .put("privileged", true)
-                .put("selfUpgrade", false)
-                .put("channel", ch)
-                .put("fileName", apkFile.name)
-                .put("output", rawOutput)
-                .put("message", msg)
-        } else {
-            val err = res.optString("error", "").ifEmpty {
-                rawOutput.lineSequence().lastOrNull { it.isNotBlank() } ?: "pm install 执行失败"
-            }
-            JSONObject()
-                .put("ok", false)
-                .put("privileged", true)
-                .put("selfUpgrade", false)
-                .put("channel", ch)
-                .put("error", err)
-                .put("output", rawOutput)
+        if (res.optBoolean("ok", false)) {
+            synchronized(lock) { deferredPromptApk = null }
         }
+        return res
     }
 
-    private fun prepareShellReadableApkSource(apkFile: File): File {
-        runCatching { apkFile.setReadable(true, false) }
-        val internalRoot = runCatching { context.filesDir?.canonicalPath }.getOrNull()
-        val apkCanonical = runCatching { apkFile.canonicalPath }.getOrNull()
-        if (internalRoot != null && apkCanonical != null && apkCanonical.startsWith(internalRoot)) {
-            // 若落盘在 0700 私有内部目录，优先复制一份到 shell (UID 2000) 可读的外置专属缓存目录
-            val extStageDir = runCatching { context.externalCacheDir ?: context.getExternalFilesDir("downloads") }.getOrNull()
-            if (extStageDir != null && extStageDir.canonicalPath != apkFile.parentFile?.canonicalPath) {
-                val staged = File(extStageDir, "dicore_uid2000_stage.apk")
-                if (runCatching {
-                        extStageDir.mkdirs()
-                        apkFile.copyTo(staged, overwrite = true)
-                        staged.setReadable(true, false)
-                        true
-                    }.getOrDefault(false)
-                ) {
-                    return staged
-                }
-            }
-        }
-        return apkFile
-    }
-
-    @Suppress("DEPRECATION")
-    private fun resolveArchivePackageNameOrNull(apkFile: File): String? {
-        archivePackageResolverForTest?.let { hook ->
-            return hook.invoke(apkFile)
-        }
-        return runCatching {
-            context.packageManager?.getPackageArchiveInfo(apkFile.absolutePath, 0)?.packageName?.trim()
-        }.getOrNull()?.takeIf { it.isNotEmpty() }
-    }
-
-    private fun quoteSingleForPosixSh(raw: String): String =
-        "'" + raw.replace("'", "'\\''") + "'"
-
-    /**
-     * 安全调起车机系统安装器（适配 Android 10 / `targetSdk=30`）：
-     * 1. Android 8.0+ 先校验 `packageManager.canRequestPackageInstalls()`，未授权时记录 [pendingInstallAfterPermApk]、Toast 指引并跳转 `ACTION_MANAGE_UNKNOWN_APP_SOURCES`（授权返回 `onHostResumed` 自动续装）；
-     * 2. 已授权时通过 [ApkInstallFileProvider.buildUriForApkFile] 构造 `content://<pkg>.fileprovider/apk/<fileName>`
-     *    配合 `FLAG_GRANT_READ_URI_PERMISSION | FLAG_ACTIVITY_NEW_TASK`，彻底根治 `FileUriExposedException`。
-     */
+    /** 委托公共 [ApkUpgradeExecutor] 安全调起车机系统安装器（含未知来源授权引导与 `onHostResumed` 续装）。 */
     internal fun launchSystemPackageInstaller(activityContext: Context, apkFile: File): Boolean {
-        if (!canRequestPackageInstallsChecker(activityContext)) {
-            synchronized(lock) {
-                pendingInstallAfterPermApk = apkFile
-            }
-            emitter.showToast("请先开启「允许安装未知应用」权限，授权返回迪核后将自动继续安装")
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                runCatching {
-                    val permIntent = Intent(
-                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                        Uri.parse("package:${context.packageName}")
-                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    activityContext.startActivity(permIntent)
-                }
-            }
-            return false
-        }
-        synchronized(lock) {
-            if (pendingInstallAfterPermApk == apkFile) {
-                pendingInstallAfterPermApk = null
-            }
-        }
-        return runCatching {
-            val contentUri = ApkInstallFileProvider.buildUriForApkFile(context, apkFile)
-            val installIntent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(contentUri, ApkInstallFileProvider.APK_MIME_TYPE)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            activityContext.startActivity(installIntent)
-            true
-        }.onFailure {
-            emitter.showToast("安装包已保存至：${apkFile.absolutePath}，可在车机文件管理中点击安装")
-        }.getOrDefault(false)
+        val resolvedPkg = archivePackageResolverForTest?.invoke(apkFile)
+            ?: apkUpgradeExecutor.inspectArchiveApk(apkFile)?.packageName
+        val isSelf = resolvedPkg == context.packageName
+        return apkUpgradeExecutor.launchSystemPackageInstaller(
+            activityContext = activityContext,
+            apkFile = apkFile,
+            isSelfUpgrade = isSelf
+        )
     }
 
     private fun sanitizeApkFileName(raw: String): String {

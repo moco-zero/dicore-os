@@ -77,12 +77,15 @@ class ApkInstallFileProvider : ContentProvider() {
 
         /** 返回受控允许暴露给系统安装器的全部 APK 下载根目录列表。 */
         internal fun allowedApkDownloadRoots(context: Context): List<File> {
-            val roots = ArrayList<File>(3)
+            val roots = ArrayList<File>(4)
             if (File.separatorChar == '/') {
                 roots.add(File("/sdcard/Download/DiCore"))
             }
             runCatching { context.getExternalFilesDir("downloads") }.getOrNull()?.let { roots.add(it) }
-            context.filesDir?.let { roots.add(File(it, "downloads")) }
+            context.filesDir?.let {
+                roots.add(File(it, "downloads"))
+                roots.add(File(it, "ota"))
+            }
             return roots
         }
 

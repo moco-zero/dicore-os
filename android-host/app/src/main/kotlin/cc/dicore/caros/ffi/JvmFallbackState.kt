@@ -61,6 +61,8 @@ internal object JvmFallbackState {
     private var boundFilesDir: File? = null
 
     private val kvMap = ConcurrentHashMap<String, String>()
+    @Volatile
+    private var kvDirty: Boolean = false
     private val configObj = JSONObject()
     private var apiKeySecret: String = ""
     private var apiKeyOrigin: String = ""
@@ -112,6 +114,7 @@ internal object JvmFallbackState {
     @Synchronized
     private fun resetDefaults() {
         kvMap.clear()
+        kvDirty = false
         kvMap["theme.slot"] = "5"
         kvMap["ui.force_land"] = "true"
         kvMap["ui.auto_rotate_portrait_apps"] = "false"
@@ -168,7 +171,6 @@ internal object JvmFallbackState {
         sessionBaseTotalKm = null
         lastPushedSemanticSig = null
         lastPushedPeripheralSig = ""
-        JvmOtaFallback.resetForTest()
     }
 
     private fun buildDefaultChannelStatus(realCar: Boolean): JSONObject {
@@ -941,16 +943,21 @@ internal object JvmFallbackState {
     fun getKv(key: String, defVal: String): String = kvMap[key] ?: defVal
 
     fun setKv(key: String, value: String): String {
-        if (key.isNotBlank()) kvMap[key.trim()] = value
+        if (key.isNotBlank()) {
+            kvMap[key.trim()] = value
+            kvDirty = true
+        }
         return """{"ok":true}"""
     }
 
     @Synchronized
     fun flushStorage(): String {
+        if (!kvDirty) return """{"ok":true}"""
         boundFilesDir?.let { dir ->
             runCatching {
                 val obj = JSONObject(kvMap as Map<*, *>)
                 File(dir, "kv_store.json").writeText(obj.toString(2), Charsets.UTF_8)
+                kvDirty = false
             }
         }
         return """{"ok":true}"""
@@ -1445,6 +1452,7 @@ internal object JvmFallbackState {
                 imported++
             }
         }
+        if (imported > 0) kvDirty = true
         flushStorage()
         return JSONObject().put("ok", true).put("importedCount", imported).toString()
     }

@@ -13,6 +13,7 @@ import android.provider.Settings
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
+import android.widget.Toast
 import cc.dicore.caros.MainActivity
 import cc.dicore.caros.pip.PipDisplayHost
 import cc.dicore.caros.shizuku.ShizukuPrivilegeClient
@@ -225,6 +226,29 @@ class BootReceiver : BroadcastReceiver() {
         if (action == Intent.ACTION_SCREEN_ON) {
             handleStrScreenOn(ctx)
             return
+        }
+
+        // 优先核验 OTA 主动升级一次性自唤醒标记：命中时即便 launcher.boot == false 也无条件立即拉回迪核桌面并提示升级成功
+        if (action == Intent.ACTION_MY_PACKAGE_REPLACED) {
+            val upgradedVer = BootFlagStore.consumePendingOtaRelaunch(ctx)
+            if (upgradedVer != null) {
+                BootFlagStore.setUserStayingOnOemHome(ctx, false)
+                if (!(MainActivity.hasActiveInstance() && MainActivity.isCurrentlyResumed())) {
+                    wakeDiCoreDesktopNow(ctx)
+                }
+                val toastMsg = BootFlagStore.consumePendingOtaUpgradeToast(ctx)
+                    ?: "🎉 已成功升级至 v$upgradedVer"
+                val appCtx = ctx.applicationContext ?: ctx
+                val showTask = Runnable {
+                    runCatching { Toast.makeText(appCtx, toastMsg, Toast.LENGTH_LONG).show() }
+                }
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    showTask.run()
+                } else {
+                    mainHandler.post(showTask)
+                }
+                return
+            }
         }
 
         if (!isBootAutoLaunchEnabled(ctx)) return

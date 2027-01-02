@@ -6,6 +6,7 @@ import android.webkit.JavascriptInterface
 import cc.dicore.caros.ffi.RustCoreBridge
 import cc.dicore.caros.hardware.BydRawBridge
 import cc.dicore.caros.lan.LanCompanionServer
+import cc.dicore.caros.ota.OtaUpgradeCoordinator
 import cc.dicore.caros.pip.MapDayNightSyncHelper
 import cc.dicore.caros.pip.PipDisplayHost
 import org.json.JSONArray
@@ -58,6 +59,7 @@ class CarOSNativeBridge(
     )
     val sysProviderDelegate = SysProviderDelegate(context, emitter)
     val lanCompanionServer = LanCompanionServer(context, emitter)
+    val otaCoordinator = OtaUpgradeCoordinator(context, emitter)
     private val contextRegistry = PluginContextRegistry()
 
     /** 重置当前桌面页面会话并吊销全部旧插件句柄（由 `CarDashboardWebView` 页面重新加载时触发）。 */
@@ -142,8 +144,9 @@ class CarOSNativeBridge(
         return true
     }
 
-    /** 释放桥接后台 I/O 线程池与局域网快传临时监听端口（由 `MainActivity.onDestroy()` 统一调用）。 */
+    /** 释放桥接后台 I/O 线程池、OTA 工作线程与局域网快传临时监听端口（由 `MainActivity.onDestroy()` 统一调用）。 */
     fun shutdown() {
+        runCatching { otaCoordinator.shutdown() }
         runCatching { lanCompanionServer.stopSession() }
         runCatching { ioExecutor.shutdownNow() }
     }
@@ -813,6 +816,76 @@ class CarOSNativeBridge(
             "stop" -> lanCompanionServer.stopSession().toString()
             else -> lanCompanionServer.statusJson().toString()
         }
+    }
+
+    // ==================== 5.5 纯手动主动在线升级（OTA）桥接接口（仅对 core-settings-studio 开放） ====================
+
+    @JavascriptInterface
+    fun otaGetStatusFor(callerToken: String?): String {
+        BridgeAccessGuard.checkSettingsOtaAccessOrDeniedJson(contextRegistry, callerToken)
+            ?.let { return it }
+        return otaCoordinator.getStatusJson().toString()
+    }
+
+    @JavascriptInterface
+    fun otaCheckUpdateForAsync(reqId: String?, callerToken: String?) {
+        val rid = reqId.orEmpty()
+        val tok = callerToken.orEmpty()
+        submitIo {
+            val denied = BridgeAccessGuard.checkSettingsOtaAccessOrDeniedJson(
+                contextRegistry,
+                tok,
+                requireNetAccess = true
+            )
+            if (denied != null) {
+                emitter.dispatchEventToJs("rpc.result", JSONObject(denied).put("reqId", rid).toString())
+                return@submitIo
+            }
+            otaCoordinator.checkUpdateAsync(rid)
+        }
+    }
+
+    @JavascriptInterface
+    fun otaStartDownloadForAsync(
+        reqId: String?,
+        callerToken: String?,
+        preferStandardLauncher: Boolean
+    ) {
+        val rid = reqId.orEmpty()
+        val tok = callerToken.orEmpty()
+        submitIo {
+            val denied = BridgeAccessGuard.checkSettingsOtaAccessOrDeniedJson(
+                contextRegistry,
+                tok,
+                requireNetAccess = true
+            )
+            if (denied != null) {
+                emitter.dispatchEventToJs("rpc.result", JSONObject(denied).put("reqId", rid).toString())
+                return@submitIo
+            }
+            otaCoordinator.startDownloadAsync(rid, preferStandardLauncher)
+        }
+    }
+
+    @JavascriptInterface
+    fun otaCancelDownloadFor(callerToken: String?): String {
+        BridgeAccessGuard.checkSettingsOtaAccessOrDeniedJson(contextRegistry, callerToken)
+            ?.let { return it }
+        return otaCoordinator.cancelDownload().toString()
+    }
+
+    @JavascriptInterface
+    fun otaInstallNowFor(callerToken: String?): String {
+        BridgeAccessGuard.checkSettingsOtaAccessOrDeniedJson(contextRegistry, callerToken)
+            ?.let { return it }
+        return otaCoordinator.installNow().toString()
+    }
+
+    @JavascriptInterface
+    fun otaSetCustomUrlFor(callerToken: String?, url: String?): String {
+        BridgeAccessGuard.checkSettingsOtaAccessOrDeniedJson(contextRegistry, callerToken)
+            ?.let { return it }
+        return otaCoordinator.setCustomManifestUrl(url.orEmpty()).toString()
     }
 
     @JavascriptInterface
