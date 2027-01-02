@@ -622,4 +622,62 @@ class LlmEndpointRedirectRebindAndDomainTest {
             bridge.shutdown()
         }
     }
+
+    @Test
+    fun testP2Cfg1SaveAiApiSettingsCloneOnWriteRollbackAndCrossOriginDefaultUrlGuard() {
+        val context: Context = RuntimeEnvironment.getApplication()
+        RustCoreBridge.initKernel(useMockSource = true, filesDir = context.filesDir.absolutePath)
+
+        // 1. 初始保存合法自定义 LLM 与语音配置
+        val initRes = JSONObject(
+            RustCoreBridge.saveAiApiSettings(
+                """{"llm":{"base":"https://custom-llm.example/v1","key":"ark-customValidKey77","model":"custom-v1"},"speech":{"base":"https://speech-a.example","key":"volc-speechKey66"},"wake_word":"小迪助手"}"""
+            )
+        )
+        assertTrue(initRes.optBoolean("ok", false))
+
+        // 2. 提交新 base + 非法 key（含空格）或 LLM 合法但 speech 段为明文 HTTP -> 必须整笔回滚，原配置与同源密钥 100% 不受损
+        val badKeyRes = JSONObject(
+            RustCoreBridge.saveAiApiSettings(
+                """{"llm":{"base":"https://api.deepseek.com","key":"bad key with spaces","model":"deepseek-chat"}}"""
+            )
+        )
+        assertFalse(badKeyRes.optBoolean("ok", true))
+        val credAfterBadKey = JSONObject(RustCoreBridge.getHostLlmCredentials())
+        assertEquals("https://custom-llm.example/v1", credAfterBadKey.optString("baseUrl"))
+        assertEquals("ark-customValidKey77", credAfterBadKey.optString("apiKey"))
+
+        val badSpeechRes = JSONObject(
+            RustCoreBridge.saveAiApiSettings(
+                """{"llm":{"base":"https://api.deepseek.com","key":"sk-newOfficialKey123","model":"deepseek-chat"},"speech":{"base":"http://cleartext-speech.example","key":"v1"},"wake_word":"污染词"}"""
+            )
+        )
+        assertFalse(badSpeechRes.optBoolean("ok", true))
+        val cfgAfterBadSpeech = JSONObject(RustCoreBridge.getConfig())
+        assertEquals("https://custom-llm.example/v1", cfgAfterBadSpeech.optString("base_url"))
+        assertTrue("回滚后原 LLM 密钥必须保持有效", cfgAfterBadSpeech.optBoolean("api_key_set", false))
+        assertTrue("回滚后原语音密钥必须保持有效", cfgAfterBadSpeech.optBoolean("volc_speech_key_set", false))
+        assertEquals("小迪助手", cfgAfterBadSpeech.optString("wake_word"))
+
+        // 3. 非 reset 模式下显式切回默认官方地址且未填新密钥 -> 硬拒绝防异源密钥残留；显式 reset:true 正常恢复默认并清空旧密钥
+        val nonResetDefaultLlm = JSONObject(
+            RustCoreBridge.saveAiApiSettings("""{"llm":{"base":"https://api.deepseek.com"}}""")
+        )
+        assertFalse("非 reset 模式切回默认官方 LLM 地址且未填新密钥必须拒绝", nonResetDefaultLlm.optBoolean("ok", true))
+
+        val nonResetDefaultSpeech = JSONObject(
+            RustCoreBridge.saveAiApiSettings("""{"speech":{"base":"https://openspeech.bytedance.com"}}""")
+        )
+        assertFalse("非 reset 模式切回默认语音地址且未填新密钥必须拒绝", nonResetDefaultSpeech.optBoolean("ok", true))
+
+        val resetRes = JSONObject(
+            RustCoreBridge.saveAiApiSettings("""{"llm":{"reset":true},"speech":{"reset":true}}""")
+        )
+        assertTrue(resetRes.optBoolean("ok", false))
+        val cfgAfterReset = JSONObject(RustCoreBridge.getConfig())
+        assertEquals("https://api.deepseek.com", cfgAfterReset.optString("base_url"))
+        assertFalse(cfgAfterReset.optBoolean("api_key_set", true))
+        assertFalse(cfgAfterReset.optBoolean("volc_speech_key_set", true))
+        assertEquals("", JSONObject(RustCoreBridge.getHostLlmCredentials()).optString("apiKey"))
+    }
 }

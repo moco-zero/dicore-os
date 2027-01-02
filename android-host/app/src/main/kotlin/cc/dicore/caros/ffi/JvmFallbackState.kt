@@ -413,58 +413,126 @@ internal object JvmFallbackState {
             .toString()
     }
 
+    private fun isLoopbackEndpointHost(rawHost: String): Boolean {
+        val h = rawHost.trim().lowercase()
+        if (h == "localhost" || h == "::1" || h == "[::1]") return true
+        val parts = h.split('.')
+        return parts.size == 4 && parts[0] == "127" && parts.all { it.toIntOrNull() in 0..255 }
+    }
+
+    private fun validateAndNormalizeEndpoint(rawUrl: String, allowWs: Boolean): Pair<String, String>? {
+        val trimmed = rawUrl.trim().trimEnd('/')
+        if (trimmed.isEmpty() || trimmed.length > 2048) return null
+        if (!trimmed.all { it.code in 0x21..0x7E }) return null
+        if (trimmed.contains('?') || trimmed.contains('#') || trimmed.contains('@') ||
+            trimmed.contains("/../") || trimmed.endsWith("/..")
+        ) {
+            return null
+        }
+        val uri = runCatching { java.net.URI(trimmed) }.getOrNull() ?: return null
+        val scheme = uri.scheme?.lowercase() ?: return null
+        val allowed = if (allowWs) scheme in setOf("https", "http", "wss", "ws") else scheme in setOf("https", "http")
+        if (!allowed) return null
+        val host = uri.host?.lowercase() ?: return null
+        val secure = scheme == "https" || scheme == "wss"
+        if (!secure && !isLoopbackEndpointHost(host)) return null
+        val origin = cc.dicore.caros.bridge.NetworkAiDelegate.extractNormalizedOrigin(trimmed) ?: return null
+        return trimmed to origin
+    }
+
+    private fun validateApiKeyCandidate(baseUrl: String, key: String): String? {
+        if (key.isEmpty()) return null
+        if (key.length > 4096) return "密钥过长"
+        if (!key.all { it.code in 0x21..0x7E }) {
+            return "密钥只能包含英文、数字和符号，不能有空格、中文或换行"
+        }
+        val host = runCatching { java.net.URI(baseUrl).host.orEmpty() }.getOrDefault("")
+        if (host.equals("api.deepseek.com", ignoreCase = true) && (!key.startsWith("sk-") || key.length <= 3)) {
+            return "DeepSeek 官方接口密钥必须以 sk- 开头"
+        }
+        return null
+    }
+
     @Synchronized
     fun saveAiApiSettings(payloadJson: String): String {
         val payload = runCatching { JSONObject(payloadJson) }.getOrNull()
             ?: return """{"ok":false,"error":"解析 AI 设置表单 JSON 失败"}"""
+        val draftConfig = JSONObject(configObj.toString())
+        var draftApiKey = apiKeySecret
+        var draftApiOrigin = apiKeyOrigin
+        var draftSpeechKey = speechKeySecret
+        var draftSpeechOrigin = speechKeyOrigin
+
         val llmObj = payload.optJSONObject("llm")
         val speechObj = payload.optJSONObject("speech")
         val topReset = payload.optBoolean("reset", false)
 
         if (llmObj?.optBoolean("reset", false) == true || (topReset && llmObj == null && speechObj == null)) {
-            configObj.put("base_url", "https://api.deepseek.com")
-            configObj.put("chat_model", "deepseek-flash")
-            apiKeySecret = ""
-            apiKeyOrigin = ""
+            draftConfig.put("base_url", "https://api.deepseek.com")
+            draftConfig.put("chat_model", "deepseek-flash")
+            draftApiKey = ""
+            draftApiOrigin = ""
         } else {
-            val prevOrigin = cc.dicore.caros.bridge.NetworkAiDelegate.extractNormalizedOrigin(
-                configObj.optString("base_url", "https://api.deepseek.com")
-            ).orEmpty()
-            val rawBase = (llmObj?.optString("base", "") ?: payload.optString("base_url", "")).trim().trimEnd('/')
+            val rawBase = (llmObj?.optString("base", "") ?: payload.optString("base_url", "")).trim()
             val rawKey = (llmObj?.optString("key", "") ?: payload.optString("api_key", "")).trim()
             if (rawBase.isNotEmpty()) {
-                val newOrigin = cc.dicore.caros.bridge.NetworkAiDelegate.extractNormalizedOrigin(rawBase)
-                    ?: return """{"ok":false,"error":"无效的大模型接口地址"}"""
-                if (rawKey.isEmpty() && apiKeySecret.isNotEmpty() && newOrigin != prevOrigin && rawBase != "https://api.deepseek.com") {
-                    return """{"ok":false,"error":"更换大模型接口地址后，请填写新地址对应的密钥"}"""
+                val (normBase, newOrigin) = validateAndNormalizeEndpoint(rawBase, allowWs = false)
+                    ?: return """{"ok":false,"error":"无效或不安全的大模型接口地址（非本机回环强制要求 HTTPS）"}"""
+                if (rawKey.isEmpty() && draftApiKey.isNotEmpty() && draftApiOrigin != newOrigin) {
+                    return """{"ok":false,"error":"更换大模型接口地址后，请填写新地址对应的密钥（或点击恢复默认）"}"""
                 }
-                configObj.put("base_url", rawBase)
+                draftConfig.put("base_url", normBase)
             }
-            if (rawKey.isNotEmpty()) setConfigInternal("api_key", rawKey)
+            if (rawKey.isNotEmpty()) {
+                val curBase = draftConfig.optString("base_url", "https://api.deepseek.com")
+                val keyErr = validateApiKeyCandidate(curBase, rawKey)
+                if (keyErr != null) return JSONObject().put("ok", false).put("error", keyErr).toString()
+                draftApiKey = rawKey
+                draftApiOrigin = cc.dicore.caros.bridge.NetworkAiDelegate.extractNormalizedOrigin(curBase).orEmpty()
+            }
             val rawModel = (llmObj?.optString("model", "") ?: payload.optString("chat_model", "")).trim()
-            if (rawModel.isNotEmpty()) setConfigInternal("chat_model", rawModel)
+            if (rawModel.isNotEmpty()) draftConfig.put("chat_model", rawModel)
         }
 
         if (speechObj?.optBoolean("reset", false) == true) {
-            configObj.put("volc_speech_base", "https://openspeech.bytedance.com")
-            speechKeySecret = ""
-            speechKeyOrigin = ""
+            draftConfig.put("volc_speech_base", "https://openspeech.bytedance.com")
+            draftSpeechKey = ""
+            draftSpeechOrigin = ""
         } else {
-            val prevSpeechOrigin = cc.dicore.caros.bridge.NetworkAiDelegate.extractNormalizedOrigin(
-                configObj.optString("volc_speech_base", "https://openspeech.bytedance.com")
-            ).orEmpty()
-            val rawSb = (speechObj?.optString("base", "") ?: payload.optString("volc_speech_base", "")).trim().trimEnd('/')
+            val rawSb = (speechObj?.optString("base", "") ?: payload.optString("volc_speech_base", "")).trim()
             val rawSk = (speechObj?.optString("key", "") ?: payload.optString("volc_speech_key", "")).trim()
             if (rawSb.isNotEmpty()) {
-                val newOrigin = cc.dicore.caros.bridge.NetworkAiDelegate.extractNormalizedOrigin(rawSb)
-                    ?: return """{"ok":false,"error":"无效的语音接口地址"}"""
-                if (rawSk.isEmpty() && speechKeySecret.isNotEmpty() && newOrigin != prevSpeechOrigin && rawSb != "https://openspeech.bytedance.com") {
-                    return """{"ok":false,"error":"更换语音接口地址后，请填写新地址对应的密钥"}"""
+                val (normSb, newOrigin) = validateAndNormalizeEndpoint(rawSb, allowWs = true)
+                    ?: return """{"ok":false,"error":"无效或不安全的语音接口地址（非本机回环强制要求 HTTPS/WSS）"}"""
+                if (rawSk.isEmpty() && draftSpeechKey.isNotEmpty() && draftSpeechOrigin != newOrigin) {
+                    return """{"ok":false,"error":"更换语音接口地址后，请填写新地址对应的密钥（或点击恢复默认）"}"""
                 }
-                configObj.put("volc_speech_base", rawSb)
+                draftConfig.put("volc_speech_base", normSb)
             }
-            if (rawSk.isNotEmpty()) setConfigInternal("volc_speech_key", rawSk)
+            if (rawSk.isNotEmpty()) {
+                val curSb = draftConfig.optString("volc_speech_base", "https://openspeech.bytedance.com")
+                val keyErr = validateApiKeyCandidate(curSb, rawSk)
+                if (keyErr != null) return JSONObject().put("ok", false).put("error", keyErr).toString()
+                draftSpeechKey = rawSk
+                draftSpeechOrigin = cc.dicore.caros.bridge.NetworkAiDelegate.extractNormalizedOrigin(curSb).orEmpty()
+            }
         }
+
+        for (auxKey in listOf("phone_model", "builder_model", "volc_tts_speaker", "wake_word", "phone_persona")) {
+            if (payload.has(auxKey)) {
+                val v = payload.optString(auxKey, "").trim()
+                if (auxKey == "wake_word" && v.isEmpty()) continue
+                draftConfig.put(auxKey, if (auxKey == "phone_persona" && v.isEmpty()) "你是用户的专属车载语音电话陪伴助手。" else v)
+            }
+        }
+
+        // 全部校验通过后一次性原子提交草稿至内存主状态
+        for (k in configObj.keys().asSequence().toList()) configObj.remove(k)
+        for (k in draftConfig.keys().asSequence().toList()) configObj.put(k, draftConfig.get(k))
+        apiKeySecret = draftApiKey
+        apiKeyOrigin = draftApiOrigin
+        speechKeySecret = draftSpeechKey
+        speechKeyOrigin = draftSpeechOrigin
         return JSONObject().put("ok", true).put("config", JSONObject(getConfigJson())).toString()
     }
 

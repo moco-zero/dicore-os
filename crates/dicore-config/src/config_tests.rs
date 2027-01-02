@@ -387,3 +387,136 @@ fn test_l1_studio_model_store_origin_isolation_legacy_compat_and_ipv6_host_parsi
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_l1_save_ai_settings_payload_transactional_clone_on_write_and_cross_origin_default_url_guard(
+) {
+    let dir = env::temp_dir().join("dicore_test_cfg1_cow_tx");
+    let _ = fs::remove_dir_all(&dir);
+    let cfg_path = dir.join("core_config.json");
+
+    let mut store = HostConfigStore::load_or_default(&cfg_path);
+
+    // 1. 初始落盘合法自定义 LLM 与语音配置
+    let init_ok = store.save_ai_settings_payload(&json!({
+        "llm": {
+            "base": "https://custom-llm.example/v1",
+            "key": "ark-validCustomLlmKey99",
+            "model": "custom-coder-v2"
+        },
+        "speech": {
+            "base": "https://speech-gw.example",
+            "key": "volc-validSpeechKey88"
+        },
+        "wake_word": "小迪领航"
+    }));
+    assert!(init_ok.is_ok(), "合法初始 AI 配置保存应成功");
+    let baseline_disk = fs::read_to_string(&cfg_path).expect("读取初始磁盘配置应成功");
+
+    // 2. 场景 A：修改了 base_url，但后续 key 含非法空格/非 sk- 前缀 -> 必须返回 Err，且内存与磁盘 100% 保持原状零污染
+    let err_bad_key = store.save_ai_settings_payload(&json!({
+        "llm": {
+            "base": "https://api.deepseek.com",
+            "key": "bad key with spaces",
+            "model": "deepseek-chat"
+        }
+    }));
+    assert!(err_bad_key.is_err(), "非法密钥必须触发整笔事务回滚");
+    assert_eq!(store.base_url(), "https://custom-llm.example/v1");
+    assert_eq!(
+        store.effective_llm_api_key(),
+        Some("ark-validCustomLlmKey99"),
+        "回滚后原自定义源密钥必须继续保持同源有效"
+    );
+    assert_eq!(
+        fs::read_to_string(&cfg_path).ok().as_deref(),
+        Some(baseline_disk.as_str()),
+        "回滚时严禁中途写盘污染 core_config.json"
+    );
+
+    let err_bad_ds_prefix = store.save_ai_settings_payload(&json!({
+        "llm": {
+            "base": "https://api.deepseek.com",
+            "key": "non-sk-prefix-token"
+        }
+    }));
+    assert!(err_bad_ds_prefix.is_err(), "官方源非 sk- 密钥必须回滚");
+    assert_eq!(store.base_url(), "https://custom-llm.example/v1");
+    assert_eq!(
+        store.effective_llm_api_key(),
+        Some("ark-validCustomLlmKey99")
+    );
+
+    // 3. 场景 B：LLM 段完全合法，但 Speech 段提交了公网明文 HTTP 或非法语音密钥 -> 整笔事务回滚，LLM 段绝不半截落盘
+    let err_speech_cleartext = store.save_ai_settings_payload(&json!({
+        "llm": {
+            "base": "https://api.deepseek.com",
+            "key": "sk-brandNewOfficialKey123",
+            "model": "deepseek-chat"
+        },
+        "speech": {
+            "base": "http://cleartext-speech.example",
+            "key": "volc-newKey"
+        },
+        "wake_word": "被污染唤醒词"
+    }));
+    assert!(err_speech_cleartext.is_err());
+    assert_eq!(store.base_url(), "https://custom-llm.example/v1");
+    assert_eq!(
+        store.effective_llm_api_key(),
+        Some("ark-validCustomLlmKey99")
+    );
+    assert_eq!(
+        store.effective_speech_api_key(),
+        Some("volc-validSpeechKey88")
+    );
+    assert_eq!(
+        store.dump_public_json().get("wake_word"),
+        Some(&json!("小迪领航"))
+    );
+    assert_eq!(
+        fs::read_to_string(&cfg_path).ok().as_deref(),
+        Some(baseline_disk.as_str())
+    );
+
+    // 4. 场景 C：非 reset 模式下显式将自定义网关切回官方默认 URL（https://api.deepseek.com / https://openspeech.bytedance.com）且未填新密钥 -> 硬拒绝防止异源旧密钥残留
+    let err_switch_to_default_no_key = store.save_ai_settings_payload(&json!({
+        "llm": {
+            "base": "https://api.deepseek.com"
+        }
+    }));
+    assert!(
+        err_switch_to_default_no_key.is_err(),
+        "非 reset 模式下携带异源旧密钥切回默认官方 LLM 地址且不填新密钥必须硬拒绝"
+    );
+    let err_speech_to_default_no_key = store.save_ai_settings_payload(&json!({
+        "speech": {
+            "base": "https://openspeech.bytedance.com"
+        }
+    }));
+    assert!(
+        err_speech_to_default_no_key.is_err(),
+        "非 reset 模式下携带异源旧密钥切回默认语音地址且不填新密钥必须硬拒绝"
+    );
+    assert_eq!(
+        fs::read_to_string(&cfg_path).ok().as_deref(),
+        Some(baseline_disk.as_str())
+    );
+
+    // 5. 场景 D：显式走 reset: true 恢复默认分支时正常清空旧源密钥并原子落盘
+    assert!(store
+        .save_ai_settings_payload(&json!({
+            "llm": { "reset": true },
+            "speech": { "reset": true }
+        }))
+        .is_ok());
+    assert_eq!(store.base_url(), "https://api.deepseek.com");
+    assert_eq!(store.effective_llm_api_key(), None);
+    assert_eq!(store.effective_speech_api_key(), None);
+    let reloaded = HostConfigStore::load_or_default(&cfg_path);
+    assert_eq!(reloaded.base_url(), "https://api.deepseek.com");
+    assert_eq!(reloaded.effective_llm_api_key(), None);
+    assert_eq!(reloaded.effective_speech_api_key(), None);
+
+    let _ = fs::remove_dir_all(&dir);
+}

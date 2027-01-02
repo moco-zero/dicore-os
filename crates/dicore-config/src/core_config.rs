@@ -8,7 +8,9 @@ use dicore_protocol::DiCoreError;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::api_rules::{normalize_llm_base, normalize_speech_base, origin_of, validate_api_key};
+use crate::api_rules::{
+    extract_url_host, normalize_llm_base, normalize_speech_base, origin_of, validate_api_key,
+};
 
 /// 默认大模型网关基础地址。
 pub const DEFAULT_LLM_BASE_URL: &str = "https://api.deepseek.com";
@@ -201,8 +203,22 @@ impl HostConfigStore {
         self.set_config(trimmed, value)
     }
 
-    /// 更新单项核心配置（内部存储方法，供受控表单保存与同源校验调用）。
+    /// 更新单项核心配置（内部 Clone-on-Write 存储方法，供受控表单保存与同源校验调用）。
     pub fn set_config(&mut self, key: &str, value: &str) -> Result<(), DiCoreError> {
+        let mut draft = Self {
+            data: self.data.clone(),
+            storage_path: None,
+        };
+        draft.apply_config_in_memory(key, value)?;
+        if let Some(ref path) = self.storage_path {
+            save_atomic_json(path, &draft.data)?;
+        }
+        self.data = draft.data;
+        Ok(())
+    }
+
+    /// 仅在纯内存草稿上校验并应用单项核心配置变更，中途零磁盘写入。
+    fn apply_config_in_memory(&mut self, key: &str, value: &str) -> Result<(), DiCoreError> {
         let v = value.trim();
         match key {
             "api_key_origin"
@@ -221,7 +237,8 @@ impl HostConfigStore {
                 self.data.base_url = norm;
             }
             "api_key" => {
-                validate_api_key(None, v)?;
+                let llm_host = extract_url_host(&self.data.base_url);
+                validate_api_key(llm_host.as_deref(), v)?;
                 if v.is_empty() {
                     self.data.api_key.clear();
                     self.data.api_key_origin.clear();
@@ -240,7 +257,8 @@ impl HostConfigStore {
                 self.data.volc_speech_base = norm;
             }
             "volc_speech_key" => {
-                validate_api_key(None, v)?;
+                let speech_host = extract_url_host(&self.data.volc_speech_base);
+                validate_api_key(speech_host.as_deref(), v)?;
                 if v.is_empty() {
                     self.data.volc_speech_key.clear();
                     self.data.volc_speech_key_origin.clear();
@@ -309,14 +327,19 @@ impl HostConfigStore {
             }
             _ => {}
         }
-        self.save_if_bound()
+        Ok(())
     }
 
-    /// 批量保存设置页 `saveAiApiSettingsAsync` 提交的 JSON 配置表单。
+    /// 批量保存设置页 `saveAiApiSettingsForAsync` 提交的 JSON 配置表单（全事务 Clone-on-Write，任一校验失败零内存/磁盘污染）。
     ///
     /// 同时兼容前端 `core-settings-studio` 提交的嵌套 `{ llm: { base, key, model, reset }, speech: { base, key, reset } }`
     /// 契约以及扁平顶层字段（`base_url` / `api_key` / `chat_model` / `volc_speech_base` / `volc_speech_key` / `reset`）。
     pub fn save_ai_settings_payload(&mut self, payload: &Value) -> Result<Value, DiCoreError> {
+        let mut draft = Self {
+            data: self.data.clone(),
+            storage_path: None,
+        };
+
         let llm_obj = payload.get("llm").and_then(Value::as_object);
         let speech_obj = payload.get("speech").and_then(Value::as_object);
         let top_reset = payload
@@ -325,8 +348,11 @@ impl HostConfigStore {
             .unwrap_or(false);
 
         if top_reset && llm_obj.is_none() && speech_obj.is_none() {
-            self.reset_llm_to_default();
-            self.save_if_bound()?;
+            draft.reset_llm_to_default();
+            if let Some(ref path) = self.storage_path {
+                save_atomic_json(path, &draft.data)?;
+            }
+            self.data = draft.data;
             return Ok(json!({
                 "ok": true,
                 "config": self.dump_public_json()
@@ -338,9 +364,8 @@ impl HostConfigStore {
             .and_then(Value::as_bool)
             .unwrap_or(top_reset);
         if llm_reset {
-            self.reset_llm_to_default();
+            draft.reset_llm_to_default();
         } else {
-            let prev_origin = origin_of(&self.data.base_url).unwrap_or_default();
             let raw_base = llm_obj
                 .and_then(|o| o.get("base"))
                 .and_then(Value::as_str)
@@ -356,21 +381,22 @@ impl HostConfigStore {
                     let new_origin = origin_of(&norm)?;
                     let typed_key = raw_key.unwrap_or("").trim();
                     if typed_key.is_empty()
-                        && !self.data.api_key.is_empty()
-                        && new_origin != prev_origin
-                        && norm != DEFAULT_LLM_BASE_URL
+                        && !draft.data.api_key.is_empty()
+                        && draft.data.api_key_origin != new_origin
                     {
                         return Err(DiCoreError::InvalidPayload {
-                            reason: "更换大模型接口地址后，请填写新地址对应的密钥".to_string(),
+                            reason:
+                                "更换大模型接口地址后，请填写新地址对应的密钥（或点击恢复默认）"
+                                    .to_string(),
                         });
                     }
-                    self.data.base_url = norm;
+                    draft.data.base_url = norm;
                 }
             }
             if let Some(key_str) = raw_key {
                 let trimmed = key_str.trim();
                 if !trimmed.is_empty() {
-                    self.set_config("api_key", trimmed)?;
+                    draft.apply_config_in_memory("api_key", trimmed)?;
                 }
             }
             let raw_model = llm_obj
@@ -378,7 +404,7 @@ impl HostConfigStore {
                 .and_then(Value::as_str)
                 .or_else(|| payload.get("chat_model").and_then(Value::as_str));
             if let Some(model_str) = raw_model {
-                self.set_config("chat_model", model_str)?;
+                draft.apply_config_in_memory("chat_model", model_str)?;
             }
         }
 
@@ -387,9 +413,8 @@ impl HostConfigStore {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         if speech_reset {
-            self.reset_speech_to_default();
+            draft.reset_speech_to_default();
         } else {
-            let prev_speech_origin = origin_of(&self.data.volc_speech_base).unwrap_or_default();
             let raw_speech_base = speech_obj
                 .and_then(|o| o.get("base"))
                 .and_then(Value::as_str)
@@ -405,21 +430,21 @@ impl HostConfigStore {
                     let new_origin = origin_of(&norm)?;
                     let typed_key = raw_speech_key.unwrap_or("").trim();
                     if typed_key.is_empty()
-                        && !self.data.volc_speech_key.is_empty()
-                        && new_origin != prev_speech_origin
-                        && norm != DEFAULT_SPEECH_BASE_URL
+                        && !draft.data.volc_speech_key.is_empty()
+                        && draft.data.volc_speech_key_origin != new_origin
                     {
                         return Err(DiCoreError::InvalidPayload {
-                            reason: "更换语音接口地址后，请填写新地址对应的密钥".to_string(),
+                            reason: "更换语音接口地址后，请填写新地址对应的密钥（或点击恢复默认）"
+                                .to_string(),
                         });
                     }
-                    self.data.volc_speech_base = norm;
+                    draft.data.volc_speech_base = norm;
                 }
             }
             if let Some(sk_str) = raw_speech_key {
                 let trimmed = sk_str.trim();
                 if !trimmed.is_empty() {
-                    self.set_config("volc_speech_key", trimmed)?;
+                    draft.apply_config_in_memory("volc_speech_key", trimmed)?;
                 }
             }
         }
@@ -432,10 +457,14 @@ impl HostConfigStore {
             "phone_persona",
         ] {
             if let Some(s) = payload.get(field).and_then(Value::as_str) {
-                self.set_config(field, s)?;
+                draft.apply_config_in_memory(field, s)?;
             }
         }
-        self.save_if_bound()?;
+
+        if let Some(ref path) = self.storage_path {
+            save_atomic_json(path, &draft.data)?;
+        }
+        self.data = draft.data;
         Ok(json!({
             "ok": true,
             "config": self.dump_public_json()
@@ -453,13 +482,6 @@ impl HostConfigStore {
         self.data.volc_speech_base = DEFAULT_SPEECH_BASE_URL.to_string();
         self.data.volc_speech_key.clear();
         self.data.volc_speech_key_origin.clear();
-    }
-
-    fn save_if_bound(&self) -> Result<(), DiCoreError> {
-        let Some(ref path) = self.storage_path else {
-            return Ok(());
-        };
-        save_atomic_json(path, &self.data)
     }
 }
 
