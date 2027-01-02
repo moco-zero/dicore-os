@@ -519,7 +519,7 @@ object RustCoreBridge {
         if (isNativeLoaded) nativeStudioDiscardKey() else """{"ok":true}"""
 
     fun studioKeyState(url: String): String =
-        if (isNativeLoaded) nativeStudioKeyState(url) else """{"length":0,"changed":false,"valid":false}"""
+        if (isNativeLoaded) nativeStudioKeyState(url) else """{"length":0,"changed":false,"valid":true}"""
 
     fun studioConfigure(url: String, model: String, privileged: Boolean): String =
         if (isNativeLoaded) nativeStudioConfigure(url, model, privileged) else ""

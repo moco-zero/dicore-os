@@ -221,6 +221,7 @@ impl PluginManager {
                 json!(count_snapshots(&self.plugins_root, &dir_id)),
             );
             obj.insert("hasDex".to_string(), json!(has_dex));
+            obj.insert("builtin".to_string(), json!(bundled));
             obj.insert("bundledBuiltin".to_string(), json!(bundled));
             obj.insert("grantedPermissions".to_string(), json!(granted));
             list.push(val);

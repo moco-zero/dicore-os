@@ -370,4 +370,85 @@ class BridgeSsrfZipAndMediaHardeningTest {
             bridge.shutdown()
         }
     }
+
+    @Test
+    fun testP2Pm1PluginsListAuthoritativeBuiltinFlagFlatFilenameGuardAndStudioKeyStateFallback() {
+        val context: Context = RuntimeEnvironment.getApplication()
+        RustCoreBridge.initKernel(useMockSource = true, filesDir = context.filesDir.absolutePath)
+        PluginAssetUnpacker.ensureAllBuiltinsExtracted(context)
+
+        // 1. 第三方插件伪造 "builtin": true 企图隐藏 Studio 删除按钮 -> pluginsList() 必须权威覆盖为 builtin=false；
+        //    内置插件编辑 manifest.json 误写 "builtin": false -> pluginsList() 必须权威恢复为 builtin=true
+        assertTrue(
+            JSONObject(
+                RustCoreBridge.pluginWrite(
+                    "tp-zombie-attempt",
+                    "manifest.json",
+                    """{"id":"tp-zombie-attempt","name":"伪装内置卡","builtin":true,"bundledBuiltin":true}"""
+                )
+            ).optBoolean("ok", false)
+        )
+        assertTrue(
+            JSONObject(
+                RustCoreBridge.pluginWrite(
+                    "tp-zombie-attempt",
+                    "plugin.js",
+                    "return {};"
+                )
+            ).optBoolean("ok", false)
+        )
+        val originalMusicManifest = RustCoreBridge.pluginRead("core-music-card", "manifest.json")
+        try {
+            assertTrue(
+                JSONObject(
+                    RustCoreBridge.pluginWrite(
+                        "core-music-card",
+                        "manifest.json",
+                        """{"id":"core-music-card","name":"音乐","builtin":false,"bundledBuiltin":false}"""
+                    )
+                ).optBoolean("ok", false)
+            )
+            val arr = org.json.JSONArray(RustCoreBridge.pluginsList())
+            var tpFound: JSONObject? = null
+            var coreFound: JSONObject? = null
+            for (i in 0 until arr.length()) {
+                val item = arr.getJSONObject(i)
+                if (item.optString("id") == "tp-zombie-attempt") tpFound = item
+                if (item.optString("id") == "core-music-card") coreFound = item
+            }
+            assertNotNull(tpFound)
+            assertFalse("第三方插件 builtin 必须被强制覆盖为 false", tpFound!!.optBoolean("builtin", true))
+            assertFalse(tpFound.optBoolean("bundledBuiltin", true))
+
+            assertNotNull(coreFound)
+            assertTrue("核心内置插件 builtin 必须被强制覆盖为 true", coreFound!!.optBoolean("builtin", false))
+            assertTrue(coreFound.optBoolean("bundledBuiltin", false))
+        } finally {
+            if (originalMusicManifest.isNotEmpty()) {
+                RustCoreBridge.pluginWrite("core-music-card", "manifest.json", originalMusicManifest)
+            }
+            RustCoreBridge.pluginDelete("tp-zombie-attempt")
+        }
+
+        // 2. 平坦文件名防穿越校验：拒绝空名、"."、".."、"/"、"\"
+        val traversalNames = listOf("", "   ", ".", "..", "../escape.js", "..\\escape.js", "sub/a.js", "sub\\a.js")
+        for (badFile in traversalNames) {
+            val wRes = JSONObject(RustCoreBridge.pluginWrite("tp-flat-check", badFile, "pwned"))
+            assertFalse("pluginWrite 必须拒绝非法文件名: '$badFile'", wRes.optBoolean("ok", true))
+            assertEquals("pluginRead 必须拒绝非法文件名: '$badFile'", "", RustCoreBridge.pluginRead("core-music-card", badFile))
+        }
+        assertFalse(File(context.filesDir, "plugins/escape.js").exists())
+
+        val badUnpack = JSONObject(
+            RustCoreBridge.ensureBuiltinUnpacked(
+                "tp-unpack-check",
+                """{"manifest.json":"{\"id\":\"tp-unpack-check\"}","sub\\evil.js":"x"}"""
+            )
+        )
+        assertFalse("ensureBuiltinUnpacked 必须拒绝带反斜杠子目录的非法文件名", badUnpack.optBoolean("ok", true))
+
+        // 3. studioKeyState 无原生库回退默认值必须对齐 valid=true，杜绝空密钥误报红字
+        val keyState = JSONObject(RustCoreBridge.studioKeyState(""))
+        assertTrue("空密钥回退状态 valid 必须为 true", keyState.optBoolean("valid", false))
+    }
 }

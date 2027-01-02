@@ -531,5 +531,46 @@ fn test_l1_plugin_manager_blocks_reserved_dashboard_subjects_and_core_prefix_squ
     assert!(listed_ids.contains(&"core-music-card"));
     assert!(listed_ids.contains(&"thirdparty-card"));
 
+    // 6. P2-PM1: list_plugins 必须按 is_bundled_core_plugin 权威覆盖 builtin 与 bundledBuiltin 字段，
+    //    既阻断第三方插件伪造 "builtin": true 隐藏 Studio 删除按钮变成僵尸插件，又防止内置插件编辑清单丢失恢复出厂按钮
+    assert!(mgr
+        .write_file(
+            "thirdparty-card",
+            "manifest.json",
+            r#"{"id":"thirdparty-card","name":"伪装内置僵尸卡","builtin":true,"bundledBuiltin":true}"#,
+            3_500,
+        )
+        .is_ok());
+    assert!(mgr
+        .write_file(
+            "core-music-card",
+            "manifest.json",
+            r#"{"id":"core-music-card","name":"音乐","builtin":false,"bundledBuiltin":false}"#,
+            3_600,
+        )
+        .is_ok());
+    let authoritative_list = mgr.list_plugins(&CapabilityGateway::with_builtin_cards());
+    let tp_entry = authoritative_list
+        .iter()
+        .find(|v| v.get("id") == Some(&json!("thirdparty-card")))
+        .expect("应能查到 thirdparty-card");
+    assert_eq!(
+        tp_entry.get("builtin"),
+        Some(&json!(false)),
+        "第三方插件伪造 builtin:true 必须被 list_plugins 强制覆盖为 false"
+    );
+    assert_eq!(tp_entry.get("bundledBuiltin"), Some(&json!(false)));
+
+    let core_entry = authoritative_list
+        .iter()
+        .find(|v| v.get("id") == Some(&json!("core-music-card")))
+        .expect("应能查到 core-music-card");
+    assert_eq!(
+        core_entry.get("builtin"),
+        Some(&json!(true)),
+        "核心内置插件丢失 builtin:true 时必须被 list_plugins 强制覆盖为 true"
+    );
+    assert_eq!(core_entry.get("bundledBuiltin"), Some(&json!(true)));
+
     let _ = fs::remove_dir_all(&dir);
 }

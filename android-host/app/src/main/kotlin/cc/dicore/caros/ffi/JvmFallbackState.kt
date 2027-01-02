@@ -598,22 +598,46 @@ internal object JvmFallbackState {
         return File(base, "plugins").apply { mkdirs() }
     }
 
+    private fun validateFlatPluginFileName(rawFile: String): String? {
+        val f = rawFile.trim()
+        if (f.isEmpty() || f.length > 120 || f == "." || f == ".." ||
+            f.contains("..") || f.contains('/') || f.contains('\\') || f.contains('\u0000')
+        ) {
+            return null
+        }
+        return f
+    }
+
     @Synchronized
     fun ensureBuiltinUnpacked(pluginId: String, filesJson: String): String {
-        val pDir = File(pluginsDir(), pluginId)
-        if (File(pDir, "manifest.json").isFile) {
-            return """{"ok":true,"id":"$pluginId","unpacked":false}"""
+        val cleanId = pluginId.trim()
+        val idErr = validateWritablePluginId(cleanId, forbidAllCorePrefix = false)
+        if (idErr != null) {
+            return JSONObject().put("ok", false).put("denied", true).put("error", idErr).toString()
         }
-        pDir.mkdirs()
-        val obj = JSONObject(filesJson)
+        val pDir = File(pluginsDir(), cleanId)
+        if (File(pDir, "manifest.json").isFile) {
+            return """{"ok":true,"id":"$cleanId","unpacked":false}"""
+        }
+        val obj = runCatching { JSONObject(filesJson) }.getOrNull()
+            ?: return """{"ok":false,"error":"内置插件文件清单 JSON 非法"}"""
+        val stagedFiles = LinkedHashMap<String, String>()
         val keys = obj.keys()
         while (keys.hasNext()) {
             val fname = keys.next()
-            if (!fname.contains("..") && !fname.contains("/")) {
-                File(pDir, fname).writeText(obj.optString(fname, ""), Charsets.UTF_8)
-            }
+            val safeName = validateFlatPluginFileName(fname)
+                ?: return JSONObject()
+                    .put("ok", false)
+                    .put("denied", true)
+                    .put("error", "非法插件文件名(禁止子目录或路径穿越): $fname")
+                    .toString()
+            stagedFiles[safeName] = obj.optString(fname, "")
         }
-        return """{"ok":true,"id":"$pluginId","unpacked":true}"""
+        pDir.mkdirs()
+        for ((safeName, content) in stagedFiles) {
+            File(pDir, safeName).writeText(content, Charsets.UTF_8)
+        }
+        return """{"ok":true,"id":"$cleanId","unpacked":true}"""
     }
 
     private fun isReservedOrSpoofedPluginDir(rawName: String): Boolean {
@@ -642,12 +666,10 @@ internal object JvmFallbackState {
                 m.put("files", JSONArray(files))
                 m.put("backupCount", 0)
                 m.put("hasDex", false)
-                m.put("bundledBuiltin", id.startsWith("core-"))
-                val perms = if (id == "core-settings-studio") {
-                    listOf("byd.read", "byd.write", "car.provider", "sys.control", "sys.shell", "net.access", "plugin.manage")
-                } else {
-                    listOf("byd.read", "byd.write", "car.provider", "sys.control", "net.access")
-                }
+                val bundled = id in cc.dicore.caros.bridge.PluginAssetUnpacker.CORE_BUILTIN_IDS
+                m.put("builtin", bundled)
+                m.put("bundledBuiltin", bundled)
+                val perms = ALL_CAPABILITY_DOMAINS.filter { isDomainGrantedInternal(id, it) }
                 m.put("grantedPermissions", JSONArray(perms))
                 arr.put(m)
             }
@@ -659,7 +681,8 @@ internal object JvmFallbackState {
     fun pluginRead(id: String, file: String): String {
         val cleanId = id.trim()
         if (validateWritablePluginId(cleanId, forbidAllCorePrefix = false) != null) return ""
-        val f = File(File(pluginsDir(), cleanId), file)
+        val safeFile = validateFlatPluginFileName(file) ?: return ""
+        val f = File(File(pluginsDir(), cleanId), safeFile)
         return if (f.isFile) f.readText(Charsets.UTF_8) else ""
     }
 
@@ -713,13 +736,26 @@ internal object JvmFallbackState {
         if (idErr != null) {
             return JSONObject().put("ok", false).put("denied", true).put("error", idErr).toString()
         }
+        val safeFile = validateFlatPluginFileName(file)
+            ?: return JSONObject()
+                .put("ok", false)
+                .put("denied", true)
+                .put("error", "非法插件文件名(禁止子目录或路径穿越): $file")
+                .toString()
+        if (safeFile == "manifest.json") {
+            val parsed = runCatching { JSONObject(content) }.getOrNull()
+                ?: return """{"ok":false,"error":"manifest.json 格式无效"}"""
+            if (parsed.optString("id", "") != cleanId) {
+                return """{"ok":false,"error":"清单 ID 必须和插件目录一致"}"""
+            }
+        }
         val dir = File(pluginsDir(), cleanId).apply { mkdirs() }
-        val target = File(dir, file)
+        val target = File(dir, safeFile)
         if (target.isFile) {
-            File(dir, "$file.bak").writeText(target.readText(Charsets.UTF_8), Charsets.UTF_8)
+            File(dir, "$safeFile.bak").writeText(target.readText(Charsets.UTF_8), Charsets.UTF_8)
         }
         target.writeText(content, Charsets.UTF_8)
-        return JSONObject().put("ok", true).put("id", cleanId).put("file", file).put("bytes", content.length).put("backupCount", 1).toString()
+        return JSONObject().put("ok", true).put("id", cleanId).put("file", safeFile).put("bytes", content.length).put("backupCount", 1).toString()
     }
 
     @Synchronized
