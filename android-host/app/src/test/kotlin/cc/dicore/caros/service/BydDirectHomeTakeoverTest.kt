@@ -218,6 +218,53 @@ class BydDirectHomeTakeoverTest {
         assertEquals(StudioWindow.LIGHT_PRELOAD_BG_COLOR, studio.lastPreloadedWebViewBgColor)
     }
 
+    @Test
+    fun testP2Boot1BootReceiverNeverResetsActiveRealCarKernelAndReadsDiskKvReadOnly() {
+        val context: Context = RuntimeEnvironment.getApplication()
+        val shadowApp = Shadows.shadowOf(RuntimeEnvironment.getApplication())
+        while (shadowApp.nextStartedActivity != null) { /* 清空历史启动队列 */ }
+
+        val kvFile = java.io.File(context.filesDir, "kv_store.json")
+        kvFile.parentFile?.mkdirs()
+        kvFile.writeText("""{"launcher.boot":"true"}""", Charsets.UTF_8)
+
+        // 1. 模拟无障碍服务已率先拉起 MainActivity，且微内核正处于真车模式（useMockSource = false, bydSdk = true, 300 项反射 FID）
+        val actController = Robolectric.buildActivity(MainActivity::class.java).create().resume()
+        try {
+            assertTrue(MainActivity.hasActiveInstance())
+            RustCoreBridge.initKernel(useMockSource = false, filesDir = context.filesDir.absolutePath)
+            RustCoreBridge.loadReflectedFids("""{"SPEED_AUTO_SPEED":268500993,"AC_TEMP_MAIN":501219331}""")
+            RustCoreBridge.applyRealSignalsPatch("""{"speed":68,"gear":"D","totalKm":12000.0}""")
+            RustCoreBridge.applyRealSignalsPatch("""{"speed":68,"gear":"D","totalKm":12005.6}""")
+            assertTrue("真车模式下 bydSdk 应为 true", JSONObject(RustCoreBridge.getBydTelemetry()).optBoolean("bydSdk", false))
+            assertEquals(5.6, JSONObject(RustCoreBridge.getBydTelemetry()).optDouble("tripKm", 0.0), 0.01)
+
+            while (shadowApp.nextStartedActivity != null) { /* 清空创建期事件 */ }
+
+            // 此时延迟送达 ACTION_BOOT_COMPLETED -> BootReceiver 必须立即短路，严禁调 initKernel(useMockSource = true) 重置真车内核或行程基线！
+            BootReceiver().onReceive(context, Intent(Intent.ACTION_BOOT_COMPLETED))
+            val telAfterBoot = JSONObject(RustCoreBridge.getBydTelemetry())
+            assertTrue("BootReceiver 严禁把运行中的真车微内核重置回 bydSdk=false", telAfterBoot.optBoolean("bydSdk", false))
+            assertEquals("BootReceiver 严禁清空真车会话行程基线", 5.6, telAfterBoot.optDouble("tripKm", 0.0), 0.01)
+            assertEquals(2, telAfterBoot.optInt("featureCount"))
+            assertNull("MainActivity 已活跃时 BootReceiver 不得重复 startActivity", shadowApp.nextStartedActivity)
+        } finally {
+            actController.pause().stop().destroy()
+        }
+
+        // 2. 当 MainActivity 尚未启动时收到 ACTION_BOOT_COMPLETED：只读检查 kv_store.json 拉起 MainActivity，且依然绝不重置底层微内核状态
+        assertFalse(MainActivity.hasActiveInstance())
+        RustCoreBridge.initKernel(useMockSource = false, filesDir = context.filesDir.absolutePath)
+        kvFile.writeText("""{"launcher.boot":"true"}""", Charsets.UTF_8)
+        assertTrue(JSONObject(RustCoreBridge.getBydTelemetry()).optBoolean("bydSdk", false))
+
+        BootReceiver().onReceive(context, Intent(Intent.ACTION_BOOT_COMPLETED))
+        val launched = shadowApp.nextStartedActivity
+        assertNotNull("MainActivity 未启动且磁盘 launcher.boot=true 时应自动拉起桌面", launched)
+        assertEquals(MainActivity::class.java.name, launched.component?.className)
+        assertTrue("未活跃自启路径同样严禁调用 initKernel(useMockSource=true)", JSONObject(RustCoreBridge.getBydTelemetry()).optBoolean("bydSdk", false))
+    }
+
     @Suppress("DEPRECATION")
     private fun windowEvent(pkg: String, cls: String, fullScreen: Boolean = false): AccessibilityEvent =
         AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED).apply {

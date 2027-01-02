@@ -457,4 +457,62 @@ class BridgeSsrfZipAndMediaHardeningTest {
         val keyState = JSONObject(RustCoreBridge.studioKeyState(""))
         assertTrue("空密钥回退状态 valid 必须为 true", keyState.optBoolean("valid", false))
     }
+
+    @Test
+    fun testP2Boot1ZipFreshInstallZeroBackupSnapshotsNoOverwriteAndStrictFlatEntryValidation() {
+        val context: Context = RuntimeEnvironment.getApplication()
+        RustCoreBridge.initKernel(useMockSource = true, filesDir = context.filesDir.absolutePath)
+        PluginAssetUnpacker.ensureAllBuiltinsExtracted(context)
+        val pluginsRoot = File(context.filesDir, "plugins")
+        RustCoreBridge.pluginDelete("tp-fresh-zip")
+
+        fun buildZip(entries: List<Pair<String, String>>): ByteArray = ByteArrayOutputStream().use { baos ->
+            ZipOutputStream(baos).use { zos ->
+                for ((name, body) in entries) {
+                    zos.putNextEntry(ZipEntry(name))
+                    zos.write(body.toByteArray(Charsets.UTF_8))
+                    zos.closeEntry()
+                }
+            }
+            baos.toByteArray()
+        }
+
+        // 1. 全新 ZIP 插件安装（先写脚本/样式、最后一步原子写 manifest.json）-> backupCount 必须为 0（零残缺半截快照）
+        val validZip = buildZip(
+            listOf(
+                "manifest.json" to """{"id":"tp-fresh-zip","name":"全新ZIP卡","entry":"plugin.js","style":"style.css"}""",
+                "plugin.js" to "return { mount(ctx) {} };",
+                "style.css" to ".card { color: #fff; }"
+            )
+        )
+        val installRes = PluginAssetUnpacker.installZipFromStream(ByteArrayInputStream(validZip), pluginsRoot)
+        assertTrue("合法全新 ZIP 插件安装应成功: $installRes", installRes.optBoolean("ok", false))
+
+        val listArr = org.json.JSONArray(RustCoreBridge.pluginsList())
+        var installedEntry: JSONObject? = null
+        for (i in 0 until listArr.length()) {
+            val obj = listArr.getJSONObject(i)
+            if (obj.optString("id") == "tp-fresh-zip") installedEntry = obj
+        }
+        assertNotNull(installedEntry)
+        assertEquals("全新 ZIP 安装插件绝不能产生残缺 .backups 快照 (backupCount 必须为 0)", 0, installedEntry!!.optInt("backupCount", -1))
+        assertFalse("ZIP 新装插件默认必须处于未启用态等待用户审核", installedEntry.optBoolean("enabled", true))
+
+        // 2. 重复安装同名已存在插件目录 -> 必须硬拦截，严禁静默覆盖既有插件
+        val duplicateRes = PluginAssetUnpacker.installZipFromStream(ByteArrayInputStream(validZip), pluginsRoot)
+        assertFalse("同名插件已存在时 ZIP 安装必须硬拒绝覆盖", duplicateRes.optBoolean("ok", true))
+
+        // 3. 含 .tmp / 多级嵌套子目录 / 非法 entry 的恶意 ZIP -> 内存预检直接拒绝且磁盘零半成品目录残留
+        for ((idx, badEntries) in listOf(
+            listOf("manifest.json" to """{"id":"tp-bad-tmp","entry":"plugin.js"}""", "plugin.js" to "return {};", "evil.js.tmp" to "x"),
+            listOf("pkg/sub/plugin.js" to "return {};", "pkg/manifest.json" to """{"id":"tp-bad-nested","entry":"plugin.js"}"""),
+            listOf("manifest.json" to """{"id":"tp-bad-entry","entry":"../plugin.js"}""", "plugin.js" to "return {};")
+        ).withIndex()) {
+            val badRes = PluginAssetUnpacker.installZipFromStream(ByteArrayInputStream(buildZip(badEntries)), pluginsRoot)
+            assertFalse("恶意 ZIP 样本 #$idx 必须被拒绝", badRes.optBoolean("ok", true))
+        }
+        assertFalse(File(pluginsRoot, "tp-bad-nested").exists())
+        assertFalse(File(pluginsRoot, "tp-bad-entry").exists())
+        RustCoreBridge.pluginDelete("tp-fresh-zip")
+    }
 }

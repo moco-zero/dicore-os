@@ -662,9 +662,14 @@ internal object JvmFallbackState {
                 val m = JSONObject(File(d, "manifest.json").readText(Charsets.UTF_8))
                 val id = d.name
                 m.put("id", id)
-                val files = d.listFiles()?.filter { it.isFile && !it.name.endsWith(".tmp") }?.map { it.name }?.sorted().orEmpty()
+                val files = d.listFiles()
+                    ?.filter { it.isFile && !it.name.endsWith(".tmp") && !it.name.endsWith(".bak") }
+                    ?.map { it.name }
+                    ?.sorted()
+                    .orEmpty()
+                val backupCount = d.listFiles()?.count { it.isFile && it.name.endsWith(".bak") } ?: 0
                 m.put("files", JSONArray(files))
-                m.put("backupCount", 0)
+                m.put("backupCount", backupCount)
                 m.put("hasDex", false)
                 val bundled = id in cc.dicore.caros.bridge.PluginAssetUnpacker.CORE_BUILTIN_IDS
                 m.put("builtin", bundled)
@@ -751,11 +756,18 @@ internal object JvmFallbackState {
         }
         val dir = File(pluginsDir(), cleanId).apply { mkdirs() }
         val target = File(dir, safeFile)
-        if (target.isFile) {
-            File(dir, "$safeFile.bak").writeText(target.readText(Charsets.UTF_8), Charsets.UTF_8)
+        val manifestFile = File(dir, "manifest.json")
+        val shouldSnapshot = target.isFile || manifestFile.isFile
+        if (shouldSnapshot) {
+            if (target.isFile) {
+                File(dir, "$safeFile.bak").writeText(target.readText(Charsets.UTF_8), Charsets.UTF_8)
+            } else if (manifestFile.isFile) {
+                File(dir, "manifest.json.bak").writeText(manifestFile.readText(Charsets.UTF_8), Charsets.UTF_8)
+            }
         }
         target.writeText(content, Charsets.UTF_8)
-        return JSONObject().put("ok", true).put("id", cleanId).put("file", safeFile).put("bytes", content.length).put("backupCount", 1).toString()
+        val backupCount = dir.listFiles()?.count { it.isFile && it.name.endsWith(".bak") } ?: 0
+        return JSONObject().put("ok", true).put("id", cleanId).put("file", safeFile).put("bytes", content.length).put("backupCount", backupCount).toString()
     }
 
     @Synchronized

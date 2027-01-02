@@ -27,7 +27,15 @@ object PluginAssetUnpacker {
     /** 远程 ZIP 安装允许包含的最大文件条目数。 */
     const val MAX_ZIP_FILE_ENTRIES = 32
 
-    private val VALID_PLUGIN_ID_REGEX = Regex("^[A-Za-z0-9._-]{1,64}$")
+    private val VALID_PLUGIN_ID_REGEX = Regex("^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$")
+
+    private fun isValidFlatZipFileName(rawName: String): Boolean {
+        val f = rawName.trim()
+        if (f.isEmpty() || f.length > 120 || f == "." || f == "..") return false
+        if (f.contains("..") || f.contains('/') || f.contains('\\') || f.contains('\u0000')) return false
+        if (f.endsWith(".tmp", ignoreCase = true) || f.endsWith(".bak", ignoreCase = true)) return false
+        return true
+    }
 
     /** 全部 14 个原版核心内置插件标准目录名清单。 */
     val CORE_BUILTIN_IDS: List<String> = listOf(
@@ -145,9 +153,11 @@ object PluginAssetUnpacker {
      * 从公网 HTTPS ZIP 地址下载并有界安全安装第三方插件（单文件上限 `512 KB`、整包累计上限 `4 MB`、
      * 内置防 DNS 重绑定与受控 HTTPS 重定向校验，安装后默认置 `enabled = false`）。
      */
+    @JvmOverloads
     fun installZipFromUrl(
         urlStr: String,
-        transport: SafePublicHttpsTransport = SafePublicHttpsTransport()
+        transport: SafePublicHttpsTransport = SafePublicHttpsTransport(),
+        pluginsRoot: File? = null
     ): JSONObject {
         val trimmed = urlStr.trim()
         if (!trimmed.startsWith("https://", ignoreCase = true)) {
@@ -166,7 +176,7 @@ object PluginAssetUnpacker {
             if (status !in 200..299 || stream == null) {
                 JSONObject().put("ok", false).put("error", "ZIP 插件下载失败 (HTTP $status)")
             } else {
-                installZipFromStream(stream)
+                installZipFromStream(stream, pluginsRoot)
             }
         }
         return when (outcome) {
@@ -180,9 +190,14 @@ object PluginAssetUnpacker {
     }
 
     /**
-     * 对输入 ZIP 字节流执行有界缓冲读取与安全校验（单文件 > 512 KB 或累计 > 4 MB 立即抛错中止，根绝 `readBytes()` 内存炸弹）。
+     * 对输入 ZIP 字节流执行有界缓冲读取与原子安装校验：
+     * 1. 单文件 `> 512 KB` 或累计 `> 4 MB` 立即抛错中止，根绝 `readBytes()` 内存炸弹；
+     * 2. 先在内存完成 `manifest.json`、`id`、`entry`、`style` 与全部平坦文件名合法性校验（拒绝空名、`.`、`..`、`/`、`\`、`\u0000`、`.tmp`），
+     *    并硬拦截覆盖已存在的同名插件目录；
+     * 3. 先写入全部非 `manifest.json` 脚本资源，**最后一步原子写入 `manifest.json`**（任一步失败清理半成品目录），确保新装插件 `backupCount == 0` 零残缺快照。
      */
-    internal fun installZipFromStream(rawStream: InputStream): JSONObject {
+    @JvmOverloads
+    internal fun installZipFromStream(rawStream: InputStream, pluginsRoot: File? = null): JSONObject {
         return try {
             val extractedFiles = linkedMapOf<String, String>()
             var totalUnpackedBytes = 0
@@ -193,35 +208,42 @@ object PluginAssetUnpacker {
                 while (entry != null) {
                     val rawName = entry.name.orEmpty()
                     if (!entry.isDirectory) {
-                        if (rawName.contains("..") || rawName.contains('\\')) {
-                            throw IllegalArgumentException("ZIP 包含非法路径穿越条目: $rawName")
+                        if (rawName.isEmpty() || rawName.startsWith('/') || rawName.contains("..") ||
+                            rawName.contains('\\') || rawName.contains('\u0000')
+                        ) {
+                            throw IllegalArgumentException("ZIP 包含非法路径穿越或特殊字符条目: $rawName")
                         }
-                        val flatName = rawName.substringAfterLast('/').trim()
-                        if (flatName.isNotEmpty()) {
-                            if (extractedFiles.containsKey(flatName)) {
-                                throw IllegalArgumentException("ZIP 包含同名文件覆盖冲突: $flatName")
-                            }
-                            if (extractedFiles.size >= MAX_ZIP_FILE_ENTRIES) {
-                                throw IllegalArgumentException("ZIP 包文件条目数超过安全上限 ($MAX_ZIP_FILE_ENTRIES)")
-                            }
-                            val baos = ByteArrayOutputStream()
-                            var singleEntryBytes = 0
-                            while (true) {
-                                val readLen = zis.read(chunkBuffer)
-                                if (readLen < 0) break
-                                if (readLen == 0) continue
-                                singleEntryBytes += readLen
-                                totalUnpackedBytes += readLen
-                                if (singleEntryBytes > MAX_SINGLE_FILE_BYTES) {
-                                    throw IllegalArgumentException("ZIP 单文件解压体积超过 512KB 安全上限: $flatName")
-                                }
-                                if (totalUnpackedBytes > MAX_TOTAL_UNPACK_BYTES) {
-                                    throw IllegalArgumentException("ZIP 整包累计解压体积超过 4MB 安全上限")
-                                }
-                                baos.write(chunkBuffer, 0, readLen)
-                            }
-                            extractedFiles[flatName] = baos.toString(Charsets.UTF_8.name())
+                        val segments = rawName.split('/')
+                        if (segments.size > 2 || segments.any { it.isEmpty() || it == "." || it == ".." }) {
+                            throw IllegalArgumentException("ZIP 仅允许单层平坦插件文件结构: $rawName")
                         }
+                        val flatName = segments.last().trim()
+                        if (!isValidFlatZipFileName(flatName)) {
+                            throw IllegalArgumentException("ZIP 包含非法插件文件名: $flatName")
+                        }
+                        if (extractedFiles.containsKey(flatName)) {
+                            throw IllegalArgumentException("ZIP 包含同名文件覆盖冲突: $flatName")
+                        }
+                        if (extractedFiles.size >= MAX_ZIP_FILE_ENTRIES) {
+                            throw IllegalArgumentException("ZIP 包文件条目数超过安全上限 ($MAX_ZIP_FILE_ENTRIES)")
+                        }
+                        val baos = ByteArrayOutputStream()
+                        var singleEntryBytes = 0
+                        while (true) {
+                            val readLen = zis.read(chunkBuffer)
+                            if (readLen < 0) break
+                            if (readLen == 0) continue
+                            singleEntryBytes += readLen
+                            totalUnpackedBytes += readLen
+                            if (singleEntryBytes > MAX_SINGLE_FILE_BYTES) {
+                                throw IllegalArgumentException("ZIP 单文件解压体积超过 512KB 安全上限: $flatName")
+                            }
+                            if (totalUnpackedBytes > MAX_TOTAL_UNPACK_BYTES) {
+                                throw IllegalArgumentException("ZIP 整包累计解压体积超过 4MB 安全上限")
+                            }
+                            baos.write(chunkBuffer, 0, readLen)
+                        }
+                        extractedFiles[flatName] = baos.toString(Charsets.UTF_8.name())
                     }
                     zis.closeEntry()
                     entry = zis.nextEntry
@@ -242,30 +264,64 @@ object PluginAssetUnpacker {
                 return JSONObject().put("ok", false).put("denied", true).put("error", "安全沙箱禁止第三方 ZIP 覆盖或抢注核心内置插件前缀: $id")
             }
             val entryJs = manifest.optString("entry", "plugin.js").trim()
-            if (!extractedFiles.containsKey(entryJs)) {
-                return JSONObject().put("ok", false).put("error", "ZIP 包缺少入口脚本: $entryJs")
+            if (!isValidFlatZipFileName(entryJs) || !extractedFiles.containsKey(entryJs)) {
+                return JSONObject().put("ok", false).put("error", "ZIP 包缺少合法入口脚本: $entryJs")
             }
+            val styleCss = manifest.optString("style", "").trim()
+            if (styleCss.isNotEmpty() && (!isValidFlatZipFileName(styleCss) || !extractedFiles.containsKey(styleCss))) {
+                return JSONObject().put("ok", false).put("error", "ZIP 包声明的样式文件非法或缺失: $styleCss")
+            }
+
+            if (isPluginAlreadyInstalled(id, pluginsRoot)) {
+                return JSONObject().put("ok", false).put("error", "插件 '$id' 已存在，禁止 ZIP 覆盖安装")
+            }
+
             manifest.put("id", id)
+            manifest.put("entry", entryJs)
             manifest.put("enabled", false)
             manifest.put("builtin", false)
             val sanitizedManifestText = manifest.toString(2)
             extractedFiles["manifest.json"] = sanitizedManifestText
 
-            // 优先原子写入 manifest.json 再写其余脚本资源，避免清单非法时残留无主脚本
-            val manifestWriteRes = JSONObject(RustCoreBridge.pluginWrite(id, "manifest.json", sanitizedManifestText))
-            if (!manifestWriteRes.optBoolean("ok", false)) {
-                return manifestWriteRes
-            }
+            // 先写入全部非 manifest.json 脚本与样式资源，最后一步原子写入 manifest.json，
+            // 确保全新安装插件不触发 PluginManager 的既有清单快照分支（backupCount == 0）且不暴露半成品目录。
             for ((fname, content) in extractedFiles) {
                 if (fname == "manifest.json") continue
                 val writeRes = JSONObject(RustCoreBridge.pluginWrite(id, fname, content))
                 if (!writeRes.optBoolean("ok", false)) {
+                    cleanupPartialInstall(id, pluginsRoot)
                     return writeRes
                 }
+            }
+            val manifestWriteRes = JSONObject(RustCoreBridge.pluginWrite(id, "manifest.json", sanitizedManifestText))
+            if (!manifestWriteRes.optBoolean("ok", false)) {
+                cleanupPartialInstall(id, pluginsRoot)
+                return manifestWriteRes
             }
             JSONObject().put("ok", true).put("id", id).put("manifest", manifest)
         } catch (t: Throwable) {
             JSONObject().put("ok", false).put("error", t.message ?: "ZIP 插件解析失败")
+        }
+    }
+
+    private fun isPluginAlreadyInstalled(id: String, pluginsRoot: File?): Boolean {
+        if (pluginsRoot != null && File(pluginsRoot, id).exists()) {
+            return true
+        }
+        if (RustCoreBridge.pluginRead(id, "manifest.json").isNotEmpty()) {
+            return true
+        }
+        return runCatching {
+            val arr = org.json.JSONArray(RustCoreBridge.pluginsList())
+            (0 until arr.length()).any { idx -> arr.optJSONObject(idx)?.optString("id") == id }
+        }.getOrDefault(false)
+    }
+
+    private fun cleanupPartialInstall(id: String, pluginsRoot: File?) {
+        if (pluginsRoot != null) {
+            runCatching { File(pluginsRoot, id).deleteRecursively() }
+        } else {
+            runCatching { RustCoreBridge.pluginDelete(id) }
         }
     }
 }

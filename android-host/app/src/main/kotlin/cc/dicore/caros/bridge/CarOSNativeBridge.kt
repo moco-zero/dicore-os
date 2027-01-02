@@ -561,7 +561,8 @@ class CarOSNativeBridge(
         val tok = callerToken.orEmpty()
         submitIo {
             if (resolveBoundCallerForAsyncOrReject(rid, tok, "plugin.manage", "net.access") == null) return@submitIo
-            val res = PluginAssetUnpacker.installZipFromUrl(url.orEmpty(), networkDelegate.transport)
+            val pluginsRoot = context.filesDir?.let { java.io.File(it, "plugins") }
+            val res = PluginAssetUnpacker.installZipFromUrl(url.orEmpty(), networkDelegate.transport, pluginsRoot)
             val ok = res.optBoolean("ok", false)
             emitter.dispatchRpcResult(rid, ok = ok, data = if (ok) res else null, error = res.optString("error", "").ifEmpty { null })
         }
