@@ -5,9 +5,9 @@
 #   - L1 & L2 & L4（Rust 侧）：脏值过滤、虚拟时钟状态机、7 域权限网关、OTA Ed25519 验签/P 挡联锁与驾驶剧本回放
 #   - 双架构交叉编译：编译前导出 DICORE_OTA_PUBKEY_HEX 固化至 libdicore_jni.so，产出 arm64-v8a (16KB 对齐) 与 armeabi-v7a
 #   - L3（Android 侧）：Robolectric + JUnit 双 Flavor 单元测试（空洞穿透、直装主页键接管、真车反射采样与主动 OTA 升级闭环）
-#   - 持久化签名打包、L4 静态硬审计与 dev 分支同源双连号 OTA 模拟包构建：
-#     基线产出 0.2.8-sim (208) 双包并通过 audit_apk.py 审计；dev/** 分支复用同一证书与同一 libdicore_jni.so
-#     额外组装 0.2.9-sim (209) 双包并调用 gen_ota_manifest.py 签发 dist/ota-next/latest.json 一并上传 Artifacts
+#   - 持久化签名打包、L4 静态硬审计、正式版 Tag 清单签发与 dev 分支同源双连号 OTA 模拟包构建：
+#     基线产出当前版本双包并通过 audit_apk.py 审计；v* 正式标签在配置 DICORE_OTA_ED25519_PRIV_HEX 时自动签发 dist/latest.json；
+#     dev/** 分支复用同一证书与同一 libdicore_jni.so 额外组装 0.2.9-sim (209) 双包并签发 dist/ota-next/latest.json
 # ==============================================================================
 
 name: DiCore CI & Signed APK Build
@@ -134,8 +134,9 @@ jobs:
           chmod +x ./gradlew
           ./gradlew testBydDirectDebugUnitTest testStandardLauncherDebugUnitTest --no-daemon --stacktrace
 
-      # 10. 双轨安全签名隔离、基线双包 L4 审计，以及 dev/** 分支同证书双连号模拟升级包 (0.2.9-sim) 与 latest.json 签发
-      - name: 组装基线签名双包、执行 L4 审计并在 dev 分支签发同源双连号 OTA 升级包
+      # 10. 双轨安全签名隔离、基线双包 L4 审计、正式版 v* 标签 latest.json 签发及 dev/** 分支双连号模拟升级包构建
+      - name: 组装签名双包、执行 L4 审计并按分支或标签签发 OTA 升级清单
+        id: package_apks
         env:
           SECRET_KEYSTORE_B64: ${{ secrets.DICORE_KEYSTORE_BASE64 }}
           SECRET_KEYSTORE_PASS: ${{ secrets.DICORE_KEYSTORE_PASSWORD }}
@@ -151,6 +152,9 @@ jobs:
               "${OTA_EPHEMERAL_SEED_FILE}"
           }
           trap cleanup_all_private_keys EXIT
+
+          # 清理历史遗留的 OTA 清单与模拟目录，确保本次流水线产物纯净确定
+          rm -rf dist/latest.json dist/ota-next
 
           if [ -n "${SECRET_KEYSTORE_B64}" ]; then
             if [ -z "${SECRET_KEYSTORE_PASS}" ]; then
@@ -185,11 +189,33 @@ jobs:
             export DICORE_KEY_PASSWORD="${EPHEMERAL_PASS}"
           fi
 
-          # (A) 组装基线版本双 Flavor Release APK (0.2.8-sim / versionCode=208) 并执行七大硬门禁 L4 静态审计
+          # (A) 组装当前版本双 Flavor Release APK 并执行七大硬门禁 L4 静态审计
           (cd android-host && ./gradlew assembleRelease --no-daemon --stacktrace)
           python3 scripts/audit_apk.py
 
-          # (B) 在 dev/** 分支复用同一把 ${KEYSTORE_FILE} 证书与同一份 libdicore_jni.so 构建双连号升级目标包 (0.2.9-sim / 209)
+          # (B) 当触发 v* 正式版标签且配置了 DICORE_OTA_ED25519_PRIV_HEX 时，自动签发指向当前 GitHub Release 下载地址的 dist/latest.json
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            if [ -n "${DICORE_OTA_ED25519_PRIV_HEX}" ]; then
+              echo "=== v* 正式版标签 (${GITHUB_REF_NAME})：检测到 DICORE_OTA_ED25519_PRIV_HEX，自动签发正式版 dist/latest.json ==="
+              REL_VER_CODE="$(python3 -c 'import pathlib,re; t=pathlib.Path("android-host/app/build.gradle.kts").read_text(encoding="utf-8"); print(re.search(r"versionCode\s*=\s*(\d+)", t).group(1))')"
+              REL_VER_NAME="$(python3 -c 'import pathlib,re; t=pathlib.Path("android-host/app/build.gradle.kts").read_text(encoding="utf-8"); print(re.search(r"versionName\s*=\s*\"([^\"]+)\"", t).group(1))')"
+              REL_BYD_APK="dist/cc.dicore.caros-v${REL_VER_NAME}-byd-direct-release.apk"
+              REL_STD_APK="dist/cc.dicore.caros-v${REL_VER_NAME}-standard-launcher-release.apk"
+              python3 scripts/gen_ota_manifest.py \
+                --expected-pubkey-hex "${DICORE_OTA_PUBKEY_HEX}" \
+                --version-code "${REL_VER_CODE}" \
+                --version-name "${REL_VER_NAME}" \
+                --min-compatible-code 200 \
+                --base-url "https://github.com/moco-zero/dicore-os/releases/download/${GITHUB_REF_NAME}" \
+                --byd-apk "${REL_BYD_APK}" \
+                --std-apk "${REL_STD_APK}" \
+                --output "dist/latest.json"
+            else
+              echo "当前为正式版标签 ${GITHUB_REF_NAME}，未配置 DICORE_OTA_ED25519_PRIV_HEX Secret，平滑跳过云端自动生成 dist/latest.json。"
+            fi
+          fi
+
+          # (C) 在 dev/** 分支复用同一把 ${KEYSTORE_FILE} 证书与同一份 libdicore_jni.so 构建双连号升级目标包 (0.2.9-sim / 209)
           if [[ "${GITHUB_REF}" == refs/heads/dev/* ]]; then
             echo "=== dev 开发分支：使用同一签名证书与同一 libdicore_jni.so 构建 OTA 目标双包 (209 / 0.2.9-sim) ==="
             (
@@ -231,6 +257,33 @@ jobs:
             cat dist/ota-next/latest.json
           fi
 
+          # (D) 动态汇总实际存在的构建产物路径列表：
+          #     - 已生成 dist/latest.json 时自动纳入 Artifact 与 GitHub Release；未配 Secret 未生成时平滑跳过零报错
+          #     - 非 dev/* 分支不存在 dist/ota-next 目录时不向 upload-artifact 传入该路径，彻底消除路径缺失警告
+          {
+            echo "artifact_paths<<EOF"
+            echo "dist/cc.dicore.caros-*.apk"
+            echo "dist/SHA256SUMS.txt"
+            echo "dist/audit-report.md"
+            if [ -f "dist/latest.json" ]; then
+              echo "dist/latest.json"
+            fi
+            if [ -d "dist/ota-next" ]; then
+              echo "dist/ota-next/**"
+            fi
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
+
+          {
+            echo "release_files<<EOF"
+            echo "dist/cc.dicore.caros-*.apk"
+            echo "dist/SHA256SUMS.txt"
+            if [ -f "dist/latest.json" ]; then
+              echo "dist/latest.json"
+            fi
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
+
       # 11. 兜底清理任何 RUNNER_TEMP 临时密钥（即使前置步骤异常中断也确保 100% 销毁）
       - name: 兜底清理临时签名证书与 Ed25519 私钥种子
         if: always()
@@ -240,26 +293,20 @@ jobs:
             "${RUNNER_TEMP}/ci-ephemeral-release.p12" \
             "${RUNNER_TEMP}/dicore-ota-ci-ephemeral.seed"
 
-      # 12. 上传基线双版本签名 APK、审计报告及 dev 分支 ota-next 升级目标包与 latest.json 至 Actions Artifacts
+      # 12. 上传双版本签名 APK、审计报告及按需生成的 latest.json / ota-next 至 Actions Artifacts
       - name: 上传双版本签名 APK、OTA 升级包清单与审计报告至 Actions Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: dicore-caros-release-apk
-          path: |
-            dist/cc.dicore.caros-*.apk
-            dist/SHA256SUMS.txt
-            dist/audit-report.md
-            dist/ota-next/**
+          path: ${{ steps.package_apks.outputs.artifact_paths }}
           if-no-files-found: error
           retention-days: 30
 
-      # 13. 遇到 v* 版本标签时自动发布正式 GitHub Release（dev 分支绝不触发）
+      # 13. 遇到 v* 版本标签时自动发布正式 GitHub Release（兼容包含 dist/latest.json，dev 分支绝不触发）
       - name: 自动发布 GitHub Release (仅 v* Tag 触发)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           body_path: dist/audit-report.md
-          files: |
-            dist/cc.dicore.caros-*.apk
-            dist/SHA256SUMS.txt
+          files: ${{ steps.package_apks.outputs.release_files }}
           generate_release_notes: true
