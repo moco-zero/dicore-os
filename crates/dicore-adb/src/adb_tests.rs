@@ -205,10 +205,13 @@ fn test_l1_ro_adb_secure_noauth_rejected_and_pubkey_enroll_propagates_nonzero_rc
     let addr1 = listener1.local_addr().expect("读取地址应成功");
     let server1 = thread::spawn(move || {
         let (mut sock, _) = listener1.accept().expect("接收连接应成功");
+        let _ = sock.set_read_timeout(Some(std::time::Duration::from_millis(500)));
         let _ = AdbPacket::read_from(&mut sock).expect("读取 CNXN 应成功");
         AdbPacket::new(CMD_AUTH, AUTH_TYPE_TOKEN, 0, vec![0xAA; 20])
             .write_to(&mut sock)
             .expect("下发 AUTH Token 应成功");
+        let _ = sock.shutdown(std::net::Shutdown::Write);
+        let _ = AdbPacket::read_from(&mut sock);
     });
     let err = LocalAdbClient::new(addr1)
         .exec_shell("id", 3_000, &NoAuthSigner)

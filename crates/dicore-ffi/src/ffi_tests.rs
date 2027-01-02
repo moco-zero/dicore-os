@@ -360,10 +360,13 @@ fn test_l2_ffi_adb_signer_handshake_and_failure_code_json_contract() {
     let addr1 = listener1.local_addr().expect("获取地址应成功");
     let h1 = thread::spawn(move || {
         let (mut sock, _) = listener1.accept().expect("接收连接应成功");
+        let _ = sock.set_read_timeout(Some(std::time::Duration::from_millis(500)));
         let _ = AdbPacket::read_from(&mut sock).expect("读 CNXN");
         AdbPacket::new(CMD_AUTH, 1, 0, vec![0x33; 20])
             .write_to(&mut sock)
             .expect("写 AUTH");
+        let _ = sock.shutdown(std::net::Shutdown::Write);
+        let _ = AdbPacket::read_from(&mut sock);
     });
     let denied_json = exec_local_adb_with_signer(&addr1.to_string(), "id", 3_000, &NoAuthSigner);
     assert_eq!(denied_json.get("ok"), Some(&json!(false)));
@@ -492,6 +495,7 @@ fn test_l2_ffi_verify_local_adb_auth_json_contract_and_loopback_guard() {
     let h = thread::spawn(move || {
         // 第一次连接：授信通过返回 CNXN
         let (mut s1, _) = listener.accept().expect("连接 1");
+        let _ = s1.set_read_timeout(Some(std::time::Duration::from_millis(500)));
         let _ = AdbPacket::read_from(&mut s1).expect("读 CNXN 1");
         AdbPacket::new(CMD_AUTH, 1, 0, vec![0x88; 20])
             .write_to(&mut s1)
@@ -505,9 +509,11 @@ fn test_l2_ffi_verify_local_adb_auth_json_contract_and_loopback_guard() {
         )
         .write_to(&mut s1)
         .expect("写 CNXN 1");
+        let _ = AdbPacket::read_from(&mut s1);
 
         // 第二次连接：未授信二次下发 AUTH(1)
         let (mut s2, _) = listener.accept().expect("连接 2");
+        let _ = s2.set_read_timeout(Some(std::time::Duration::from_millis(500)));
         let _ = AdbPacket::read_from(&mut s2).expect("读 CNXN 2");
         AdbPacket::new(CMD_AUTH, 1, 0, vec![0x99; 20])
             .write_to(&mut s2)
@@ -516,6 +522,8 @@ fn test_l2_ffi_verify_local_adb_auth_json_contract_and_loopback_guard() {
         AdbPacket::new(CMD_AUTH, 1, 0, vec![0x9A; 20])
             .write_to(&mut s2)
             .expect("写 AUTH 2b");
+        let _ = s2.shutdown(std::net::Shutdown::Write);
+        let _ = AdbPacket::read_from(&mut s2);
     });
 
     let ok_res = verify_local_adb_with_signer(&addr.to_string(), 1_200, &FfiMockRsaSigner);

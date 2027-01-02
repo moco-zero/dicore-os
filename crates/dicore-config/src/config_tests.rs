@@ -115,7 +115,7 @@ fn test_l1_kv_store_defaults_persistence_and_sensitive_filter() {
 #[test]
 fn test_l1_kv_write_behind_immediate_memory_read_debounce_coalescing_and_flush_now() {
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use crate::kv_flusher::DEFAULT_KV_DEBOUNCE_MS;
 
@@ -125,8 +125,9 @@ fn test_l1_kv_write_behind_immediate_memory_read_debounce_coalescing_and_flush_n
     let _ = fs::remove_dir_all(&dir);
     let kv_path = dir.join("kv_store.json");
 
-    // 1. 使用 120ms 测试窗口验证：连续 20 次高频 set_kv 内存 0ms 即时可读，且仅触发 1 次合并原子落盘
-    let mut kv = KvStore::with_debounce_ms(120);
+    // 1. 使用 240ms 测试窗口验证：连续 20 次高频 set_kv 内存 0ms 即时可读，且仅触发 1 次合并原子落盘
+    //    （兼容云端 CI 虚拟机刚解压大型缓存后的内核 ext4 fsync 脏页回写抖动，轮询等待单次后台 I/O 完成）
+    let mut kv = KvStore::with_debounce_ms(240);
     kv.set_storage_path(&kv_path);
 
     for idx in 1..=20 {
@@ -141,7 +142,11 @@ fn test_l1_kv_write_behind_immediate_memory_read_debounce_coalescing_and_flush_n
     );
     assert!(kv.has_pending_flush());
 
-    thread::sleep(Duration::from_millis(260));
+    thread::sleep(Duration::from_millis(280));
+    let wait_deadline = Instant::now() + Duration::from_secs(10);
+    while kv.has_pending_flush() && Instant::now() < wait_deadline {
+        thread::sleep(Duration::from_millis(25));
+    }
     assert_eq!(
         kv.flush_count(),
         1,
