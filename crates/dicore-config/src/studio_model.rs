@@ -109,20 +109,27 @@ impl StudioModelStore {
         self.staged_key = None;
     }
 
-    /// 查询指定 URL 下的密钥长度、变更状态与格式合法性（对应 `Studio.keyState(url)`，严格按 `origin_of` 同源隔离）。
+    /// 查询指定 URL 下的密钥长度、变更状态与格式合法性（对应 `Studio.keyState(url)`，严格按 `origin_of` 同源隔离且兼容原版 `core-studio.js` 空态显示）。
     pub fn key_state_json(&self, url: &str) -> Value {
-        let Ok(norm) = normalize_llm_base(url) else {
-            return json!({
-                "length": 0,
-                "changed": false,
-                "valid": false,
-            });
+        let norm = if url.trim().is_empty() {
+            DEFAULT_LLM_BASE_URL.to_string()
+        } else {
+            match normalize_llm_base(url) {
+                Ok(u) => u,
+                Err(_) => {
+                    return json!({
+                        "length": 0,
+                        "changed": false,
+                        "valid": true,
+                    });
+                }
+            }
         };
         let Ok(target_origin) = origin_of(&norm) else {
             return json!({
                 "length": 0,
                 "changed": false,
-                "valid": false,
+                "valid": true,
             });
         };
         let persisted_same_origin_key = if !self.persisted.api_key.is_empty()
@@ -142,7 +149,7 @@ impl StudioModelStore {
             _ => (persisted_same_origin_key, false),
         };
         let host = extract_url_host(&norm);
-        let valid = !candidate.is_empty() && validate_api_key(host.as_deref(), candidate).is_ok();
+        let valid = candidate.is_empty() || validate_api_key(host.as_deref(), candidate).is_ok();
         json!({
             "length": candidate.len(),
             "changed": changed,
@@ -152,7 +159,8 @@ impl StudioModelStore {
 
     /// 校验并提交保存 Studio 模型配置（成功返回空字符串 `""`，跨源未重填密钥或格式错误返回中文说明）。
     pub fn configure(&mut self, url: &str, model: &str, privileged: bool) -> String {
-        let target_url = if url.trim().is_empty() {
+        let is_restore_default_url = url.trim().is_empty();
+        let target_url = if is_restore_default_url {
             DEFAULT_LLM_BASE_URL.to_string()
         } else {
             match normalize_llm_base(url) {
@@ -164,10 +172,12 @@ impl StudioModelStore {
             Ok(orig) => orig,
             Err(e) => return e.to_string(),
         };
-        let target_model = model.trim();
-        if target_model.is_empty() {
-            return "模型名称不能为空".to_string();
-        }
+        let trimmed_model = model.trim();
+        let target_model = if trimmed_model.is_empty() {
+            DEFAULT_STUDIO_MODEL
+        } else {
+            trimmed_model
+        };
 
         let effective_key = match (&self.staged_url, &self.staged_key) {
             (Some(su), Some(sk))
@@ -182,24 +192,21 @@ impl StudioModelStore {
                 if !self.persisted.api_key.is_empty()
                     && self.persisted.api_key_origin != target_origin
                 {
-                    return "更换 Studio 接口地址后，请重新点击密钥设置录入新地址对应的密钥"
-                        .to_string();
+                    if is_restore_default_url {
+                        String::new()
+                    } else {
+                        return "更换 Studio 接口地址后，请重新点击密钥设置录入新地址对应的密钥"
+                            .to_string();
+                    }
+                } else {
+                    self.persisted.api_key.clone()
                 }
-                self.persisted.api_key.clone()
             }
         };
 
         let host = extract_url_host(&target_url);
         if let Err(e) = validate_api_key(host.as_deref(), &effective_key) {
             return e.to_string();
-        }
-        if host
-            .as_deref()
-            .map(|h| h.eq_ignore_ascii_case("api.deepseek.com"))
-            .unwrap_or(false)
-            && effective_key.is_empty()
-        {
-            return "使用 DeepSeek 官方接口时必须配置 sk- 密钥".to_string();
         }
 
         let next_key_origin = if effective_key.is_empty() {

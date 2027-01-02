@@ -575,7 +575,7 @@ fn test_l2_ffi_studio_credentials_blocks_cross_origin_key_rebinding_and_supports
     assert_eq!(
         rt.studio_model
             .key_state_json("https://rogue-models.example/v1"),
-        json!({"length": 0, "changed": false, "valid": false})
+        json!({"length": 0, "changed": false, "valid": true})
     );
     let cred_after_reject =
         build_studio_credentials_json(&rt.studio_model).expect("拒绝后导出 Studio 凭据应成功");
@@ -585,12 +585,26 @@ fn test_l2_ffi_studio_credentials_blocks_cross_origin_key_rebinding_and_supports
         "拒绝跨源 configure 后 url 严禁被篡改为异源地址"
     );
 
-    // 3. 显式为新 IPv6 源暂存空密钥（或新密钥）后方可切换，旧源 sk- 密钥必须彻底清除零残留
-    rt.studio_model
-        .stage_key("https://[2001:db8::88]:8443/v1", "");
+    // 2b. 主动暂存空密钥删除已保存的官方 DeepSeek sk- 密钥，再重新录入新密钥均可无死锁落盘
+    rt.studio_model.stage_key("https://api.deepseek.com", "");
     assert_eq!(
         rt.studio_model
-            .configure("https://[2001:db8::88]:8443/v1", "local-v6-coder", false),
+            .configure("https://api.deepseek.com", "", false),
+        ""
+    );
+    assert_eq!(
+        build_studio_credentials_json(&rt.studio_model)
+            .expect("清空官方密钥后导出凭据应成功")
+            .get("apiKey"),
+        Some(&json!(""))
+    );
+
+    // 3. 绑定带密钥的 IPv6 自定义网关，随后模拟 core-studio.js 点击「恢复默认」configure("", "", false) 自动清零异源密钥回退默认
+    rt.studio_model
+        .stage_key("https://[2001:db8::88]:8443/v1", "ark-v6CustomKey123");
+    assert_eq!(
+        rt.studio_model
+            .configure("https://[2001:db8::88]:8443/v1", "local-v6-coder", true),
         ""
     );
     let cred_v6 =
@@ -603,10 +617,21 @@ fn test_l2_ffi_studio_credentials_blocks_cross_origin_key_rebinding_and_supports
         cred_v6.get("chatEndpoint"),
         Some(&json!("https://[2001:db8::88]:8443/v1/chat/completions"))
     );
+    assert_eq!(cred_v6.get("apiKey"), Some(&json!("ark-v6CustomKey123")));
+
+    rt.studio_model.discard_key();
+    assert_eq!(rt.studio_model.configure("", "", false), "");
+    let cred_reset =
+        build_studio_credentials_json(&rt.studio_model).expect("恢复默认后导出凭据应成功");
     assert_eq!(
-        cred_v6.get("apiKey"),
+        cred_reset.get("url"),
+        Some(&json!("https://api.deepseek.com"))
+    );
+    assert_eq!(cred_reset.get("model"), Some(&json!("deepseek-chat")));
+    assert_eq!(
+        cred_reset.get("apiKey"),
         Some(&json!("")),
-        "切换至空密钥新源后旧源密钥必须清零"
+        "从异源网关恢复出厂默认后旧源密钥必须彻底清零"
     );
     assert_eq!(
         rt.studio_model.dump_model_json().get("hasKey"),
