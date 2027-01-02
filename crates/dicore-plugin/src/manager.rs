@@ -14,8 +14,8 @@ use crate::backup::{
 };
 use crate::gateway::CapabilityGateway;
 use crate::manifest::{
-    is_bundled_core_plugin, sanitize_plugin_id, validate_flat_plugin_filename,
-    validate_non_reserved_plugin_id,
+    has_reserved_core_prefix, is_bundled_core_plugin, is_reserved_system_subject,
+    sanitize_plugin_id, validate_flat_plugin_filename, validate_non_reserved_plugin_id,
 };
 
 /// 热重载桌面插件文件系统管理器（工作于 `<filesDir>/plugins/`，内置 `manifest.json` 权限声明内存缓存）。
@@ -161,7 +161,10 @@ impl PluginManager {
             .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
             .filter_map(|e| {
                 let name = e.file_name().into_string().ok()?;
-                if name.starts_with('.') {
+                if name.starts_with('.')
+                    || is_reserved_system_subject(&name)
+                    || (has_reserved_core_prefix(&name) && !is_bundled_core_plugin(&name))
+                {
                     return None;
                 }
                 let path = e.path();

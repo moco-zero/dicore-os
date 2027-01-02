@@ -548,11 +548,22 @@ internal object JvmFallbackState {
         return """{"ok":true,"id":"$pluginId","unpacked":true}"""
     }
 
+    private fun isReservedOrSpoofedPluginDir(rawName: String): Boolean {
+        val name = rawName.trim()
+        if (name.isEmpty() || name.startsWith(".") || name == TRUSTED_DASHBOARD_SUBJECT_ID || name.startsWith("__")) {
+            return true
+        }
+        val hasCorePrefix = name.startsWith("core-", ignoreCase = true)
+        return hasCorePrefix && name !in cc.dicore.caros.bridge.PluginAssetUnpacker.CORE_BUILTIN_IDS
+    }
+
     @Synchronized
     fun pluginsListJson(): String {
         val root = pluginsDir()
-        val dirs = root.listFiles()?.filter { it.isDirectory && !it.name.startsWith(".") && File(it, "manifest.json").isFile }
-            ?.sortedBy { it.name.lowercase() }.orEmpty()
+        val dirs = root.listFiles()
+            ?.filter { it.isDirectory && !isReservedOrSpoofedPluginDir(it.name) && File(it, "manifest.json").isFile }
+            ?.sortedBy { it.name.lowercase() }
+            .orEmpty()
         val arr = JSONArray()
         for (d in dirs) {
             runCatching {
@@ -578,7 +589,9 @@ internal object JvmFallbackState {
 
     @Synchronized
     fun pluginRead(id: String, file: String): String {
-        val f = File(File(pluginsDir(), id), file)
+        val cleanId = id.trim()
+        if (validateWritablePluginId(cleanId, forbidAllCorePrefix = false) != null) return ""
+        val f = File(File(pluginsDir(), cleanId), file)
         return if (f.isFile) f.readText(Charsets.UTF_8) else ""
     }
 
@@ -643,12 +656,17 @@ internal object JvmFallbackState {
 
     @Synchronized
     fun pluginRollback(id: String): String {
-        val dir = File(pluginsDir(), id)
+        val cleanId = id.trim()
+        val idErr = validateWritablePluginId(cleanId, forbidAllCorePrefix = false)
+        if (idErr != null) {
+            return JSONObject().put("ok", false).put("denied", true).put("error", idErr).toString()
+        }
+        val dir = File(pluginsDir(), cleanId)
         val bak = File(dir, "plugin.js.bak")
         if (!bak.isFile) return """{"ok":false,"error":"暂无历史备份"}"""
         File(dir, "plugin.js").writeText(bak.readText(Charsets.UTF_8), Charsets.UTF_8)
         bak.delete()
-        return JSONObject().put("ok", true).put("id", id).put("restoredSnapshot", "latest").put("remainingBackups", 0).toString()
+        return JSONObject().put("ok", true).put("id", cleanId).put("restoredSnapshot", "latest").put("remainingBackups", 0).toString()
     }
 
     @Synchronized
@@ -678,11 +696,33 @@ internal object JvmFallbackState {
 
     @Synchronized
     fun pluginDelete(id: String): String {
-        if (id.startsWith("core-")) return """{"ok":false,"error":"核心内置插件受保护"}"""
-        val dir = File(pluginsDir(), id)
+        val cleanId = id.trim()
+        if (cleanId == TRUSTED_DASHBOARD_SUBJECT_ID || cleanId.startsWith("__")) {
+            return JSONObject().put("ok", false).put("denied", true).put("error", "安全沙箱禁止操作系统保留主体标识: $cleanId").toString()
+        }
+        if (cleanId.startsWith("core-", ignoreCase = true)) return """{"ok":false,"error":"核心内置插件受保护"}"""
+        val dir = File(pluginsDir(), cleanId)
         if (!dir.exists()) return """{"ok":false,"error":"插件不存在"}"""
         dir.deleteRecursively()
-        return JSONObject().put("ok", true).put("id", id).toString()
+        return JSONObject().put("ok", true).put("id", cleanId).toString()
+    }
+
+    @Synchronized
+    fun pluginSetEnabled(id: String, enabled: Boolean): String {
+        val cleanId = id.trim()
+        val idErr = validateWritablePluginId(cleanId, forbidAllCorePrefix = false)
+        if (idErr != null) {
+            return JSONObject().put("ok", false).put("denied", true).put("error", idErr).toString()
+        }
+        val manifestFile = File(File(pluginsDir(), cleanId), "manifest.json")
+        if (manifestFile.isFile) {
+            runCatching {
+                val obj = JSONObject(manifestFile.readText(Charsets.UTF_8))
+                obj.put("enabled", enabled)
+                manifestFile.writeText(obj.toString(2), Charsets.UTF_8)
+            }
+        }
+        return JSONObject().put("ok", true).put("id", cleanId).put("enabled", enabled).toString()
     }
 
     private fun declaredPermissionsOf(id: String): Set<String> {

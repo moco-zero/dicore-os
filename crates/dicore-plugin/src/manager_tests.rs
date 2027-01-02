@@ -386,6 +386,13 @@ fn test_l1_plugin_manager_blocks_reserved_dashboard_subjects_and_core_prefix_squ
     let _ = fs::remove_dir_all(&dir);
     let mut mgr = PluginManager::new(&dir);
 
+    // 0. sanitize_plugin_id 根入口直接硬拦截 `__dashboard__` 及一切 `__*` 保留系统主体命名空间
+    for reserved_id in ["__dashboard__", " __dashboard__ ", "__studio__", "__host_root"] {
+        let err = crate::manifest::sanitize_plugin_id(reserved_id)
+            .expect_err("sanitize_plugin_id 必须硬拒绝保留系统主体标识");
+        assert!(matches!(err, dicore_protocol::DiCoreError::PermissionDenied { .. }));
+    }
+
     // 1. create_plugin 硬拦截 `__dashboard__`、`__*` 保留主体与任意大小写 `core-*` 核心前缀抢注
     let forbidden_create_ids = [
         "__dashboard__",
@@ -490,6 +497,31 @@ fn test_l1_plugin_manager_blocks_reserved_dashboard_subjects_and_core_prefix_squ
         !dir.join("__dashboard__").exists() && !dir.join("core-spoofed-evil").exists(),
         "被拒绝的 reset_builtin 严禁在磁盘创建非法目录"
     );
+
+    // 5. 即便磁盘预先残留了非法的 `__dashboard__` 或伪造 `core-spoofed-evil` 目录，list_plugins 与 read/rollback/delete 也一律过滤并拒绝
+    for rogue_dir_name in ["__dashboard__", "__rogue_hook", "core-spoofed-evil"] {
+        let rogue_dir = dir.join(rogue_dir_name);
+        fs::create_dir_all(&rogue_dir).expect("构造脏目录用于边界回归");
+        fs::write(
+            rogue_dir.join("manifest.json"),
+            format!(r#"{{"id":"{rogue_dir_name}","name":"脏插件","enabled":true}}"#),
+        )
+        .expect("写入脏 manifest");
+        fs::write(rogue_dir.join("plugin.js"), "return { rogue: true };").expect("写入脏脚本");
+    }
+    assert!(mgr.read_file("__dashboard__", "plugin.js").is_err());
+    assert!(mgr.rollback("__dashboard__", None).is_err());
+    assert!(mgr.delete_plugin("__dashboard__", 3_000).is_err());
+    let listed = mgr.list_plugins(&CapabilityGateway::with_builtin_cards());
+    let listed_ids: Vec<&str> = listed
+        .iter()
+        .filter_map(|v| v.get("id").and_then(|s| s.as_str()))
+        .collect();
+    assert!(!listed_ids.contains(&"__dashboard__"));
+    assert!(!listed_ids.contains(&"__rogue_hook"));
+    assert!(!listed_ids.contains(&"core-spoofed-evil"));
+    assert!(listed_ids.contains(&"core-music-card"));
+    assert!(listed_ids.contains(&"thirdparty-card"));
 
     let _ = fs::remove_dir_all(&dir);
 }

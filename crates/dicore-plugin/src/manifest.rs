@@ -39,6 +39,12 @@ impl PluginManifest {
                 reason: format!("非法插件 ID: '{}'", self.plugin_id),
             });
         }
+        if is_reserved_system_subject(id) {
+            return Err(DiCoreError::PermissionDenied {
+                plugin_id: id.to_string(),
+                required_domain: "plugin.id.reserved_subject".to_string(),
+            });
+        }
 
         if self.display_name.trim().is_empty() {
             return Err(DiCoreError::InvalidPayload {
@@ -143,12 +149,18 @@ pub fn validate_non_reserved_plugin_id(
     Ok(safe_id)
 }
 
-/// 严格清洗并校验插件目录/快照 ID（仅允许 `[A-Za-z0-9_-][A-Za-z0-9._-]*`，严禁路径穿越）。
+/// 严格清洗并校验插件目录/快照 ID（仅允许 `[A-Za-z0-9_-][A-Za-z0-9._-]*`，严禁路径穿越与 `__*` 保留系统主体命名空间）。
 pub fn sanitize_plugin_id(raw: &str) -> Result<String, DiCoreError> {
     let s = raw.trim();
     if s.is_empty() || s.len() > 120 || s.contains("..") {
         return Err(DiCoreError::InvalidPayload {
             reason: format!("非法插件或快照标识: '{raw}'"),
+        });
+    }
+    if is_reserved_system_subject(s) {
+        return Err(DiCoreError::PermissionDenied {
+            plugin_id: s.to_string(),
+            required_domain: "plugin.id.reserved_subject".to_string(),
         });
     }
     let mut chars = s.chars();
