@@ -25,6 +25,7 @@ import cc.dicore.caros.pip.MapDayNightSyncHelper
 import cc.dicore.caros.pip.PipDisplayHost
 import cc.dicore.caros.service.CarAccessibilityService
 import cc.dicore.caros.service.MediaNotificationService
+import cc.dicore.caros.service.SodaMusicController
 import cc.dicore.caros.ui.CarDashboardWebView
 import cc.dicore.caros.ui.StudioWindow
 import cc.dicore.caros.ui.TouchPassThroughController
@@ -57,6 +58,8 @@ class MainActivity : Activity(), HostEventEmitter {
         /** 真车车控指令下发后用于捕捉 CAN/LIN ECU（80~300ms）回传状态的延迟增量补采样窗口。 */
         internal const val REAL_CAR_CONTROL_FOLLOWUP_DELAY_MS = 220L
         internal const val SIM_CAR_POLL_INTERVAL_MS = 1500L
+        /** 上车冷启动进桌面温和自动续播默认音乐的延迟时间窗（3.5 秒）。 */
+        internal const val BOOT_MUSIC_AUTO_RESUME_DELAY_MS = 3500L
         private const val STUDIO_ESCAPE_HOLD_MS = 850L
 
         @Volatile
@@ -148,6 +151,11 @@ class MainActivity : Activity(), HostEventEmitter {
             studioWindow.showStudio()
         }
     }
+    private val bootMusicAutoResumeRunnable = Runnable {
+        if (currentlyResumed) {
+            SodaMusicController.triggerGentleBootAutoResume(applicationContext)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -234,6 +242,7 @@ class MainActivity : Activity(), HostEventEmitter {
         setContentView(rootStack)
         applyImmersiveSystemUi()
         layer1DashboardWeb.loadDashboardHome()
+        mainHandler.postDelayed(bootMusicAutoResumeRunnable, BOOT_MUSIC_AUTO_RESUME_DELAY_MS)
     }
 
     override fun onStart() {

@@ -16,6 +16,7 @@ import cc.dicore.caros.hardware.BydRawBridge
 import cc.dicore.caros.pip.PipDisplayHost
 import cc.dicore.caros.service.CarAccessibilityService
 import cc.dicore.caros.service.MediaNotificationService
+import cc.dicore.caros.service.SodaMusicController
 import org.json.JSONObject
 import java.io.File
 import java.net.Inet4Address
@@ -477,19 +478,12 @@ class SystemMediaDelegate(
     fun getMusicStateJson(): String = MediaNotificationService.latestMusicStateJson()
 
     fun sendMusicControl(cmd: String) {
-        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
-        val keyCode = when (cmd.trim().lowercase()) {
-            "prev", "previous" -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
-            "next" -> KeyEvent.KEYCODE_MEDIA_NEXT
-            "play" -> KeyEvent.KEYCODE_MEDIA_PLAY
-            "pause" -> KeyEvent.KEYCODE_MEDIA_PAUSE
-            else -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
-        }
-        runCatching {
-            am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
-            am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
-        }
+        SodaMusicController.sendTargetedMediaControl(context, cmd)
     }
+
+    /** 定向驱动汽水音乐或默认车载音乐执行语音点歌/搜索播放（对应 `CarOSNative.musicPlayFor`）。 */
+    fun playMusicByQuery(query: String, artist: String, mode: String): String =
+        SodaMusicController.playMusicFromVoiceOrSearch(context, query, artist, mode).toString()
 
     fun setKeyLearnMode(start: Boolean) {
         CarAccessibilityService.setLearningActive(start)

@@ -62,7 +62,9 @@ internal object BridgeReadPrivacyGuard {
         "llm.",
         "apps.",
         "nav.",
-        "launcher."
+        "launcher.",
+        "music.",
+        "overlay."
     )
 
     /**

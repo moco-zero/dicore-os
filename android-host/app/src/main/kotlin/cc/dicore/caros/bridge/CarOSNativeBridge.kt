@@ -983,12 +983,11 @@ class CarOSNativeBridge(
     fun musicPlayFor(callerToken: String?, query: String?, artist: String?, mode: String?): String {
         BridgeAccessGuard.checkSysControlOrDeniedJson(contextRegistry, callerToken)
             ?.let { return it }
-        return JSONObject()
-            .put("ok", true)
-            .put("query", query.orEmpty())
-            .put("artist", artist.orEmpty())
-            .put("mode", mode.orEmpty())
-            .toString()
+        return systemDelegate.playMusicByQuery(
+            query = query.orEmpty(),
+            artist = artist.orEmpty(),
+            mode = mode.orEmpty()
+        )
     }
 
     @JavascriptInterface

@@ -2174,10 +2174,80 @@
     }
   }
 
+  function createKvCheckboxRow(id, labelText, subTipText, contextToken, kvKey, defBool) {
+    const row = document.createElement('div');
+    row.className = 'set-row';
+    row.style.borderTop = '1px solid var(--s-edge)';
+    const left = document.createElement('div');
+    const titleSpan = document.createElement('div');
+    titleSpan.textContent = labelText;
+    left.appendChild(titleSpan);
+    if (subTipText) {
+      const tip = document.createElement('div');
+      tip.className = 'sub-tip';
+      tip.textContent = subTipText;
+      left.appendChild(tip);
+    }
+    const chk = document.createElement('input');
+    chk.id = id;
+    chk.type = 'checkbox';
+    chk.className = 'chk';
+    const rawVal = native && typeof native.getKvFor === 'function'
+      ? native.getKvFor(contextToken, kvKey, defBool ? 'true' : 'false')
+      : (defBool ? 'true' : 'false');
+    chk.checked = rawVal === 'true' || rawVal === '1';
+    chk.onchange = () => {
+      const nextStr = chk.checked ? 'true' : 'false';
+      const r = setScopedKv(contextToken, kvKey, nextStr);
+      if (isResultOk(r)) {
+        showToast((chk.checked ? '已开启：' : '已关闭：') + labelText);
+      }
+    };
+    row.appendChild(left);
+    row.appendChild(chk);
+    return row;
+  }
+
+  function mountMusicAutoResumeSetting(root, contextToken) {
+    if (!root || !contextToken || !native) return;
+    if (root.querySelector('#f-music-autoresume')) return;
+    // 在「常用应用」页或「基础设置 → 桌面与导航」卡片追加上车自动续播默认音乐开关
+    const musicCatSel = root.querySelector('select[data-category="music"]');
+    if (musicCatSel) {
+      const musicRow = musicCatSel.closest('.set-row');
+      if (musicRow && musicRow.parentNode) {
+        const row = createKvCheckboxRow(
+          'f-music-autoresume',
+          '上车自动续播默认音乐（汽水音乐）',
+          '冷启动进入桌面 3.5 秒后温和唤醒默认音乐继续播放',
+          contextToken,
+          'music.auto_resume_boot',
+          false
+        );
+        musicRow.insertAdjacentElement('afterend', row);
+        return;
+      }
+    }
+    const autoPip = root.querySelector('#f-autopip');
+    const anchor = autoPip && (autoPip.closest('.paired') || autoPip.closest('.set-row'));
+    if (anchor) {
+      const row = createKvCheckboxRow(
+        'f-music-autoresume',
+        '上车自动续播默认音乐（汽水音乐）',
+        '冷启动进桌面延迟 3.5 秒温和触发汽水音乐续播',
+        contextToken,
+        'music.auto_resume_boot',
+        false
+      );
+      anchor.insertAdjacentElement('afterend', row);
+    }
+  }
+
   function mountMapSettings(root, contextToken) {
     if (!native || !root || !contextToken) return;
     const sync = () => {
       mountHealthWizardInBasicCard(root, contextToken);
+      mountMusicAutoResumeSetting(root, contextToken);
       if (typeof native.configureMapLinkFor === 'function' && !root.querySelector('#b-map-link')) {
         const toggle = root.querySelector('#f-autopip');
         const anchor = toggle && (toggle.closest('.paired') || toggle.closest('.set-row'));
