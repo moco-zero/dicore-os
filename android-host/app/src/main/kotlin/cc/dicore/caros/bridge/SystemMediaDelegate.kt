@@ -13,14 +13,13 @@ import cc.dicore.caros.adb.AndroidKeyStoreAdbSigner
 import cc.dicore.caros.ffi.RustCoreBridge
 import cc.dicore.caros.hardware.BridgeOperatingMode
 import cc.dicore.caros.hardware.BydRawBridge
+import cc.dicore.caros.lan.LanCompanionServer
 import cc.dicore.caros.pip.PipDisplayHost
 import cc.dicore.caros.service.CarAccessibilityService
 import cc.dicore.caros.service.MediaNotificationService
 import cc.dicore.caros.service.SodaMusicController
 import org.json.JSONObject
 import java.io.File
-import java.net.Inet4Address
-import java.net.NetworkInterface
 import java.util.concurrent.TimeUnit
 
 /**
@@ -113,12 +112,9 @@ class SystemMediaDelegate(
 
         val (sysDefaultHome, curHomePkg) = resolveCurrentDefaultLauncher(pkg)
         val isBydDirect = isBydDirectProvider()
-        val interceptEnabled = if (isBydDirect) {
-            RustCoreBridge.getKv("nav.intercept_oem_home", "false").equals("true", ignoreCase = true)
-        } else {
-            !RustCoreBridge.getKv("nav.intercept_oem_home", "true").equals("false", ignoreCase = true)
-        }
-        // bydDirect 直装模式下无需 CATEGORY_HOME，基于「无障碍已开启 + nav.intercept_oem_home == true」零改前端映射默认桌面状态
+        val interceptEnabled = !RustCoreBridge.getKv("nav.intercept_oem_home", "true")
+            .equals("false", ignoreCase = true)
+        // bydDirect 直装模式下无需 CATEGORY_HOME，开启无障碍后一步即刻激活主页键接管（reset_home 显式写 false 后停用）
         val isDefaultHome = if (isBydDirect) {
             accEnabled && interceptEnabled
         } else {
@@ -261,27 +257,9 @@ class SystemMediaDelegate(
         (get.invoke(null, key, "") as? String)?.trim().orEmpty()
     }.getOrDefault("")
 
-    /** 扫描车机活跃非回环网卡获取真实局域网 IPv4 地址（无网卡在线时安全回退 `"127.0.0.1"`）。 */
-    fun resolveLocalIpv4(): String {
-        return try {
-            val nics = NetworkInterface.getNetworkInterfaces() ?: return "127.0.0.1"
-            while (nics.hasMoreElements()) {
-                val ni = nics.nextElement() ?: continue
-                if (!ni.isUp || ni.isLoopback) continue
-                val addrs = ni.inetAddresses
-                while (addrs.hasMoreElements()) {
-                    val addr = addrs.nextElement()
-                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
-                        val ip = addr.hostAddress
-                        if (!ip.isNullOrBlank()) return ip
-                    }
-                }
-            }
-            "127.0.0.1"
-        } catch (_: Throwable) {
-            "127.0.0.1"
-        }
-    }
+    /** 扫描车机活跃非蜂窝局域网网卡获取真实 IPv4 地址（排除 5G `rmnet_data*`，无网卡在线时回退 `"127.0.0.1"`）。 */
+    fun resolveLocalIpv4(): String =
+        LanCompanionServer.resolveBestLanIpv4OrNull() ?: "127.0.0.1"
 
     /** 打开 16+ 项系统设置或车机原生页面（对应 `CarOSNative.openSystemPage(page)`）。 */
     fun openSystemPage(page: String): Boolean =

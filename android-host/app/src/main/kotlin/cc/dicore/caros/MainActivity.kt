@@ -1,13 +1,18 @@
 package cc.dicore.caros
 
 import android.app.Activity
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.Color
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -54,10 +59,12 @@ import kotlin.math.hypot
 class MainActivity : Activity(), HostEventEmitter {
 
     companion object {
-        /** 车况遥测轮询周期（真车高频 500ms / P 挡静止满 3s 自适应退避 1500ms / 模拟态 1500ms，切后台/STR 立即零功耗挂起）。 */
+        /** 车况遥测轮询周期（真车高频 500ms / P 挡静止满 3s 自适应退避 1500ms / 后台跨应用保活 1500ms / 模拟态 1500ms，STR 熄屏立即零功耗挂起）。 */
         internal const val REAL_CAR_POLL_INTERVAL_MS = RealCarPollCadenceController.FAST_POLL_INTERVAL_MS
         internal const val REAL_CAR_PARKED_BACKOFF_INTERVAL_MS =
             RealCarPollCadenceController.PARKED_IDLE_POLL_INTERVAL_MS
+        /** 退至后台（如挂 R 挡弹原车 360、全屏高德、汽水音乐）且存在原生消费方时的固定低频零 WebView 开销遥测周期。 */
+        internal const val BACKGROUND_KEEPALIVE_POLL_INTERVAL_MS = 1500L
         /** 真车车控指令下发后用于捕捉 CAN/LIN ECU（80~300ms）回传状态的延迟增量补采样窗口。 */
         internal const val REAL_CAR_CONTROL_FOLLOWUP_DELAY_MS = 220L
         internal const val SIM_CAR_POLL_INTERVAL_MS = 1500L
@@ -71,14 +78,30 @@ class MainActivity : Activity(), HostEventEmitter {
         @Volatile
         private var currentlyResumed: Boolean = false
 
+        /** 仅供 L3 单元测试模拟分屏多窗态（`true` = 分屏，`false` = 全屏，`null` = 读取系统真实 `isInMultiWindowMode`）。 */
+        @Volatile
+        internal var multiWindowOverrideForTest: Boolean? = null
+
         fun hasActiveInstance(): Boolean = activeRef?.get() != null
 
         /** 查询桌面宿主当前是否正处于前台可见交互态（`onResume` ~ `onPause`）。 */
         fun isCurrentlyResumed(): Boolean = currentlyResumed && activeRef?.get() != null
 
+        /**
+         * 查询宿主是否正处于「分屏多窗模式且前台可见」：
+         * 仅在分屏多窗共存态下跳过无障碍原车桌面重拉起；常规全屏态即使 `onPause` 晚到数毫秒也不漏拦主页键。
+         */
+        fun isResumedInMultiWindowMode(): Boolean {
+            if (!isCurrentlyResumed()) return false
+            multiWindowOverrideForTest?.let { return it }
+            val act = activeRef?.get() ?: return false
+            return Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && act.isInMultiWindowMode
+        }
+
         /** 仅供 L3 单元测试重置静态前台标记使用。 */
         internal fun resetResumedStateForTest() {
             currentlyResumed = false
+            multiWindowOverrideForTest = null
         }
 
         /** 获取当前前台活跃的 [MainActivity] 引用（供 `RoleManager.ROLE_HOME` 默认桌面授权弹窗发起 `startActivityForResult`）。 */
@@ -117,14 +140,14 @@ class MainActivity : Activity(), HostEventEmitter {
         private set
     lateinit var bydRawBridge: BydRawBridge
         private set
-    private lateinit var cabinLinkageCoordinator: CabinLinkageCoordinator
+    internal lateinit var cabinLinkageCoordinator: CabinLinkageCoordinator
 
     val touchController = TouchPassThroughController()
     internal val realCarPollCadence = RealCarPollCadenceController()
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val telemetryScheduleLock = Any()
-    /** 独立后台单线程池：在可见期 (onStart~onStop) 执行真车 auto 服务反射读取（500ms 高频 / P 挡静止自适应退避 1500ms），严禁阻塞 UI 主线程。 */
+    /** 独立后台单线程池：前台执行 500ms/1500ms 自适应采样，退后台存在原生消费方时执行 1500ms 零 WebView 开销保活采样，STR 熄屏立即停采。 */
     private val telemetryWorker: ScheduledExecutorService =
         Executors.newSingleThreadScheduledExecutor { r ->
             Thread(r, "dicore-byd-telemetry").apply { isDaemon = true }
@@ -137,12 +160,42 @@ class MainActivity : Activity(), HostEventEmitter {
     private var telemetryLoopActive = false
 
     @Volatile
+    private var hostInForegroundWindow = false
+
+    @Volatile
+    private var hostScreenInteractive = true
+
+    @Volatile
+    internal var isBackgroundKeepAliveActive = false
+        private set
+
+    @Volatile
+    private var wasStoppedToBackground = false
+
+    @Volatile
+    private var pendingForegroundTelemetryFlush = false
+
+    @Volatile
+    private var pendingNavHomeOnResume = false
+
+    private var screenReceiverRegistered = false
+
+    @Volatile
     internal var currentTelemetryPollIntervalMs: Long = REAL_CAR_POLL_INTERVAL_MS
         private set
 
     @Volatile
     private var autoScheduleOnTelemetryWorker: Boolean = true
     private var hideSystemNavBar = true
+
+    private val screenStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> handleScreenInteractiveChanged(interactive = false)
+                Intent.ACTION_SCREEN_ON -> handleScreenInteractiveChanged(interactive = true)
+            }
+        }
+    }
 
     // 顶部居中长按 850ms 呼出 StudioWindow 原生逃生手势跟踪状态
     private var gestureDownX = 0f
@@ -256,6 +309,11 @@ class MainActivity : Activity(), HostEventEmitter {
             )
         }
         setContentView(rootStack)
+        hostScreenInteractive = runCatching {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            pm?.isInteractive ?: true
+        }.getOrDefault(true)
+        registerScreenInteractiveReceiver()
         applyImmersiveSystemUi()
         layer1DashboardWeb.loadDashboardHome()
         mainHandler.postDelayed(bootMusicAutoResumeRunnable, BOOT_MUSIC_AUTO_RESUME_DELAY_MS)
@@ -263,13 +321,22 @@ class MainActivity : Activity(), HostEventEmitter {
 
     override fun onStart() {
         super.onStart()
+        hostInForegroundWindow = true
+        isBackgroundKeepAliveActive = false
+        if (wasStoppedToBackground) {
+            wasStoppedToBackground = false
+            pendingForegroundTelemetryFlush = true
+        }
         RustCoreBridge.setTelemetryActive(true)
-        startBackgroundTelemetryLoop()
+        if (hostScreenInteractive) {
+            startBackgroundTelemetryLoop()
+        }
     }
 
     private fun startBackgroundTelemetryLoop() {
         synchronized(telemetryScheduleLock) {
             telemetryLoopActive = true
+            isBackgroundKeepAliveActive = false
             realCarPollCadence.resetToFast()
             val intervalMs = if (bydRawBridge.operatingMode == BridgeOperatingMode.BYD_HARDWARE_REFLECTION) {
                 realCarPollCadence.currentIntervalMs
@@ -277,6 +344,100 @@ class MainActivity : Activity(), HostEventEmitter {
                 SIM_CAR_POLL_INTERVAL_MS
             }
             rescheduleTelemetryLocked(initialDelayMs = 0L, intervalMs = intervalMs)
+        }
+    }
+
+    /**
+     * 退至后台（`onStop` 后未 `onDestroy` 且屏幕点亮）时切换至固定 `1500ms` 零 WebView 开销原生保活采样模式。
+     */
+    private fun startLowFreqBackgroundKeepAliveTelemetry() {
+        RustCoreBridge.setTelemetryActive(true)
+        synchronized(telemetryScheduleLock) {
+            telemetryLoopActive = true
+            isBackgroundKeepAliveActive = true
+            rescheduleTelemetryLocked(
+                initialDelayMs = BACKGROUND_KEEPALIVE_POLL_INTERVAL_MS,
+                intervalMs = BACKGROUND_KEEPALIVE_POLL_INTERVAL_MS
+            )
+        }
+    }
+
+    private fun stopTelemetryLoopCompletely() {
+        synchronized(telemetryScheduleLock) {
+            telemetryLoopActive = false
+            isBackgroundKeepAliveActive = false
+            telemetrySchedule?.cancel(false)
+            telemetrySchedule = null
+        }
+        RustCoreBridge.setTelemetryActive(false)
+    }
+
+    /** 查询遥测调度循环当前是否处于活跃态（仅供 L3 单元测试验证后台保活与熄屏停采）。 */
+    internal fun isTelemetryLoopRunningForTest(): Boolean = telemetryLoopActive
+
+    /**
+     * 判断宿主退至后台时是否存在需要 `1500ms` 低频遥测驱动的原生侧消费方：
+     * 1. 全局悬浮灵动返回胶囊开启且已授悬浮窗权限（实时车速与挡位）；
+     * 2. 冬夏自动座椅温控 / 挂 R 挡倒车降音 / P 挡解带未关窗提醒任一联动开启；
+     * 3. 大灯高德日夜联动未锁定纯白昼/纯黑夜。
+     */
+    internal fun hasBackgroundTelemetryConsumers(): Boolean {
+        val capsuleActive = GlobalBarService.isCapsuleShowing() ||
+            GlobalBarService.isGlobalCapsuleEnabledAndPermitted(applicationContext)
+        val seasonalSeat = isKvTruthy("linkage.seasonal_seat_auto", false)
+        val rGearDuck = isKvTruthy("linkage.r_gear_duck_vol", true)
+        val pWinAlert = isKvTruthy("linkage.p_window_alert", true)
+        val viewMode = RustCoreBridge.getKv("ui.view_mode", "").trim().lowercase()
+        val headlightSync = viewMode != "white" && viewMode != "black" &&
+            isKvTruthy("ui.light_delay", true)
+        return capsuleActive || seasonalSeat || rGearDuck || pWinAlert || headlightSync
+    }
+
+    private fun isKvTruthy(key: String, defaultVal: Boolean): Boolean {
+        val raw = RustCoreBridge.getKv(key, if (defaultVal) "true" else "false").trim()
+        return raw.equals("true", ignoreCase = true) || raw == "1"
+    }
+
+    private fun registerScreenInteractiveReceiver() {
+        if (screenReceiverRegistered) return
+        runCatching {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_SCREEN_ON)
+            }
+            registerReceiver(screenStateReceiver, filter)
+            screenReceiverRegistered = true
+        }
+    }
+
+    private fun unregisterScreenInteractiveReceiver() {
+        if (!screenReceiverRegistered) return
+        screenReceiverRegistered = false
+        runCatching { unregisterReceiver(screenStateReceiver) }
+    }
+
+    /**
+     * 响应车机熄屏 STR 休眠 (`ACTION_SCREEN_OFF`) 与亮屏唤醒 (`ACTION_SCREEN_ON`)：
+     * - 熄屏前立即执行一次驻车未关窗兜底检查与 KV 同步刷盘，随后彻底停止 `telemetrySchedule` 归零功耗；
+     * - 亮屏后按当前所处前后台状态恢复 `500ms` 前台轮询或 `1500ms` 后台原生保活。
+     */
+    internal fun handleScreenInteractiveChanged(interactive: Boolean) {
+        if (!interactive) {
+            hostScreenInteractive = false
+            if (::cabinLinkageCoordinator.isInitialized) {
+                runCatching { cabinLinkageCoordinator.onBeforeHostStandby() }
+            }
+            runCatching { RustCoreBridge.flushStorage() }
+            stopTelemetryLoopCompletely()
+            return
+        }
+        hostScreenInteractive = true
+        if (isFinishing) return
+        if (hostInForegroundWindow) {
+            RustCoreBridge.setTelemetryActive(true)
+            startBackgroundTelemetryLoop()
+        } else if (hasBackgroundTelemetryConsumers()) {
+            startLowFreqBackgroundKeepAliveTelemetry()
         }
     }
 
@@ -319,10 +480,10 @@ class MainActivity : Activity(), HostEventEmitter {
             }
         }.getOrNull()
 
-        if (isRealReflection) {
+        if (isRealReflection && hostInForegroundWindow && !isBackgroundKeepAliveActive) {
             val parkedIdle = bydRawBridge.isCurrentlyParkedIdle()
             synchronized(telemetryScheduleLock) {
-                if (telemetryLoopActive) {
+                if (telemetryLoopActive && hostInForegroundWindow && !isBackgroundKeepAliveActive) {
                     val targetIntervalMs = realCarPollCadence.recordSampleAndResolveIntervalMs(
                         hasDelta = delta != null,
                         isParkedIdle = parkedIdle
@@ -370,6 +531,8 @@ class MainActivity : Activity(), HostEventEmitter {
         super.onResume()
         activeRef = WeakReference(this)
         currentlyResumed = true
+        hostInForegroundWindow = true
+        isBackgroundKeepAliveActive = false
         GlobalBarService.syncWithHostVisibility(applicationContext, hostInForeground = true)
         ScreenRotationCoordinator.onHostResumed(this)
         restoreFastRealCarPollingOnWakeup()
@@ -378,6 +541,15 @@ class MainActivity : Activity(), HostEventEmitter {
             layer0PipHost.reembedFromFullscreenIfNeeded()
         }
         applyImmersiveSystemUi()
+        if (pendingNavHomeOnResume) {
+            pendingNavHomeOnResume = false
+            if (studioWindow.isVisibleWindow()) studioWindow.hideStudio()
+            dispatchEventToJs("nav.home", "{}")
+        }
+        if (pendingForegroundTelemetryFlush) {
+            pendingForegroundTelemetryFlush = false
+            flushLatestTelemetryToWebViewForce()
+        }
         dispatchEventToJs("host.resumed", "{}")
         dispatchEventToJs("music.state", MediaNotificationService.latestMusicStateJson())
     }
@@ -387,11 +559,13 @@ class MainActivity : Activity(), HostEventEmitter {
         super.onPause()
     }
 
-    /** 宿主 `onResume` 或外部遥测唤醒时，若真车轮询处于 `1500ms` 驻车退避态则立即切回 `500ms` 高频采样。 */
+    /** 宿主 `onResume` 或外部遥测唤醒时，若处于前台真车轮询且在 `1500ms` 驻车退避态则立即切回 `500ms` 高频采样。 */
     internal fun restoreFastRealCarPollingOnWakeup() {
         if (!::bydRawBridge.isInitialized) return
         synchronized(telemetryScheduleLock) {
             if (telemetryLoopActive &&
+                hostInForegroundWindow &&
+                !isBackgroundKeepAliveActive &&
                 bydRawBridge.operatingMode == BridgeOperatingMode.BYD_HARDWARE_REFLECTION
             ) {
                 val wasBackedOff = realCarPollCadence.resetToFast()
@@ -407,26 +581,27 @@ class MainActivity : Activity(), HostEventEmitter {
 
     override fun onStop() {
         currentlyResumed = false
-        synchronized(telemetryScheduleLock) {
-            telemetryLoopActive = false
-            telemetrySchedule?.cancel(false)
-            telemetrySchedule = null
-        }
+        hostInForegroundWindow = false
+        wasStoppedToBackground = true
         mainHandler.removeCallbacks(triggerStudioEscapeRunnable)
-        if (::cabinLinkageCoordinator.isInitialized) {
-            runCatching { cabinLinkageCoordinator.onBeforeHostStandby() }
-        }
-        RustCoreBridge.setTelemetryActive(false)
-        // 切入后台或车机 STR 熄火待机前立即同步刷盘所有待防抖落盘的 KV 键值，确保零丢数据
+        // 切入后台前立即同步刷盘所有待防抖落盘的 KV 键值，确保零丢数据
         runCatching { RustCoreBridge.flushStorage() }
         GlobalBarService.syncWithHostVisibility(applicationContext, hostInForeground = false)
+        if (!isFinishing && hostScreenInteractive && hasBackgroundTelemetryConsumers()) {
+            startLowFreqBackgroundKeepAliveTelemetry()
+        } else {
+            stopTelemetryLoopCompletely()
+        }
         super.onStop()
     }
 
     override fun onDestroy() {
         currentlyResumed = false
+        hostInForegroundWindow = false
+        unregisterScreenInteractiveReceiver()
         synchronized(telemetryScheduleLock) {
             telemetryLoopActive = false
+            isBackgroundKeepAliveActive = false
             telemetrySchedule?.cancel(true)
             telemetrySchedule = null
         }
@@ -531,6 +706,15 @@ class MainActivity : Activity(), HostEventEmitter {
     // ==================== HostEventEmitter 宿主事件与双层对齐实现 ====================
 
     override fun dispatchEventToJs(type: String, payloadJson: String) {
+        if (!currentlyResumed) {
+            if (type == "nav.home") {
+                pendingNavHomeOnResume = true
+            } else if (type == "car.telemetry" || type == "car.peripherals") {
+                pendingForegroundTelemetryFlush = true
+            }
+            // 后台非前台可见态严禁向 WebView 发起 evaluateJavascript，确保跨应用期间 WebView 0 开销
+            return
+        }
         layer1DashboardWeb.emitEventToJs(type, payloadJson)
     }
 
@@ -589,7 +773,7 @@ class MainActivity : Activity(), HostEventEmitter {
         studioWindow.updateThemeJson(themeJson)
     }
 
-    override fun isTelemetryDispatchActive(): Boolean = telemetryLoopActive
+    override fun isTelemetryDispatchActive(): Boolean = telemetryLoopActive && currentlyResumed
 
     override fun onVehicleControlDispatched() {
         restoreFastRealCarPollingOnWakeup()
@@ -638,14 +822,26 @@ class MainActivity : Activity(), HostEventEmitter {
         dispatchEventToJs("music.state", MediaNotificationService.latestMusicStateJson())
     }
 
+    private fun flushLatestTelemetryToWebViewForce() {
+        val forced = RustCoreBridge.pollTelemetryIfChanged(force = true)
+        val snapJson = forced?.telemetryJson ?: RustCoreBridge.getBydTelemetry()
+        dispatchEventToJs("car.telemetry", snapJson)
+        dispatchEventToJs("car.peripherals", snapJson)
+    }
+
     private fun emitTelemetryDelta(delta: TelemetryPollDelta) {
         MapDayNightSyncHelper.onTelemetryUpdated(applicationContext, delta.telemetryJson)
         if (::cabinLinkageCoordinator.isInitialized) {
             cabinLinkageCoordinator.onTelemetryUpdated(delta.telemetryJson)
         }
-        dispatchEventToJs("car.telemetry", delta.telemetryJson)
-        if (delta.peripheralChanged) {
-            dispatchEventToJs("car.peripherals", delta.telemetryJson)
+        GlobalBarService.notifyContentUpdatedIfShowing()
+        if (currentlyResumed) {
+            dispatchEventToJs("car.telemetry", delta.telemetryJson)
+            if (delta.peripheralChanged) {
+                dispatchEventToJs("car.peripherals", delta.telemetryJson)
+            }
+        } else {
+            pendingForegroundTelemetryFlush = true
         }
     }
 

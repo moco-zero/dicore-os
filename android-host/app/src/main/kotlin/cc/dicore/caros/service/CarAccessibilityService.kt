@@ -211,8 +211,9 @@ class CarAccessibilityService : AccessibilityService() {
             // 校验双模式无障碍主页键接管开关（standardLauncher 下即便 DiLink 锁死 ROLE_HOME 亦支持秒级接管）
             if (!shouldInterceptOemHome()) return
 
-            // 若宿主 MainActivity 已经处于前台可见态，跳过冗余重拉起（防止分屏或后台桌面通知引发自激循环）
-            if (MainActivity.isCurrentlyResumed()) return
+            // 仅在分屏多窗模式下且宿主已处于前台可见态时跳过重拉起，避免分屏自激循环；
+            // 常规全屏态下即使 onPause 晚到数毫秒（如桌面打开设置面板时按底栏 Home 键），仍走 450ms 防抖立即拉回并派发 nav.home
+            if (MainActivity.isResumedInMultiWindowMode()) return
 
             val now = clockMsProvider()
             if (now - lastHomeRedirectAtMs < HOME_REDIRECT_DEBOUNCE_MS) return
@@ -283,14 +284,8 @@ class CarAccessibilityService : AccessibilityService() {
         return super.onKeyEvent(event)
     }
 
-    private fun shouldInterceptOemHome(): Boolean {
-        val isDirect = directModeOverrideForTest ?: BuildConfig.BYD_DIRECT_INSTALL
-        return if (isDirect) {
-            RustCoreBridge.getKv("nav.intercept_oem_home", "false").equals("true", ignoreCase = true)
-        } else {
-            !RustCoreBridge.getKv("nav.intercept_oem_home", "true").equals("false", ignoreCase = true)
-        }
-    }
+    private fun shouldInterceptOemHome(): Boolean =
+        !RustCoreBridge.getKv("nav.intercept_oem_home", "true").equals("false", ignoreCase = true)
 
     private fun isBootAutoLaunchEnabled(): Boolean {
         if (RustCoreBridge.getKv("launcher.boot", "false").equals("true", ignoreCase = true)) {

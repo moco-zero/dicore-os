@@ -98,6 +98,11 @@ fn test_l1_kv_store_defaults_persistence_and_sensitive_filter() {
     let kv_path = dir.join("kv_store.json");
 
     let mut kv = KvStore::load_or_default(&kv_path);
+    assert_eq!(
+        kv.get_kv("nav.intercept_oem_home", "false"),
+        "true",
+        "bydDirect 与标准桌面默认开启 nav.intercept_oem_home=true，开启无障碍即一步激活主页键接管"
+    );
     assert_eq!(kv.get_kv("theme.slot", "0"), "5");
     assert_eq!(kv.get_kv("ui.force_land", "false"), "true");
     assert!(kv.set_kv("theme.slot", "8").is_ok());
@@ -527,6 +532,11 @@ fn test_v025_kv_store_export_and_import_non_secret_backup_filters_secrets() {
     let _ = fs::remove_dir_all(&dir);
     let kv_path = dir.join("kv_store.json");
     let mut kv = KvStore::load_or_default(&kv_path);
+    assert_eq!(
+        kv.get_kv("nav.intercept_oem_home", "false"),
+        "true",
+        "bydDirect 与标准桌面默认开启 nav.intercept_oem_home=true，开启无障碍即一步激活主页键接管"
+    );
 
     kv.set_kv("theme.slot", "9").expect("set theme");
     kv.set_kv("keys.bindings", "{\"singleRotate\":\"toggle_theme\"}")

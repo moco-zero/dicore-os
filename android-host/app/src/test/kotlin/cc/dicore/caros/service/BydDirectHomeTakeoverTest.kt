@@ -384,6 +384,197 @@ class BydDirectHomeTakeoverTest {
         assertTrue(emitter.toasts.any { it.contains("0 延迟默认桌面已激活") })
     }
 
+    @Test
+    fun testP1Bg1AndHome1OneStepAccessibilityTakeoverFullscreenRaceAndBackgroundKeepAlive() {
+        val app = RuntimeEnvironment.getApplication()
+        val context: Context = app
+        val shadowApp = Shadows.shadowOf(app)
+        while (shadowApp.nextStartedActivity != null) { /* 清空启动队列 */ }
+
+        // 1. 验证 bydDirect 初始默认 nav.intercept_oem_home = "true"：无障碍未开启前 isDefaultLauncher 仍为 false，
+        //    一旦开启无障碍（无需二次点击 default_home）即刻激活主页键接管！
+        val rawBridge = BydRawBridge(context).apply { initialize() }
+        val emitter = CapturingEmitter()
+        val delegate = SystemMediaDelegate(
+            context = context,
+            bydRawBridge = rawBridge,
+            pipHostProvider = { null },
+            emitter = emitter,
+            isBydDirectProvider = { true }
+        )
+        assertEquals("true", RustCoreBridge.getKv("nav.intercept_oem_home", "false"))
+        assertFalse(JSONObject(delegate.getSystemStatusJson()).getBoolean("isDefaultLauncher"))
+
+        Settings.Secure.putString(
+            context.contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+            "${context.packageName}/cc.dicore.caros.service.CarAccessibilityService"
+        )
+        assertTrue(
+            "bydDirect 开启无障碍服务后必须一步激活默认桌面接管，无需二次点击",
+            JSONObject(delegate.getSystemStatusJson()).getBoolean("isDefaultLauncher")
+        )
+
+        // 2. 验证常规全屏态下即使 MainActivity.isCurrentlyResumed() 尚未收到 onPause（如打开设置面板时按底栏 Home 键），
+        //    也不得漏拦原车桌面；仅在分屏多窗模式下跳过重拉起
+        org.robolectric.shadows.ShadowSettings.setCanDrawOverlays(true)
+        var simulatedMusicVol = 12
+        val spokenAlerts = mutableListOf<String>()
+
+        var fakeClockMs = 30_000L
+        CarAccessibilityService.clockMsProvider = { fakeClockMs }
+        CarAccessibilityService.elapsedRealtimeProvider = { 600_000L }
+        CarAccessibilityService.directModeOverrideForTest = true
+
+        val actController = Robolectric.buildActivity(MainActivity::class.java).create().start().resume()
+        val activity = actController.get()
+        val svcController = Robolectric.buildService(CarAccessibilityService::class.java).create()
+        val service = svcController.get()
+        val capsuleService = Robolectric.buildService(cc.dicore.caros.overlay.GlobalBarService::class.java).create().get()
+        try {
+            service.onServiceConnected()
+            while (shadowApp.nextStartedActivity != null) { /* 清空启动期队列 */ }
+
+            assertTrue(MainActivity.isCurrentlyResumed())
+            MainActivity.multiWindowOverrideForTest = false
+            fakeClockMs += 600L
+            service.onAccessibilityEvent(
+                windowEvent("com.byd.launcher", "com.byd.launcher.Launcher", fullScreen = false)
+            )
+            assertNotNull(
+                "常规全屏态下即便 onPause 晚到数毫秒 (currentlyResumed=true)，命中原车桌面也必须 450ms 防抖拉回",
+                shadowApp.nextStartedActivity
+            )
+
+            // 分屏多窗共存态 (isInMultiWindowMode = true && currentlyResumed = true) -> 跳过重拉起防自激循环
+            while (shadowApp.nextStartedActivity != null) { /* 清空队列 */ }
+            MainActivity.multiWindowOverrideForTest = true
+            fakeClockMs += 600L
+            service.onAccessibilityEvent(
+                windowEvent("com.byd.launcher", "com.byd.launcher.Launcher", fullScreen = false)
+            )
+            assertNull("分屏多窗模式下宿主已前台可见时不得重复拉起", shadowApp.nextStartedActivity)
+            MainActivity.multiWindowOverrideForTest = null
+
+            // 3. 验证退至后台 (onStop，如挂 R 挡弹 360 影像或切进全屏高德) 保持 1500ms 零 WebView 开销原生遥测保活
+            var rawGear = 1 // 1 -> P, 2 -> R, 3 -> N, 4 -> D ("PRND"[v - 1])
+            var rawSpeed = 0f
+            var rawLowBeam = 0
+            var rawWindowOpen = 0
+            val realCarStubBridge = BydRawBridge(
+                appContext = context,
+                autoServiceProvider = {
+                    object {
+                        @Suppress("unused")
+                        fun getIntArray(@Suppress("UNUSED_PARAMETER") dev: Int, keys: IntArray): IntArray =
+                            IntArray(keys.size) { idx ->
+                                when (keys[idx]) {
+                                    0x10020001 -> rawGear        // GEARBOX_AUTO_MODE_TYPE
+                                    0x43100010 -> rawLowBeam     // LIGHT_LOW_BEAM_LIGHT
+                                    0x10050021 -> rawWindowOpen  // BODYWORK_WINDOW_LEFT_FRONT_PERCENT
+                                    0x10050022, 0x10050023, 0x10050024 -> 0 // 其余三扇车窗关严 (0%)
+                                    else -> 65535
+                                }
+                            }
+
+                        @Suppress("unused")
+                        fun getFloatArray(@Suppress("UNUSED_PARAMETER") dev: Int, keys: IntArray): FloatArray =
+                            FloatArray(keys.size) { idx ->
+                                if (keys[idx] == 0x10010001) rawSpeed else Float.NaN
+                            }
+                    }
+                }
+            ).apply { initialize() }
+
+            activity.replaceBydRawBridgeForTesting(realCarStubBridge, autoScheduleWorker = false)
+            activity.cabinLinkageCoordinator = cc.dicore.caros.hardware.CabinLinkageCoordinator(
+                context = context,
+                emitter = activity,
+                seatActionExecutor = { _, _ -> true },
+                musicVolumeGetter = { simulatedMusicVol },
+                musicVolumeSetter = { v -> simulatedMusicVol = v; v },
+                ttsSpeakerOverride = { msg -> spokenAlerts.add(msg) }
+            )
+            activity.layer1DashboardWeb.markPageLoadedForTest()
+            activity.executeSingleTelemetryPollTick()
+            Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+
+            // 模拟挂 R 挡瞬间原车弹出 com.byd.avc 360 全景影像导致 MainActivity 进入 onPause -> onStop
+            while (shadowApp.nextStartedService != null) { /* 清空历史服务请求 */ }
+            actController.pause().stop()
+            val bgServiceIntent = shadowApp.nextStartedService
+            assertNotNull("onStop 切后台必须触发 GlobalBarService 启动请求", bgServiceIntent)
+            capsuleService.onStartCommand(bgServiceIntent, 0, 1)
+            assertFalse(MainActivity.isCurrentlyResumed())
+            assertTrue("存在悬浮胶囊与倒车降音消费方时退后台必须保持 1500ms 保活采样", activity.isBackgroundKeepAliveActive)
+            assertTrue(activity.isTelemetryLoopRunningForTest())
+            assertEquals(1500L, activity.currentTelemetryPollIntervalMs)
+            assertTrue(cc.dicore.caros.overlay.GlobalBarService.isCapsuleShowing())
+
+            val jsEvalBeforeBackgroundPoll = activity.layer1DashboardWeb.jsEvaluateCallCount
+
+            // 后台 360 影像下车辆切入 R 挡 (rawGear=2)、车速 8 km/h、开启近光灯
+            rawGear = 2 // R
+            rawSpeed = 8.0f
+            rawLowBeam = 1
+            shadowApp.clearBroadcastIntents()
+            activity.executeSingleTelemetryPollTick()
+            Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+
+            assertEquals("后台挂 R 挡必须正常压低音乐音量至 3", 3, simulatedMusicVol)
+            val capsuleSummary = cc.dicore.caros.overlay.GlobalBarService.activeCapsuleViewForTest()?.currentSummaryText().orEmpty()
+            assertTrue("后台悬浮返回胶囊车速挡位必须实时更新: $capsuleSummary", capsuleSummary.contains("8km/h R"))
+            assertTrue(
+                "后台开启近光灯必须向高德发送夜间广播",
+                shadowApp.broadcastIntents.any {
+                    it.action == cc.dicore.caros.pip.MapDayNightSyncHelper.ACTION_AUTONAVI_STANDARD_BROADCAST &&
+                        it.getIntExtra("EXTRA_DAY_NIGHT_MODE", 0) == 2
+                }
+            )
+            assertEquals(
+                "后台 !currentlyResumed 期间严禁向 WebView 发起任何 evaluateJavascript 调用",
+                jsEvalBeforeBackgroundPoll,
+                activity.layer1DashboardWeb.jsEvaluateCallCount
+            )
+
+            // 倒车完成切回 P 挡且左前窗未关 (rawWindowOpen = 35%) -> 后台恢复音乐音量 12，依然 0 WebView 开销
+            rawGear = 1 // P
+            rawSpeed = 0.0f
+            rawWindowOpen = 35
+            activity.executeSingleTelemetryPollTick()
+            Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            assertEquals("离开 R 挡后后台必须恢复原音乐音量 12", 12, simulatedMusicVol)
+            assertEquals(jsEvalBeforeBackgroundPoll, activity.layer1DashboardWeb.jsEvaluateCallCount)
+
+            // 4. 车机熄火触发 ACTION_SCREEN_OFF (STR 休眠) -> 先触发 P 挡未关窗兜底语音告警与刷盘，随即彻底停止后台遥测归零功耗
+            context.sendBroadcast(Intent(Intent.ACTION_SCREEN_OFF))
+            Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            assertFalse("ACTION_SCREEN_OFF 后必须彻底停止后台遥测轮询归零功耗", activity.isTelemetryLoopRunningForTest())
+            assertTrue(
+                "STR 熄屏前若 P 挡车窗未关严必须触发语音提醒",
+                spokenAlerts.contains(cc.dicore.caros.hardware.CabinLinkageCoordinator.UNCLOSED_WINDOW_ALERT_MESSAGE)
+            )
+
+            // 亮屏唤醒 ACTION_SCREEN_ON -> 按后台状态恢复 1500ms 保活；随后回到前台 onStart -> onResume 恢复 500ms 并立即补刷 WebView
+            context.sendBroadcast(Intent(Intent.ACTION_SCREEN_ON))
+            Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            assertTrue(activity.isTelemetryLoopRunningForTest())
+            assertEquals(1500L, activity.currentTelemetryPollIntervalMs)
+
+            actController.start().resume()
+            Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            assertEquals(500L, activity.currentTelemetryPollIntervalMs)
+            assertTrue(
+                "回到前台后必须立即将后台累积的最新全量状态同步至 WebView",
+                activity.layer1DashboardWeb.jsEvaluateCallCount > jsEvalBeforeBackgroundPoll
+            )
+        } finally {
+            capsuleService.onDestroy()
+            service.onDestroy()
+            actController.pause().stop().destroy()
+        }
+    }
+
     @Suppress("DEPRECATION")
     private fun windowEvent(pkg: String, cls: String, fullScreen: Boolean = false): AccessibilityEvent =
         AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED).apply {

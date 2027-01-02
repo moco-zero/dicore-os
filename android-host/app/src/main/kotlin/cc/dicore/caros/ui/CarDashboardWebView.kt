@@ -66,6 +66,17 @@ class CarDashboardWebView(
     var isPageLoaded: Boolean = false
         private set
 
+    /** 累计向 WebView 执行 `evaluateJavascript` 的真实次数（供 L3 单元测试验证后台保活期 WebView 0 开销）。 */
+    @Volatile
+    internal var jsEvaluateCallCount: Int = 0
+        private set
+
+    /** 仅供 L3 单元测试标记页面脚本就绪以排空并观测后续 `evaluateJavascript` 调用计数。 */
+    internal fun markPageLoadedForTest() {
+        isPageLoaded = true
+        flushQueuedEvents()
+    }
+
     init {
         setBackgroundColor(Color.TRANSPARENT)
         configureSettings()
@@ -214,6 +225,7 @@ class CarDashboardWebView(
                 return@post
             }
             val quotedTicket = JSONObject.quote(hotReloadTicketIssuer?.invoke(cleanId).orEmpty())
+            jsEvaluateCallCount++
             evaluateJavascript(
                 "window.__carosHotReload ? window.__carosHotReload($quotedId, $quotedTicket) : {\"ok\":true,\"id\":$quotedId}"
             ) { rawEval ->
@@ -233,6 +245,7 @@ class CarDashboardWebView(
     private fun evalEventNow(type: String, payloadJson: String) {
         val quotedType = JSONObject.quote(type)
         val quotedPayloadJson = JSONObject.quote(payloadJson)
+        jsEvaluateCallCount++
         evaluateJavascript(
             "window.__carosEvent && window.__carosEvent($quotedType, $quotedPayloadJson);",
             null
