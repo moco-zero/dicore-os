@@ -469,7 +469,7 @@
   const HOST_ONLY_EVENTS = new Set_Ctor([
     'rpc.result', 'car.telemetry', 'car.peripherals', 'car.steering',
     'hardware.key_raw', 'host.resumed', 'host.settings.open', 'host.settings.close',
-    'system.appearance', 'pip.visibility', 'music.state', 'clock.tick',
+    'system.appearance', 'pip.visibility', 'music.state', 'clock.tick', 'ota.state',
     'kv.changed', 'theme.changed', 'plugins.changed', 'plugins.perm_changed', 'plugins.ready', 'voice.name'
   ]);
 
@@ -2925,9 +2925,900 @@
     entryHead.insertAdjacentElement('afterend', capsule);
   }
 
+  // 在设置页左侧导航栏挂载第 8 项「关于」与三卡片纯手动主动在线升级（OTA）闭环（零改动冻结内置插件源码）。
+  function mountAboutAndOtaTab(root, contextToken) {
+    if (!root || !contextToken || !native) return noopDispose;
+    const ownerPluginId = 'core-settings-studio';
+    const SVG_NS = 'http://www.w3.org/2000/svg';
+    const ICON_INFO_PATH = 'M12 21a9 9 0 1 1 0-18 9 9 0 0 1 0 18ZM12 11.2v5M12 8h.01';
+    const ICON_NEXT_PATH = 'M9 5l7 7-7 7';
+
+    let aboutTabActive = false;
+    let preferStdDraft = false;
+    let preferStdTouched = false;
+    let advancedExpanded = false;
+    let customUrlDraft = null;
+    let liveTelemetrySnap = null;
+
+    function createPrefIconSvg(pathData, extraClass) {
+      const svg = document.createElementNS(SVG_NS, 'svg');
+      svg.setAttribute('viewBox', '0 0 24 24');
+      svg.setAttribute('aria-hidden', 'true');
+      svg.setAttribute('class', extraClass ? ('pref-icon ' + extraClass) : 'pref-icon');
+      const path = document.createElementNS(SVG_NS, 'path');
+      path.setAttribute('d', pathData);
+      svg.appendChild(path);
+      return svg;
+    }
+
+    function createCardTitleNode(labelText) {
+      const wrap = document.createElement('div');
+      wrap.className = 'set-title';
+      const iconBox = document.createElement('i');
+      iconBox.appendChild(createPrefIconSvg(ICON_INFO_PATH, ''));
+      const txt = document.createElement('span');
+      txt.textContent = labelText;
+      wrap.appendChild(iconBox);
+      wrap.appendChild(txt);
+      return wrap;
+    }
+
+    function formatMegabytes(bytesVal) {
+      const n = Number(bytesVal || 0);
+      if (!Number_isFinite(n) || n <= 0) return '0.00 MB';
+      return (n / (1024 * 1024)).toFixed(2) + ' MB';
+    }
+
+    function formatTimestampText(msVal) {
+      const ms = Number(msVal || 0);
+      if (!Number_isFinite(ms) || ms <= 0) return '本次启动尚未检查';
+      const d = new Date(ms);
+      const pad = (v) => (v < 10 ? '0' + v : String(v));
+      return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) +
+        ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+    }
+
+    function readSystemSnap() {
+      return safeJsonParse(
+        typeof native.getSystemStatusFor === 'function' ? native.getSystemStatusFor(contextToken) : '{}',
+        createNullRecord()
+      ) || createNullRecord();
+    }
+
+    function readOtaStatusSnap() {
+      return safeJsonParse(
+        typeof native.otaGetStatusFor === 'function' ? native.otaGetStatusFor(contextToken) : '{}',
+        createNullRecord()
+      ) || createNullRecord();
+    }
+
+    function readTelemetrySnap() {
+      if (liveTelemetrySnap && typeof liveTelemetrySnap === 'object') return liveTelemetrySnap;
+      return safeJsonParse(
+        typeof native.bydTelemetryFor === 'function' ? native.bydTelemetryFor(contextToken) : '{}',
+        createNullRecord()
+      ) || createNullRecord();
+    }
+
+    // 结合实时 car.telemetry 与宿主 parkGate 判定当前是否允许执行覆盖安装（D/R/N 挡或车速 > 0.1 km/h 立即锁死）。
+    function evaluateEffectiveParkGate(otaSnap) {
+      const hostGate = (otaSnap && typeof otaSnap.parkGate === 'object' && otaSnap.parkGate)
+        ? otaSnap.parkGate
+        : createNullRecord();
+      const tel = readTelemetrySnap();
+      const rawGear = (tel && Object_hasOwn(tel, 'gear') && tel.gear != null && String_trim(String(tel.gear)) !== '')
+        ? String_trim(String(tel.gear))
+        : String_trim(String(hostGate.gear || 'P'));
+      const upperGear = String_toLowerCase(rawGear) === 'park' ? 'P' : rawGear.toUpperCase();
+      const rawSpeed = (tel && Object_hasOwn(tel, 'speed') && Number_isFinite(Number(tel.speed)))
+        ? Number(tel.speed)
+        : (Number_isFinite(Number(hostGate.speedKmh)) ? Number(hostGate.speedKmh) : 0);
+      const speedKmh = rawSpeed > 0 ? rawSpeed : 0;
+      const blockedByGear = upperGear === 'D' || upperGear === 'R' || upperGear === 'N' ||
+        upperGear === 'DRIVE' || upperGear === 'REVERSE' || upperGear === 'NEUTRAL' || upperGear === 'S';
+      const blockedBySpeed = speedKmh > 0.1;
+      const hostBlocked = Object_hasOwn(hostGate, 'allowed') && hostGate.allowed === false && !liveTelemetrySnap;
+      const allowed = !blockedByGear && !blockedBySpeed && !hostBlocked;
+      return {
+        allowed,
+        gear: upperGear || 'P',
+        speedKmh
+      };
+    }
+
+    function resolveEffectivePhase(otaSnap) {
+      const rawPhase = String((otaSnap && otaSnap.phase) || 'idle');
+      if (rawPhase === 'waiting_park_gear' || rawPhase === 'ready_to_install') {
+        return evaluateEffectiveParkGate(otaSnap).allowed ? 'ready_to_install' : 'waiting_park_gear';
+      }
+      return rawPhase;
+    }
+
+    // 纯手动触发检查更新（仅点击「检查更新 / 重新检查 / 重试」按钮时调用，绝不自动请求）。
+    function triggerManualCheckUpdate() {
+      if (typeof native.otaCheckUpdateForAsync !== 'function') {
+        showToast('当前宿主未启用在线升级桥接接口');
+        return;
+      }
+      Promise_catch(
+        makeRpcFor(ownerPluginId, (reqId) => native.otaCheckUpdateForAsync(reqId, contextToken)),
+        () => {}
+      );
+      refreshAboutView(false);
+    }
+
+    // 手动触发断点续传下载与三重安全校验。
+    function triggerManualDownload(otaSnap) {
+      if (typeof native.otaStartDownloadForAsync !== 'function') {
+        showToast('当前宿主未启用升级包下载接口');
+        return;
+      }
+      const canSwitchStd = !!(otaSnap && otaSnap.uid2000Ready && otaSnap.bydDirectInstall);
+      const wantStd = canSwitchStd ? !!preferStdDraft : false;
+      Promise_catch(
+        makeRpcFor(ownerPluginId, (reqId) => native.otaStartDownloadForAsync(reqId, contextToken, wantStd)),
+        () => {}
+      );
+      refreshAboutView(false);
+    }
+
+    function triggerCancelDownload() {
+      if (typeof native.otaCancelDownloadFor !== 'function') return;
+      safeJsonParse(native.otaCancelDownloadFor(contextToken), createNullRecord());
+      showToast('已取消升级包下载（已下载分块已保留供断点续传）');
+      refreshAboutView(false);
+    }
+
+    function triggerInstallNow() {
+      if (typeof native.otaInstallNowFor !== 'function') return;
+      const res = safeJsonParse(native.otaInstallNowFor(contextToken), defineFrozenRecord({ ok: false }));
+      if (!isResultOk(res)) {
+        showToast((res && res.error) || '当前暂无法执行覆盖安装');
+      } else if (res.privileged) {
+        showToast('⚡ 正在通过 UID 2000 特权通道静默覆盖升级，完成后自动拉起桌面…');
+      } else if (res.awaitingUnknownSourcesPermission) {
+        showToast('请先在系统设置中允许「安装未知应用」，返回桌面后将自动续装');
+      } else {
+        showToast('已调起系统安装器，确认安装后将自动唤醒迪核桌面');
+      }
+      refreshAboutView(false);
+    }
+
+    function ensureCompactRailAndAboutButton(prefsEl) {
+      if (!prefsEl) return null;
+      // 注入宋PLUS DM-i 15.6 寸大屏（1920x1080@280dpi 开启 46px 底栏净高 571px）左侧 8 栏目一屏免滚动紧凑样式
+      if (!prefsEl.querySelector('style[data-dicore-about-ota-style="1"]')) {
+        const st = document.createElement('style');
+        st.setAttribute('data-dicore-about-ota-style', '1');
+        st.textContent =
+          '.prefs .rail nav{gap:3px!important}' +
+          '.prefs .rail nav button{min-height:41px!important}' +
+          '.prefs .rail nav button+button{margin-top:1px!important}' +
+          '.prefs .ota-ver-pill{display:inline-flex;align-items:center;padding:3px 11px;border-radius:999px;font-size:12.5px;font-weight:750;background:var(--s-tint);color:var(--s-ink);border:1px solid var(--s-accent)}' +
+          '.prefs .ota-var-pill{display:inline-flex;align-items:center;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:650;background:var(--s-field);color:var(--s-text);border:1px solid var(--s-edge)}' +
+          '.prefs .ota-prog-track{width:100%;height:10px;border-radius:999px;background:var(--s-track);overflow:hidden;margin:10px 0 8px}' +
+          '.prefs .ota-prog-fill{height:100%;border-radius:999px;background:linear-gradient(90deg,var(--s-fill),var(--s-fill-end));transition:width .16s ease}' +
+          '.prefs .ota-banner{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:11px 14px;border-radius:13px;font-size:13px;line-height:1.55;margin-bottom:11px}' +
+          '.prefs .ota-banner.warn{background:rgba(245,158,11,.16);border:1.5px solid #f59e0b;color:var(--s-text)}' +
+          '.prefs .ota-banner.ok{background:rgba(16,185,129,.14);border:1.5px solid var(--s-positive);color:var(--s-text)}' +
+          '.prefs .ota-banner.err{background:rgba(229,72,77,.13);border:1.5px solid var(--s-danger);color:var(--s-text)}' +
+          '.prefs .ota-changelog{margin:8px 0 10px;padding-left:19px;font-size:13px;line-height:1.65;color:var(--s-text)}' +
+          '.prefs .ota-changelog li+li{margin-top:3px}' +
+          '.prefs details.ota-adv{margin-top:11px;padding-top:10px;border-top:1px solid var(--s-edge)}' +
+          '.prefs details.ota-adv>summary{cursor:pointer;font-size:13px;font-weight:650;color:var(--s-ink);user-select:none;list-style:none}' +
+          '.prefs details.ota-adv>summary::-webkit-details-marker{display:none}';
+        prefsEl.insertBefore(st, prefsEl.firstChild);
+      }
+
+      // 监听点击原有 7 个设置栏目或顶部主题快捷按钮，自动退出 about 视图并交还原生切换
+      if (!prefsEl.hasAttribute('data-dicore-about-nav-bound')) {
+        prefsEl.setAttribute('data-dicore-about-nav-bound', '1');
+        prefsEl.addEventListener('click', (ev) => {
+          const target = ev && ev.target && typeof ev.target.closest === 'function'
+            ? ev.target.closest('[data-tab]')
+            : null;
+          if (!target) return;
+          const tabId = String(target.getAttribute('data-tab') || '');
+          if (tabId && tabId !== 'studio') {
+            aboutTabActive = false;
+          }
+        }, true);
+      }
+
+      const navEl = prefsEl.querySelector('.rail nav');
+      if (!navEl) return null;
+      let aboutBtn = navEl.querySelector('button[data-dicore-tab="about"]');
+      if (!aboutBtn) {
+        aboutBtn = document.createElement('button');
+        aboutBtn.type = 'button';
+        aboutBtn.setAttribute('data-dicore-tab', 'about');
+        aboutBtn.onclick = () => {
+          aboutTabActive = true;
+          syncAboutNavSelection(prefsEl);
+          renderAboutPaneFull(prefsEl);
+        };
+        navEl.appendChild(aboutBtn);
+      }
+      syncAboutButtonContent(aboutBtn, aboutTabActive);
+      return aboutBtn;
+    }
+
+    function syncAboutButtonContent(aboutBtn, selected) {
+      if (!aboutBtn) return;
+      const curSelected = aboutBtn.classList.contains('selected');
+      const hasIcon = !!aboutBtn.querySelector('.pref-icon');
+      if (hasIcon && curSelected === selected) return;
+      while (aboutBtn.firstChild) aboutBtn.removeChild(aboutBtn.firstChild);
+      aboutBtn.classList.toggle('selected', !!selected);
+      aboutBtn.appendChild(createPrefIconSvg(ICON_INFO_PATH, ''));
+      aboutBtn.appendChild(document.createTextNode('关于'));
+      if (selected) {
+        aboutBtn.appendChild(createPrefIconSvg(ICON_NEXT_PATH, 'dicore-about-arrow'));
+      }
+    }
+
+    function syncAboutNavSelection(prefsEl) {
+      if (!prefsEl) return;
+      const navEl = prefsEl.querySelector('.rail nav');
+      if (navEl) {
+        const origBtns = navEl.querySelectorAll('button[data-tab]');
+        for (let i = 0; i < origBtns.length; i++) {
+          const b = origBtns[i];
+          if (aboutTabActive && b.classList.contains('selected')) {
+            b.classList.remove('selected');
+            const icons = b.querySelectorAll('.pref-icon');
+            if (icons.length > 1) {
+              const tailArrow = icons[icons.length - 1];
+              if (tailArrow && tailArrow.parentNode === b) b.removeChild(tailArrow);
+            }
+          }
+        }
+        const aboutBtn = navEl.querySelector('button[data-dicore-tab="about"]');
+        syncAboutButtonContent(aboutBtn, aboutTabActive);
+      }
+      if (aboutTabActive) {
+        const headingStrong = prefsEl.querySelector('.heading strong');
+        if (headingStrong) headingStrong.textContent = '关于';
+        const saveBtns = prefsEl.querySelectorAll('.heading [id^="btn-save-"]');
+        for (let i = 0; i < saveBtns.length; i++) {
+          saveBtns[i].style.display = 'none';
+        }
+      }
+    }
+
+    function resolveCandidatePackage(otaSnap, wantStd) {
+      const pkgs = (otaSnap && typeof otaSnap.packages === 'object' && otaSnap.packages) ? otaSnap.packages : null;
+      if (pkgs) {
+        const key = wantStd ? 'standardLauncher' : 'bydDirect';
+        if (pkgs[key] && typeof pkgs[key] === 'object') return pkgs[key];
+      }
+      return (otaSnap && typeof otaSnap.selectedPackage === 'object' && otaSnap.selectedPackage)
+        ? otaSnap.selectedPackage
+        : createNullRecord();
+    }
+
+    // 渲染卡片 1：版本与运行底座
+    function populateBaseCard(card1, sysSnap, otaSnap, effPhase) {
+      while (card1.firstChild) card1.removeChild(card1.firstChild);
+      const verName = String(otaSnap.currentVersionName || sysSnap.versionName || '0.2.8-sim');
+      const verCode = Number(otaSnap.currentVersionCode || sysSnap.versionCode || 208);
+      const isDirect = Object_hasOwn(otaSnap, 'bydDirectInstall')
+        ? !!otaSnap.bydDirectInstall
+        : (sysSnap.bydDirectInstall !== false);
+      const uid2000 = !!(otaSnap.uid2000Ready || sysSnap.uid2000Ready || sysSnap.shizukuConnected);
+      const rustOk = sysSnap.rustKernelReady !== false;
+      const isDefHome = !!sysSnap.isDefaultLauncher;
+
+      const head = document.createElement('div');
+      head.className = 'entry-head';
+      head.style.flexWrap = 'wrap';
+      head.appendChild(createCardTitleNode('迪核 CarOS (cc.dicore.caros)'));
+
+      const verPill = document.createElement('span');
+      verPill.id = 'dicore-about-version-badge';
+      verPill.className = 'ota-ver-pill';
+      verPill.textContent = 'v' + verName + ' (Build ' + verCode + ')';
+      head.appendChild(verPill);
+
+      const varPill = document.createElement('span');
+      varPill.id = 'dicore-about-variant-badge';
+      varPill.className = 'ota-var-pill';
+      varPill.textContent = isDirect ? '免拦截车机直装版' : '标准系统桌面版';
+      head.appendChild(varPill);
+
+      const checkBtn = document.createElement('button');
+      checkBtn.id = 'b-ota-check';
+      checkBtn.type = 'button';
+      checkBtn.className = 'btn-primary';
+      const busy = effPhase === 'checking' || effPhase === 'downloading' || effPhase === 'verifying' || effPhase === 'installing';
+      checkBtn.disabled = busy;
+      if (busy) checkBtn.style.opacity = '0.62';
+      checkBtn.textContent = effPhase === 'checking' ? '⏳ 正在检查…' : '🔄 检查更新';
+      checkBtn.onclick = () => triggerManualCheckUpdate();
+      head.appendChild(checkBtn);
+      card1.appendChild(head);
+
+      const privLabel = sysSnap.shizukuConnected
+        ? 'Shizuku (UID 2000 就绪)'
+        : (uid2000 ? '本机 ADB (UID 2000 就绪)' : '普通无特权应用通道');
+      const homeLabel = isDefHome
+        ? (isDirect ? '已激活（无障碍主页键接管）' : '已锁定（系统级 ROLE_HOME）')
+        : '未设为默认桌面';
+
+      const baseLine = document.createElement('div');
+      baseLine.id = 'dicore-about-runtime-line';
+      baseLine.className = 'sub-tip';
+      baseLine.style.cssText = 'padding:9px 12px;border-radius:11px;background:var(--s-field);border:1px solid var(--s-edge);font-size:12.5px;color:var(--s-text);line-height:1.6';
+      baseLine.textContent =
+        'Rust 微内核：' + (rustOk ? '已就绪 (Ed25519 验签 + P 挡安全联锁)' : 'JVM 兼容回退态') +
+        '  ·  特权通道：' + privLabel +
+        '  ·  当前默认桌面：' + homeLabel;
+      card1.appendChild(baseLine);
+    }
+
+    // 渲染卡片 2：主动在线升级状态面板（单卡片内平滑切换 6 种状态）
+    function populateOtaStatusCard(card2, otaSnap, effPhase) {
+      // 下载高频进度分块快速原地更新通道：避免重建 DOM 导致「取消下载」按钮丢失点击事件
+      if (effPhase === 'downloading' && card2.getAttribute('data-ota-phase') === 'downloading') {
+        const fillEl = card2.querySelector('#dicore-ota-prog-fill');
+        const pctEl = card2.querySelector('#dicore-ota-prog-pct');
+        const bytesEl = card2.querySelector('#dicore-ota-prog-bytes');
+        if (fillEl && pctEl && bytesEl) {
+          const pct = Math.max(0, Math.min(100, Number(otaSnap.progressPercent || 0)));
+          fillEl.style.width = pct + '%';
+          pctEl.textContent = pct + '%';
+          bytesEl.textContent = formatMegabytes(otaSnap.downloadedBytes) + ' / ' + formatMegabytes(otaSnap.totalBytes);
+          return;
+        }
+      }
+
+      card2.setAttribute('data-ota-phase', effPhase);
+      while (card2.firstChild) card2.removeChild(card2.firstChild);
+
+      const head = document.createElement('div');
+      head.className = 'entry-head';
+      head.appendChild(createCardTitleNode('主动在线升级 (OTA)'));
+      const modeNote = document.createElement('small');
+      modeNote.textContent = '纯手动主动触发 · 零后台静默联网 · 100% 保留现有配置';
+      head.appendChild(modeNote);
+      card2.appendChild(head);
+
+      const isDirect = otaSnap.bydDirectInstall !== false;
+      const uid2000 = !!otaSnap.uid2000Ready;
+      const canSwitchStd = uid2000 && isDirect;
+      if (!preferStdTouched && Object_hasOwn(otaSnap, 'preferStandardLauncher')) {
+        preferStdDraft = !!otaSnap.preferStandardLauncher;
+      }
+
+      // 状态 ①：待命 / 正在检查 / 已是最新
+      if (effPhase === 'idle' || effPhase === 'checking' || effPhase === 'up_to_date') {
+        const row = document.createElement('div');
+        row.className = 'set-row';
+        row.style.cssText = 'padding:10px 13px;border-radius:13px;background:var(--s-field);border:1px solid var(--s-edge)';
+
+        const leftCol = document.createElement('div');
+        const mainText = document.createElement('div');
+        mainText.style.cssText = 'font-size:13.5px;font-weight:700;color:' + (effPhase === 'up_to_date' ? 'var(--s-positive)' : 'var(--s-text)');
+        if (effPhase === 'checking') {
+          mainText.textContent = '🔄 正在连接升级源并校验 Ed25519 数字签名清单，请稍候…';
+        } else if (effPhase === 'up_to_date') {
+          mainText.textContent = '✅ 当前已是最新版本 v' + String(otaSnap.currentVersionName || '') + '，无需升级';
+        } else {
+          mainText.textContent = '待命就绪：点击「检查更新」主动核验最新签名升级包';
+        }
+        const subText = document.createElement('div');
+        subText.className = 'sub-tip';
+        subText.textContent = '上次检查时间：' + formatTimestampText(otaSnap.lastCheckedAtMs);
+        leftCol.appendChild(mainText);
+        leftCol.appendChild(subText);
+        row.appendChild(leftCol);
+
+        const recheckBtn = document.createElement('button');
+        recheckBtn.id = 'b-ota-recheck';
+        recheckBtn.type = 'button';
+        recheckBtn.className = 'act-btn';
+        recheckBtn.disabled = effPhase === 'checking';
+        recheckBtn.textContent = effPhase === 'checking' ? '检查中…' : '重新检查';
+        recheckBtn.onclick = () => triggerManualCheckUpdate();
+        row.appendChild(recheckBtn);
+        card2.appendChild(row);
+        return;
+      }
+
+      // 状态 ②：发现新版
+      if (effPhase === 'update_available') {
+        const wantStd = canSwitchStd ? !!preferStdDraft : !isDirect;
+        const targetPkg = resolveCandidatePackage(otaSnap, wantStd);
+        const newVerName = String(otaSnap.latestVersionName || '');
+        const newVerCode = Number(otaSnap.latestVersionCode || 0);
+
+        const topBar = document.createElement('div');
+        topBar.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:10px 13px;border-radius:13px;background:var(--s-soft);border:1px solid var(--s-accent);margin-bottom:10px';
+        const verInfo = document.createElement('div');
+        verInfo.style.cssText = 'font-size:14.5px;font-weight:750;color:var(--s-ink)';
+        verInfo.id = 'dicore-ota-new-ver-title';
+        verInfo.textContent = '🎉 发现新版本 v' + newVerName + (newVerCode ? (' (Build ' + newVerCode + ')') : '');
+        const sizeInfo = document.createElement('span');
+        sizeInfo.id = 'dicore-ota-new-pkg-meta';
+        sizeInfo.style.cssText = 'font-size:12.5px;font-weight:650;color:var(--s-text)';
+        sizeInfo.textContent = '包体积：' + formatMegabytes(targetPkg.size) +
+          (otaSnap.publishedAt ? ('  ·  发布于 ' + String(otaSnap.publishedAt)) : '');
+        topBar.appendChild(verInfo);
+        topBar.appendChild(sizeInfo);
+        card2.appendChild(topBar);
+
+        const logsArr = Array_isArray(otaSnap.changelog) ? otaSnap.changelog : [];
+        if (logsArr.length > 0) {
+          const ul = document.createElement('ul');
+          ul.className = 'ota-changelog';
+          for (let i = 0; i < logsArr.length; i++) {
+            const li = document.createElement('li');
+            li.textContent = String(logsArr[i] || '');
+            ul.appendChild(li);
+          }
+          card2.appendChild(ul);
+        }
+
+        const actRow = document.createElement('div');
+        actRow.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding-top:8px;border-top:1px solid var(--s-edge)';
+        if (canSwitchStd) {
+          const chkLabel = document.createElement('label');
+          chkLabel.style.cssText = 'display:inline-flex;align-items:center;gap:8px;font-size:13px;font-weight:650;color:var(--s-text);cursor:pointer;user-select:none';
+          const chk = document.createElement('input');
+          chk.id = 'chk-ota-prefer-std';
+          chk.type = 'checkbox';
+          chk.checked = !!preferStdDraft;
+          chk.style.cssText = 'width:18px;height:18px;accent-color:var(--s-accent);cursor:pointer';
+          chk.onchange = () => {
+            preferStdTouched = true;
+            preferStdDraft = !!chk.checked;
+            const nextPkg = resolveCandidatePackage(otaSnap, preferStdDraft);
+            sizeInfo.textContent = '包体积：' + formatMegabytes(nextPkg.size) +
+              (otaSnap.publishedAt ? ('  ·  发布于 ' + String(otaSnap.publishedAt)) : '');
+          };
+          const lblSpan = document.createElement('span');
+          lblSpan.textContent = '借特权通道切换为标准系统桌面版';
+          chkLabel.appendChild(chk);
+          chkLabel.appendChild(lblSpan);
+          actRow.appendChild(chkLabel);
+        } else {
+          const lockNote = document.createElement('span');
+          lockNote.className = 'sub-tip';
+          lockNote.textContent = isDirect
+            ? '已智能锁定：免拦截车机直装包（覆盖安装零拦截，保留全部配置）'
+            : '已智能锁定：标准系统桌面包（覆盖安装保留系统 HOME 角色与全部配置）';
+          actRow.appendChild(lockNote);
+        }
+
+        const dlBtn = document.createElement('button');
+        dlBtn.id = 'b-ota-download';
+        dlBtn.type = 'button';
+        dlBtn.className = 'btn-primary';
+        dlBtn.textContent = '⬇️ 立即下载更新';
+        dlBtn.onclick = () => triggerManualDownload(otaSnap);
+        actRow.appendChild(dlBtn);
+        card2.appendChild(actRow);
+        return;
+      }
+
+      // 状态 ③：下载与三重校验中
+      if (effPhase === 'downloading' || effPhase === 'verifying') {
+        const pct = effPhase === 'verifying'
+          ? 100
+          : Math.max(0, Math.min(100, Number(otaSnap.progressPercent || 0)));
+        const topLine = document.createElement('div');
+        topLine.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:13.5px;font-weight:700';
+        const statusTitle = document.createElement('span');
+        statusTitle.textContent = effPhase === 'verifying'
+          ? '🔐 正在执行 Ed25519 清单、SHA-256 与同源签名证书三重校验…'
+          : ('⬇️ 正在下载 v' + String(otaSnap.latestVersionName || '') + ' 升级包…');
+        const pctSpan = document.createElement('span');
+        pctSpan.id = 'dicore-ota-prog-pct';
+        pctSpan.style.color = 'var(--s-ink)';
+        pctSpan.textContent = pct + '%';
+        topLine.appendChild(statusTitle);
+        topLine.appendChild(pctSpan);
+        card2.appendChild(topLine);
+
+        const track = document.createElement('div');
+        track.className = 'ota-prog-track';
+        const fill = document.createElement('div');
+        fill.id = 'dicore-ota-prog-fill';
+        fill.className = 'ota-prog-fill';
+        fill.style.width = pct + '%';
+        track.appendChild(fill);
+        card2.appendChild(track);
+
+        const footRow = document.createElement('div');
+        footRow.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:10px';
+        const bytesSpan = document.createElement('span');
+        bytesSpan.id = 'dicore-ota-prog-bytes';
+        bytesSpan.className = 'sub-tip';
+        bytesSpan.textContent = formatMegabytes(otaSnap.downloadedBytes) + ' / ' + formatMegabytes(otaSnap.totalBytes);
+        const cancelBtn = document.createElement('button');
+        cancelBtn.id = 'b-ota-cancel';
+        cancelBtn.type = 'button';
+        cancelBtn.className = 'act-btn';
+        cancelBtn.disabled = effPhase === 'verifying';
+        cancelBtn.textContent = '取消下载';
+        cancelBtn.onclick = () => triggerCancelDownload();
+        footRow.appendChild(bytesSpan);
+        footRow.appendChild(cancelBtn);
+        card2.appendChild(footRow);
+        return;
+      }
+
+      // 状态 ④：行车 D/R/N 挡或车速 > 0 驻车安全联锁保护态
+      if (effPhase === 'waiting_park_gear') {
+        const gateInfo = evaluateEffectiveParkGate(otaSnap);
+        const warnBanner = document.createElement('div');
+        warnBanner.id = 'dicore-ota-park-warn';
+        warnBanner.className = 'ota-banner warn';
+        const warnCol = document.createElement('div');
+        const warnMain = document.createElement('div');
+        warnMain.style.fontWeight = '750';
+        warnMain.textContent = '⚠️ 升级包已校验就绪，行车途中暂缓安装以防中断导航，挂入 P 挡后自动解锁';
+        const warnSub = document.createElement('div');
+        warnSub.className = 'sub-tip';
+        warnSub.textContent = '当前实时挡位：' + gateInfo.gear + ' 挡  ·  实时车速：' + gateInfo.speedKmh.toFixed(1) + ' km/h（挂回 P 挡且车速归零即刻秒级解锁）';
+        warnCol.appendChild(warnMain);
+        warnCol.appendChild(warnSub);
+        warnBanner.appendChild(warnCol);
+        card2.appendChild(warnBanner);
+
+        const btnRow = document.createElement('div');
+        btnRow.style.cssText = 'display:flex;justify-content:flex-end';
+        const lockedBtn = document.createElement('button');
+        lockedBtn.id = 'b-ota-install';
+        lockedBtn.type = 'button';
+        lockedBtn.className = 'btn-primary';
+        lockedBtn.disabled = true;
+        lockedBtn.style.cssText = 'opacity:.46;cursor:not-allowed;pointer-events:none';
+        lockedBtn.textContent = uid2000 ? '⚡ 一键免弹窗静默升级' : '📦 调起系统安装器升级';
+        btnRow.appendChild(lockedBtn);
+        card2.appendChild(btnRow);
+        return;
+      }
+
+      // 状态 ⑤：P 挡驻车安全就绪态 / 正在执行覆盖安装态
+      if (effPhase === 'ready_to_install' || effPhase === 'installing') {
+        const okBanner = document.createElement('div');
+        okBanner.id = 'dicore-ota-park-ready';
+        okBanner.className = 'ota-banner ok';
+        const okCol = document.createElement('div');
+        const okMain = document.createElement('div');
+        okMain.style.fontWeight = '750';
+        okMain.textContent = effPhase === 'installing'
+          ? ('⏳ 正在执行 v' + String(otaSnap.latestVersionName || '') + ' 覆盖升级，安装完成后将自动唤醒回到迪核桌面…')
+          : ('✅ v' + String(otaSnap.latestVersionName || '') + ' 升级包三重安全校验通过（P 挡驻车已确认），覆盖升级将完整保留全部权限与桌面配置');
+        const okSub = document.createElement('div');
+        okSub.className = 'sub-tip';
+        okSub.textContent = uid2000
+          ? '当前特权通道 (UID 2000) 已就绪：点击下方按钮将零弹窗静默完成覆盖升级并自动重返桌面'
+          : '当前为普通无特权模式：点击下方按钮调起系统安装器确认升级，完成后将自动重返桌面';
+        okCol.appendChild(okMain);
+        okCol.appendChild(okSub);
+        okBanner.appendChild(okCol);
+        card2.appendChild(okBanner);
+
+        const btnRow = document.createElement('div');
+        btnRow.style.cssText = 'display:flex;justify-content:flex-end';
+        const installBtn = document.createElement('button');
+        installBtn.id = 'b-ota-install';
+        installBtn.type = 'button';
+        installBtn.className = 'btn-primary';
+        installBtn.disabled = effPhase === 'installing';
+        if (effPhase === 'installing') installBtn.style.opacity = '0.65';
+        installBtn.textContent = effPhase === 'installing'
+          ? '⏳ 正在覆盖升级…'
+          : (uid2000 ? '⚡ 一键免弹窗静默升级' : '📦 调起系统安装器升级');
+        installBtn.onclick = () => triggerInstallNow();
+        btnRow.appendChild(installBtn);
+        card2.appendChild(btnRow);
+        return;
+      }
+
+      // 状态 ⑥：异常 / 离线态（清晰展示签名/降级/证书/网络错误原因 + 重试 + 手机扫码快传升级）
+      const errBanner = document.createElement('div');
+      errBanner.id = 'dicore-ota-error-banner';
+      errBanner.className = 'ota-banner err';
+      const errCol = document.createElement('div');
+      const errTitle = document.createElement('div');
+      errTitle.style.cssText = 'font-weight:750;color:var(--s-danger)';
+      errTitle.textContent = '❌ 在线升级检查或校验未通过';
+      const errReason = document.createElement('div');
+      errReason.id = 'dicore-ota-error-reason';
+      errReason.style.cssText = 'margin-top:3px;font-size:12.5px;word-break:break-word';
+      errReason.textContent = String(otaSnap.error || '网络连接异常或升级清单不可用，请稍后重试或改用手机扫码局域网快传升级');
+      errCol.appendChild(errTitle);
+      errCol.appendChild(errReason);
+      errBanner.appendChild(errCol);
+      card2.appendChild(errBanner);
+
+      const errBtns = document.createElement('div');
+      errBtns.style.cssText = 'display:flex;align-items:center;justify-content:flex-end;gap:10px;flex-wrap:wrap';
+      const retryBtn = document.createElement('button');
+      retryBtn.id = 'b-ota-retry';
+      retryBtn.type = 'button';
+      retryBtn.className = 'act-btn primary';
+      retryBtn.textContent = '重试';
+      retryBtn.onclick = () => {
+        const hasPartialDl = otaSnap.hasUpdate === true &&
+          Number(otaSnap.downloadedBytes || 0) > 0 &&
+          Number(otaSnap.downloadedBytes || 0) < Number(otaSnap.totalBytes || 0);
+        if (hasPartialDl) {
+          triggerManualDownload(otaSnap);
+        } else {
+          triggerManualCheckUpdate();
+        }
+      };
+      errBtns.appendChild(retryBtn);
+
+      if (typeof native.lanCompanionControlFor === 'function') {
+        const lanFallbackBtn = document.createElement('button');
+        lanFallbackBtn.id = 'b-ota-lan-fallback';
+        lanFallbackBtn.type = 'button';
+        lanFallbackBtn.className = 'btn-primary';
+        lanFallbackBtn.textContent = '📱 手机扫码快传升级';
+        lanFallbackBtn.onclick = () => openLanCompanionModal(root, contextToken);
+        errBtns.appendChild(lanFallbackBtn);
+      }
+      card2.appendChild(errBtns);
+    }
+
+    // 渲染卡片 3：本版更新记录 & 默认折叠的高级升级源配置
+    function populateNotesAndSourceCard(card3, otaSnap) {
+      while (card3.firstChild) card3.removeChild(card3.firstChild);
+      card3.appendChild(createCardTitleNode('本版更新记录与升级源'));
+
+      const notesList = document.createElement('ul');
+      notesList.className = 'ota-changelog';
+      const highlights = [
+        '新增设置页左侧栏「关于」页面与 100% 纯手动主动在线升级（OTA）闭环，零后台自动联网零红点打扰',
+        '新增独立 Rust dicore-ota 微内核模块：Ed25519 数字签名清单核验、防降级保护与行车 P 挡驻车安全联锁',
+        '支持受控 HTTPS Range 断点续传、同源签名证书 SHA-256 指纹核验、免拦截直装 / UID 2000 静默升级双通道与升级后自动唤醒桌面'
+      ];
+      for (let i = 0; i < highlights.length; i++) {
+        const li = document.createElement('li');
+        li.textContent = highlights[i];
+        notesList.appendChild(li);
+      }
+      card3.appendChild(notesList);
+
+      const details = document.createElement('details');
+      details.id = 'dicore-ota-adv-details';
+      details.className = 'ota-adv';
+      details.open = !!advancedExpanded;
+      details.ontoggle = () => {
+        advancedExpanded = !!details.open;
+      };
+      const summary = document.createElement('summary');
+      summary.textContent = '⚙️ 高级：自定义升级清单地址 (latest.json)';
+      details.appendChild(summary);
+
+      const advBody = document.createElement('div');
+      advBody.style.marginTop = '9px';
+      const defaultUrlStr = String(
+        otaSnap.defaultManifestUrl ||
+        'https://github.com/moco-zero/dicore-os/releases/latest/download/latest.json'
+      );
+      const savedCustomUrl = String(otaSnap.customManifestUrl || '');
+      const advTip = document.createElement('div');
+      advTip.className = 'sub-tip';
+      advTip.style.marginBottom = '7px';
+      advTip.textContent = '默认官方源：' + defaultUrlStr + '（仅支持 https:// 加密地址，切换镜像源仍强制执行内置 Ed25519 公钥验签）';
+      advBody.appendChild(advTip);
+
+      const urlRow = document.createElement('div');
+      urlRow.style.cssText = 'display:flex;align-items:center;gap:8px;flex-wrap:wrap';
+      const urlInput = document.createElement('input');
+      urlInput.id = 'f-ota-custom-url';
+      urlInput.type = 'url';
+      urlInput.className = 'set-input en-input';
+      urlInput.setAttribute('inputmode', 'url');
+      urlInput.setAttribute('lang', 'en');
+      urlInput.setAttribute('spellcheck', 'false');
+      urlInput.setAttribute('autocomplete', 'off');
+      urlInput.style.cssText = 'flex:1;min-width:240px';
+      urlInput.placeholder = defaultUrlStr;
+      urlInput.value = customUrlDraft !== null ? customUrlDraft : savedCustomUrl;
+      urlInput.oninput = () => {
+        customUrlDraft = urlInput.value;
+      };
+
+      const saveUrlBtn = document.createElement('button');
+      saveUrlBtn.id = 'b-ota-save-url';
+      saveUrlBtn.type = 'button';
+      saveUrlBtn.className = 'act-btn primary';
+      saveUrlBtn.textContent = '保存地址';
+      saveUrlBtn.onclick = () => {
+        if (typeof native.otaSetCustomUrlFor !== 'function') return;
+        const val = String_trim(String(urlInput.value || ''));
+        const r = safeJsonParse(native.otaSetCustomUrlFor(contextToken, val), defineFrozenRecord({ ok: false }));
+        if (isResultOk(r)) {
+          customUrlDraft = val;
+          urlInput.value = val;
+          showToast(val ? '已保存自定义升级清单地址' : '已恢复官方默认升级源');
+        } else {
+          showToast((r && r.error) || '升级清单地址格式不合法');
+        }
+      };
+
+      const resetUrlBtn = document.createElement('button');
+      resetUrlBtn.id = 'b-ota-reset-url';
+      resetUrlBtn.type = 'button';
+      resetUrlBtn.className = 'act-btn';
+      resetUrlBtn.textContent = '恢复默认源';
+      resetUrlBtn.onclick = () => {
+        if (typeof native.otaSetCustomUrlFor !== 'function') return;
+        const r = safeJsonParse(native.otaSetCustomUrlFor(contextToken, ''), defineFrozenRecord({ ok: false }));
+        if (isResultOk(r)) {
+          customUrlDraft = '';
+          urlInput.value = '';
+          showToast('已恢复官方默认升级源');
+        } else {
+          showToast((r && r.error) || '恢复默认源失败');
+        }
+      };
+
+      urlRow.appendChild(urlInput);
+      urlRow.appendChild(saveUrlBtn);
+      urlRow.appendChild(resetUrlBtn);
+      advBody.appendChild(urlRow);
+      details.appendChild(advBody);
+      card3.appendChild(details);
+    }
+
+    function renderAboutPaneFull(prefsEl) {
+      if (!prefsEl) return;
+      const pane = prefsEl.querySelector('.pane');
+      if (!pane) return;
+      pane.setAttribute('data-page', 'about');
+      while (pane.firstChild) pane.removeChild(pane.firstChild);
+
+      const sysSnap = readSystemSnap();
+      const otaSnap = readOtaStatusSnap();
+      const effPhase = resolveEffectivePhase(otaSnap);
+
+      const card1 = document.createElement('div');
+      card1.id = 'dicore-about-base-card';
+      card1.className = 'set-card';
+      populateBaseCard(card1, sysSnap, otaSnap, effPhase);
+
+      const card2 = document.createElement('div');
+      card2.id = 'dicore-about-ota-card';
+      card2.className = 'set-card';
+      populateOtaStatusCard(card2, otaSnap, effPhase);
+
+      const card3 = document.createElement('div');
+      card3.id = 'dicore-about-notes-card';
+      card3.className = 'set-card';
+      populateNotesAndSourceCard(card3, otaSnap);
+
+      pane.appendChild(card1);
+      pane.appendChild(card2);
+      pane.appendChild(card3);
+      pane.scrollTop = 0;
+    }
+
+    // 仅刷新卡片 1 与卡片 2（保持卡片 3 折叠框与输入框焦点不受高频进度或车况更新打断）
+    function refreshAboutView(rebuildAll) {
+      if (!aboutTabActive) return;
+      const prefsEl = root.querySelector('.prefs');
+      if (!prefsEl) return;
+      syncAboutNavSelection(prefsEl);
+      const pane = prefsEl.querySelector('.pane');
+      if (!pane) return;
+      const card1 = pane.querySelector('#dicore-about-base-card');
+      const card2 = pane.querySelector('#dicore-about-ota-card');
+      const card3 = pane.querySelector('#dicore-about-notes-card');
+      if (rebuildAll || pane.getAttribute('data-page') !== 'about' || !card1 || !card2 || !card3) {
+        renderAboutPaneFull(prefsEl);
+        return;
+      }
+      const sysSnap = readSystemSnap();
+      const otaSnap = readOtaStatusSnap();
+      const effPhase = resolveEffectivePhase(otaSnap);
+      populateBaseCard(card1, sysSnap, otaSnap, effPhase);
+      populateOtaStatusCard(card2, otaSnap, effPhase);
+    }
+
+    function syncOnDomMutation() {
+      const prefsEl = root.querySelector('.prefs');
+      if (!prefsEl) {
+        aboutTabActive = false;
+        customUrlDraft = null;
+        return;
+      }
+      ensureCompactRailAndAboutButton(prefsEl);
+      if (aboutTabActive) {
+        syncAboutNavSelection(prefsEl);
+        const pane = prefsEl.querySelector('.pane');
+        if (pane && pane.getAttribute('data-page') !== 'about') {
+          renderAboutPaneFull(prefsEl);
+        }
+      }
+    }
+
+    const offOtaState = onInternal('ota.state', (payload) => {
+      if (!aboutTabActive) return;
+      const prefsEl = root.querySelector('.prefs');
+      if (!prefsEl) return;
+      const pane = prefsEl.querySelector('.pane');
+      const card1 = pane && pane.querySelector('#dicore-about-base-card');
+      const card2 = pane && pane.querySelector('#dicore-about-ota-card');
+      if (!pane || pane.getAttribute('data-page') !== 'about' || !card1 || !card2) {
+        renderAboutPaneFull(prefsEl);
+        return;
+      }
+      const otaSnap = (payload && typeof payload === 'object' && Object_hasOwn(payload, 'phase'))
+        ? payload
+        : readOtaStatusSnap();
+      const effPhase = resolveEffectivePhase(otaSnap);
+      // 下载分块高频回调期间跳过 getSystemStatusFor 同步 JNI，仅在状态跃迁时刷新卡片 1
+      if (effPhase !== 'downloading' || card2.getAttribute('data-ota-phase') !== 'downloading') {
+        populateBaseCard(card1, readSystemSnap(), otaSnap, effPhase);
+      }
+      populateOtaStatusCard(card2, otaSnap, effPhase);
+    });
+
+    const offTelemetry = onInternal('car.telemetry', (telData) => {
+      if (telData && typeof telData === 'object') {
+        liveTelemetrySnap = telData;
+      }
+      if (!aboutTabActive) return;
+      const prefsEl = root.querySelector('.prefs');
+      const card2 = prefsEl && prefsEl.querySelector('#dicore-about-ota-card');
+      if (!card2) return;
+      const curPhaseAttr = String(card2.getAttribute('data-ota-phase') || '');
+      if (curPhaseAttr === 'waiting_park_gear' || curPhaseAttr === 'ready_to_install') {
+        const otaSnap = readOtaStatusSnap();
+        const effPhase = resolveEffectivePhase(otaSnap);
+        populateOtaStatusCard(card2, otaSnap, effPhase);
+      }
+    });
+
+    const offResumed = onInternal('host.resumed', () => {
+      if (aboutTabActive) {
+        setTimeout_fn(() => refreshAboutView(false), 30);
+      }
+    });
+
+    const handleOpenSettings = (data) => {
+      const targetTab = (data && typeof data === 'object' && Object_hasOwn(data, 'tab'))
+        ? String(data.tab || '')
+        : '';
+      if (targetTab === 'about') {
+        aboutTabActive = true;
+        setTimeout_fn(() => syncOnDomMutation(), 0);
+      } else if (targetTab) {
+        aboutTabActive = false;
+      }
+    };
+    const offOpen1 = onInternal('settings.open', handleOpenSettings);
+    const offOpen2 = onInternal('ui.openSettings', handleOpenSettings);
+    const offOpen3 = onInternal('host.settings.open', handleOpenSettings);
+
+    return {
+      sync: syncOnDomMutation,
+      dispose: () => {
+        offOtaState();
+        offTelemetry();
+        offResumed();
+        offOpen1();
+        offOpen2();
+        offOpen3();
+      }
+    };
+  }
+
   function mountMapSettings(root, contextToken) {
     if (!native || !root || !contextToken) return;
+    const aboutController = mountAboutAndOtaTab(root, contextToken);
     const sync = () => {
+      if (aboutController && typeof aboutController.sync === 'function') {
+        aboutController.sync();
+      }
       mountHealthWizardInBasicCard(root, contextToken);
       mountLauncherModeStatusCapsule(root, contextToken);
       mountDetectedMapsInBasicCard(root, contextToken);
@@ -2959,6 +3850,9 @@
     sync();
     return () => {
       observer.disconnect();
+      if (aboutController && typeof aboutController.dispose === 'function') {
+        aboutController.dispose();
+      }
       closePipMapPickerModal();
       const lanModal = document.getElementById('dicore-lan-modal');
       if (lanModal && lanModal.parentNode) lanModal.parentNode.removeChild(lanModal);
