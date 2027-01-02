@@ -14,10 +14,12 @@ use crate::kv_flusher::{KvWriteBehindFlusher, DEFAULT_KV_DEBOUNCE_MS};
 const BUILTIN_KV_DEFAULTS: &[(&str, &str)] = &[
     ("theme.slot", "5"),
     ("ui.force_land", "true"),
+    ("ui.auto_rotate_portrait_apps", "false"),
     ("ui.virtual_navbar", "1"),
     ("ui.anim_on", "true"),
     ("ui.light_delay", "true"),
     ("ui.compact_controls", "false"),
+    ("overlay.global_capsule", "true"),
     ("launcher.boot", "false"),
     ("nav.auto_pip", "true"),
     ("music.auto_resume_boot", "false"),

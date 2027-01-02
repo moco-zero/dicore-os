@@ -227,6 +227,7 @@ class MediaNotificationService : NotificationListenerService() {
             }
             RustCoreBridge.executePluginCommand(envelope.toString())
             MainActivity.dispatchGlobalEvent("music.state", latestMusicState)
+            cc.dicore.caros.overlay.GlobalBarService.notifyContentUpdatedIfShowing()
             return true
         }
     }

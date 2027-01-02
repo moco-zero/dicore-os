@@ -189,6 +189,8 @@ internal object BridgeAccessGuard {
         RustCoreBridge.setKv(key, rawValue.orEmpty())
         if (key == "ui.force_land") {
             emitter.performSystemNav("orientation")
+        } else if (key == "overlay.global_capsule") {
+            emitter.performSystemNav("sync_capsule")
         }
         return JSONObject().put("ok", true).put("key", key).toString()
     }

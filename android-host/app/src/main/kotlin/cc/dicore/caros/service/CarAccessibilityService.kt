@@ -17,6 +17,7 @@ import android.view.accessibility.AccessibilityEvent
 import cc.dicore.caros.BuildConfig
 import cc.dicore.caros.MainActivity
 import cc.dicore.caros.ffi.RustCoreBridge
+import cc.dicore.caros.hardware.ScreenRotationCoordinator
 import org.json.JSONObject
 import java.io.File
 import java.util.Locale
@@ -228,11 +229,12 @@ class CarAccessibilityService : AccessibilityService() {
             allowOemHomeUntilMs = 0L
         }
         lastWindowPkg = pkg
+        ScreenRotationCoordinator.onForegroundWindowChanged(this, pkg, cls)
     }
 
     override fun onInterrupt() {}
 
-    override fun onKeyEvent(event: KeyEvent?): Boolean {
+    public override fun onKeyEvent(event: KeyEvent?): Boolean {
         val ke = event ?: return false
         val code = ke.keyCode
 
@@ -419,6 +421,11 @@ class CarAccessibilityService : AccessibilityService() {
         if (boundAct == "go_home") {
             launchMainActivityFromService(fromHomeIntercept = true)
             MainActivity.dispatchGlobalEvent("nav.home", "{}")
+            handledNative = true
+        } else if (boundAct == "rotate_screen" ||
+            (slot == "Rotate" && !isLong && (boundAct.isEmpty() || boundAct == "none"))
+        ) {
+            ScreenRotationCoordinator.toggleScreenRotation(this)
             handledNative = true
         }
         if (slot == "Voice" && !isLong) {

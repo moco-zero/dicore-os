@@ -281,7 +281,7 @@ object RustCoreBridge {
     fun resolveSteeringKey(keyCode: Int, gesture: String = "single"): String = if (isNativeLoaded) {
         nativeResolveSteeringKey(keyCode, gesture)
     } else {
-        """{"matched":false}"""
+        JvmFallbackState.resolveSteeringKey(keyCode, gesture)
     }
 
     // ==================== 插件生命周期、7 域权限矩阵与诊断缓冲区 ====================

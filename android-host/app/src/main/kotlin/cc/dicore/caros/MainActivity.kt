@@ -21,6 +21,8 @@ import cc.dicore.caros.ffi.TelemetryPollDelta
 import cc.dicore.caros.hardware.BridgeOperatingMode
 import cc.dicore.caros.hardware.BydRawBridge
 import cc.dicore.caros.hardware.RealCarPollCadenceController
+import cc.dicore.caros.hardware.ScreenRotationCoordinator
+import cc.dicore.caros.overlay.GlobalBarService
 import cc.dicore.caros.pip.MapDayNightSyncHelper
 import cc.dicore.caros.pip.PipDisplayHost
 import cc.dicore.caros.service.CarAccessibilityService
@@ -354,6 +356,8 @@ class MainActivity : Activity(), HostEventEmitter {
         super.onResume()
         activeRef = WeakReference(this)
         currentlyResumed = true
+        GlobalBarService.syncWithHostVisibility(applicationContext, hostInForeground = true)
+        ScreenRotationCoordinator.onHostResumed(this)
         restoreFastRealCarPollingOnWakeup()
         CarAccessibilityService.notifyHostResumed(packageName)
         if (::layer0PipHost.isInitialized) {
@@ -398,6 +402,7 @@ class MainActivity : Activity(), HostEventEmitter {
         RustCoreBridge.setTelemetryActive(false)
         // 切入后台或车机 STR 熄火待机前立即同步刷盘所有待防抖落盘的 KV 键值，确保零丢数据
         runCatching { RustCoreBridge.flushStorage() }
+        GlobalBarService.syncWithHostVisibility(applicationContext, hostInForeground = false)
         super.onStop()
     }
 
@@ -541,6 +546,12 @@ class MainActivity : Activity(), HostEventEmitter {
                 "back" -> dispatchEventToJs("nav.back", "{}")
                 "home" -> dispatchEventToJs("nav.home", "{}")
                 "orientation" -> applyConfiguredOrientation()
+                "rotate_screen", "toggle_rotation" -> {
+                    ScreenRotationCoordinator.toggleScreenRotation(this)
+                }
+                "sync_capsule" -> {
+                    GlobalBarService.syncWithHostVisibility(applicationContext, hostInForeground = currentlyResumed)
+                }
                 "recent", "recents" -> {
                     if (!CarAccessibilityService.performRecents()) {
                         showToast("请先开启「迪核无障碍服务」以呼出系统最近任务")

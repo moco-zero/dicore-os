@@ -114,8 +114,10 @@ internal object JvmFallbackState {
         kvMap.clear()
         kvMap["theme.slot"] = "5"
         kvMap["ui.force_land"] = "true"
+        kvMap["ui.auto_rotate_portrait_apps"] = "false"
         kvMap["ui.virtual_navbar"] = "1"
         kvMap["ui.anim_on"] = "true"
+        kvMap["overlay.global_capsule"] = "true"
         kvMap["nav.auto_pip"] = "true"
         kvMap["music.auto_resume_boot"] = "false"
         kvMap["car.energy_type"] = "hev"
@@ -1337,6 +1339,47 @@ internal object JvmFallbackState {
             .put("permission", normPerm)
             .put("mode", normMode)
             .put("granted", isDomainGrantedInternal(target, normPerm))
+            .toString()
+    }
+
+    /** JVM 无头单测离线版方控按键槽位与绑定动作解析（1:1 对齐 `dicore-auto/src/steering_keys.rs`）。 */
+    @Synchronized
+    fun resolveSteeringKey(keyCode: Int, gesture: String): String {
+        if (keyCode in setOf(291, 292, 288, 26, 24, 25, 4, 3)) {
+            return """{"matched":false}"""
+        }
+        val customVoice = configObj.optInt("voice_keycode", 304)
+        val customPhone = configObj.optInt("phone_keycode", 0)
+        val (slot, dedicatedLong) = when {
+            customVoice > 0 && keyCode == customVoice -> "Voice" to false
+            customPhone > 0 && keyCode == customPhone -> "Phone" to false
+            keyCode == 306 -> "Rotate" to true
+            keyCode == 303 -> "Pre" to true
+            keyCode == 302 -> "Next" to true
+            keyCode == 312 -> "Voice" to true
+            keyCode == 301 -> "Blank" to true
+            keyCode == 503 -> "Rm" to true
+            keyCode == 305 -> "Rotate" to false
+            keyCode == 289 -> "Mode" to false
+            keyCode == 88 -> "Pre" to false
+            keyCode == 87 -> "Next" to false
+            keyCode in setOf(304, 231, 290) -> "Voice" to false
+            keyCode in setOf(311, 313, 5) -> "Phone" to false
+            keyCode in setOf(294, 300) -> "Blank" to false
+            keyCode in setOf(317, 293, 164, 85) -> "Center" to false
+            keyCode in setOf(351, 502) -> "Rm" to false
+            else -> return """{"matched":false}"""
+        }
+        val g = gesture.trim().takeIf { it in setOf("single", "double", "long") } ?: "single"
+        val bindingsRaw = getKv("keys.bindings", "{}")
+        val boundAct = runCatching {
+            JSONObject(bindingsRaw).optString("$g$slot", "").trim().takeIf { it.isNotEmpty() && it != "none" }
+        }.getOrNull().orEmpty()
+        return JSONObject()
+            .put("matched", true)
+            .put("slot", slot)
+            .put("dedicatedLongPress", dedicatedLong)
+            .put("boundAction", boundAct)
             .toString()
     }
 }

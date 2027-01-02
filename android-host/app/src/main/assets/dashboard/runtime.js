@@ -2243,11 +2243,67 @@
     }
   }
 
+  function mountCapsuleAndRotationSettings(root, contextToken) {
+    if (!root || !contextToken || !native) return;
+    // A. 在「基础设置 → 桌面与导航」卡片挂载跨应用全局悬浮返回胶囊开关
+    if (!root.querySelector('#f-global-capsule')) {
+      const autoPip = root.querySelector('#f-autopip');
+      const anchor = autoPip && (autoPip.closest('.paired') || autoPip.closest('.set-row'));
+      if (anchor) {
+        const capRow = createKvCheckboxRow(
+          'f-global-capsule',
+          '跨应用全局悬浮返回胶囊',
+          '切入高德/汽水/360后台时贴边展示车速与歌词胶囊，单击0延迟回桌面，双击播暂停',
+          contextToken,
+          'overlay.global_capsule',
+          true
+        );
+        anchor.insertAdjacentElement('afterend', capRow);
+      }
+    }
+    // B. 在「基础设置 → 外观与交互」卡片挂载 15.6 寸旋转屏竖屏应用智能联动开关与一键旋转按钮
+    if (!root.querySelector('#f-autorotate-portrait')) {
+      const forceLandInput = root.querySelector('#f-land');
+      const landAnchor = forceLandInput && (forceLandInput.closest('.paired') || forceLandInput.closest('.set-row'));
+      if (landAnchor) {
+        const rotRow = createKvCheckboxRow(
+          'f-autorotate-portrait',
+          '15.6 寸旋转屏竖屏应用智能联动',
+          '进入竖屏第三方应用自动切竖屏，回到迪核桌面自动回正横屏（方控旋转键默认一键翻转）',
+          contextToken,
+          'ui.auto_rotate_portrait_apps',
+          false
+        );
+        const btnRow = document.createElement('div');
+        btnRow.className = 'set-row';
+        btnRow.style.borderTop = '1px solid var(--s-edge)';
+        const btnTitle = document.createElement('span');
+        btnTitle.textContent = '15.6 寸电动旋转屏手动控制';
+        const rotBtn = document.createElement('button');
+        rotBtn.id = 'b-rotate-screen-now';
+        rotBtn.type = 'button';
+        rotBtn.className = 'act-btn';
+        rotBtn.textContent = '立即横竖屏旋转';
+        rotBtn.onclick = () => {
+          if (typeof native.performSystemNavFor === 'function') {
+            native.performSystemNavFor(contextToken, 'rotate_screen');
+            showToast('已发送屏幕横竖旋转指令');
+          }
+        };
+        btnRow.appendChild(btnTitle);
+        btnRow.appendChild(rotBtn);
+        landAnchor.insertAdjacentElement('afterend', btnRow);
+        landAnchor.insertAdjacentElement('afterend', rotRow);
+      }
+    }
+  }
+
   function mountMapSettings(root, contextToken) {
     if (!native || !root || !contextToken) return;
     const sync = () => {
       mountHealthWizardInBasicCard(root, contextToken);
       mountMusicAutoResumeSetting(root, contextToken);
+      mountCapsuleAndRotationSettings(root, contextToken);
       if (typeof native.configureMapLinkFor === 'function' && !root.querySelector('#b-map-link')) {
         const toggle = root.querySelector('#f-autopip');
         const anchor = toggle && (toggle.closest('.paired') || toggle.closest('.set-row'));
