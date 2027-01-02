@@ -30,14 +30,20 @@
     *;
 }
 
-# 保留桌面双层宿主 Activity、ADB 仿真广播接收器、快传安全安装源与后台辅助服务
--keep class cc.dicore.caros.MainActivity
--keep class cc.dicore.caros.debug.SimDebugReceiver
--keep class cc.dicore.caros.lan.ApkInstallFileProvider
--keep class cc.dicore.caros.service.BootReceiver
--keep class cc.dicore.caros.overlay.GlobalBarService
--keep class cc.dicore.caros.service.CarAccessibilityService
--keep class cc.dicore.caros.service.MediaNotificationService
+# 显式保留全部 Android 四大组件派生类的 public 无参构造器（防止 R8 fullMode 裁剪 <init>()V 导致 InstantiationException）
+-keep public class * extends android.app.Activity { public <init>(); }
+-keep public class * extends android.app.Service { public <init>(); }
+-keep public class * extends android.content.BroadcastReceiver { public <init>(); }
+-keep public class * extends android.content.ContentProvider { public <init>(); }
+
+# 保留桌面双层宿主 Activity、ADB 仿真广播接收器、快传安全安装源与后台辅助服务及其 public 无参构造器
+-keep class cc.dicore.caros.MainActivity { public <init>(); }
+-keep class cc.dicore.caros.debug.SimDebugReceiver { public <init>(); }
+-keep class cc.dicore.caros.lan.ApkInstallFileProvider { public <init>(); }
+-keep class cc.dicore.caros.service.BootReceiver { public <init>(); }
+-keep class cc.dicore.caros.overlay.GlobalBarService { public <init>(); }
+-keep class cc.dicore.caros.service.CarAccessibilityService { public <init>(); }
+-keep class cc.dicore.caros.service.MediaNotificationService { public <init>(); }
 
 # 保留 Shizuku 13.x Binder 客户端 Provider 与 IShizukuService / IRemoteProcess AIDL 跨进程接口
 -keep class rikka.shizuku.** { *; }

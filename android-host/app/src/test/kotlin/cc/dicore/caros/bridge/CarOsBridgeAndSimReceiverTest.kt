@@ -1,5 +1,9 @@
 package cc.dicore.caros.bridge
 
+import android.app.Activity
+import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.ContentProvider
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
@@ -21,7 +25,11 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
+import java.io.File
+import java.lang.reflect.Modifier
+import javax.xml.parsers.DocumentBuilderFactory
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -477,5 +485,104 @@ class CarOsBridgeAndSimReceiverTest {
         } finally {
             bridge.shutdown()
         }
+    }
+
+    @Test
+    fun testAllManifestComponentsExposePublicZeroArgConstructorAndReflectiveNewInstance() {
+        val context: Context = RuntimeEnvironment.getApplication()
+        RustCoreBridge.initKernel(useMockSource = true, filesDir = context.filesDir.absolutePath)
+
+        // 1. 显式断言 SimDebugReceiver 具备 Java public 无参构造器 <init>()V 且可直接由系统反射实例化并处理广播
+        val simZeroCtor = SimDebugReceiver::class.java.getDeclaredConstructor()
+        assertTrue(
+            "SimDebugReceiver 无参构造器必须为 Java public 以供 ActivityManagerService 反射实例化",
+            Modifier.isPublic(simZeroCtor.modifiers)
+        )
+        val defaultSimReceiver = simZeroCtor.newInstance()
+        assertNotNull(defaultSimReceiver)
+        RustCoreBridge.simApplyCommand("reset", "", "")
+        defaultSimReceiver.onReceive(
+            context,
+            Intent(SimDebugReceiver.ACTION_DICORE_SIM_STATE).putExtra("state", """{"speed":66,"gear":"D"}""")
+        )
+        assertEquals(66, JSONObject(RustCoreBridge.getBydTelemetry()).optInt("speed"))
+        RustCoreBridge.simApplyCommand("reset", "", "")
+
+        // 2. 枚举核心清单声明的全部四大组件类，并同步解析 AndroidManifest.xml 交叉校验无任何遗漏
+        val expectedComponentBases: Map<String, Class<*>> = linkedMapOf(
+            "cc.dicore.caros.MainActivity" to Activity::class.java,
+            "cc.dicore.caros.service.BootReceiver" to BroadcastReceiver::class.java,
+            "cc.dicore.caros.debug.SimDebugReceiver" to BroadcastReceiver::class.java,
+            "cc.dicore.caros.overlay.GlobalBarService" to Service::class.java,
+            "cc.dicore.caros.service.CarAccessibilityService" to Service::class.java,
+            "cc.dicore.caros.service.MediaNotificationService" to Service::class.java,
+            "cc.dicore.caros.lan.ApkInstallFileProvider" to ContentProvider::class.java,
+            "rikka.shizuku.ShizukuProvider" to ContentProvider::class.java
+        )
+
+        val parsedManifestComponents = parseManifestComponentClasses(context.packageName)
+        assertTrue("必须从 AndroidManifest.xml 解析出至少 8 个四大组件声明", parsedManifestComponents.size >= 8)
+        for ((tag, fqcn) in parsedManifestComponents) {
+            assertTrue(
+                "AndroidManifest.xml 中新声明的 <$tag> 组件 $fqcn 必须纳入无参构造器回归清单",
+                expectedComponentBases.containsKey(fqcn)
+            )
+        }
+
+        // 3. 逐一模拟 Android AppComponentFactory 执行 Class.forName(fqcn).getDeclaredConstructor().newInstance()
+        for ((fqcn, expectedBase) in expectedComponentBases) {
+            val clazz = Class.forName(fqcn)
+            assertTrue("Manifest 组件类 $fqcn 必须声明为 public", Modifier.isPublic(clazz.modifiers))
+            assertFalse("Manifest 组件类 $fqcn 不得为 abstract", Modifier.isAbstract(clazz.modifiers))
+            assertTrue("Manifest 组件类 $fqcn 必须继承自 ${expectedBase.name}", expectedBase.isAssignableFrom(clazz))
+
+            val publicZeroArgCtor = clazz.getConstructor()
+            val declaredZeroArgCtor = clazz.getDeclaredConstructor()
+            assertTrue("Manifest 组件 $fqcn 的无参构造器必须为 public", Modifier.isPublic(declaredZeroArgCtor.modifiers))
+            val instance = declaredZeroArgCtor.newInstance()
+            assertNotNull("Manifest 组件 $fqcn 无参反射实例化结果不得为空", instance)
+            assertNotNull(publicZeroArgCtor.newInstance())
+        }
+    }
+
+    /** 解析主清单与 standardLauncher 叠加清单中的全部 activity/service/receiver/provider 组件类名。 */
+    private fun parseManifestComponentClasses(packageName: String): List<Pair<String, String>> {
+        val cwd = File(System.getProperty("user.dir") ?: ".")
+        val bases = listOfNotNull(cwd, cwd.parentFile, cwd.parentFile?.parentFile)
+        val relCandidates = listOf(
+            "src/main/AndroidManifest.xml",
+            "app/src/main/AndroidManifest.xml",
+            "android-host/app/src/main/AndroidManifest.xml",
+            "src/standardLauncher/AndroidManifest.xml",
+            "app/src/standardLauncher/AndroidManifest.xml",
+            "android-host/app/src/standardLauncher/AndroidManifest.xml"
+        )
+        val manifestFiles = relCandidates.mapNotNull { rel ->
+            bases.map { File(it, rel) }.firstOrNull { it.isFile }
+        }.distinctBy { it.canonicalPath }
+
+        val androidNs = "http://schemas.android.com/apk/res/android"
+        val factory = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
+        val discovered = LinkedHashSet<Pair<String, String>>()
+        for (mf in manifestFiles) {
+            val doc = factory.newDocumentBuilder().parse(mf)
+            for (tag in listOf("activity", "service", "receiver", "provider")) {
+                val nodes = doc.getElementsByTagName(tag)
+                for (i in 0 until nodes.length) {
+                    val elem = nodes.item(i) as? org.w3c.dom.Element ?: continue
+                    val rawName = elem.getAttributeNS(androidNs, "name")
+                        .ifBlank { elem.getAttribute("android:name") }
+                        .trim()
+                    if (rawName.isEmpty()) continue
+                    val fqcn = when {
+                        rawName.startsWith(".") -> "$packageName$rawName"
+                        "." !in rawName -> "$packageName.$rawName"
+                        else -> rawName
+                    }
+                    discovered.add(tag to fqcn)
+                }
+            }
+        }
+        return discovered.toList()
     }
 }

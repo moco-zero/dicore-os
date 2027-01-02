@@ -3,7 +3,7 @@
 """
 DiCore v0.2.6 双 Flavor L4 APK 产物静态合规审计与 SHA-256 清单生成脚本。
 
-在 GitHub Actions 组装完成双版本 Release 签名 APK 后强制执行六大硬门禁：
+在 GitHub Actions 组装完成双版本 Release 签名 APK 后强制执行七大硬门禁：
 1. 双包齐备与体积红线：
    - `dist/cc.dicore.caros-v0.2.6-byd-direct-release.apk`（比亚迪宋PLUS DM-i / DiLink 4.0 免拦截直装版）
    - `dist/cc.dicore.caros-v0.2.6-standard-launcher-release.apk`（标准系统桌面版）
@@ -12,10 +12,14 @@ DiCore v0.2.6 双 Flavor L4 APK 产物静态合规审计与 SHA-256 清单生成
    - `byd-direct` 直装包：**严禁出现任何 `android.intent.category.HOME` 或 `HOME_ONLY` 字符串**（100% 杜绝比亚迪安装器拦截）；
    - `standard-launcher` 标准桌面包：**必须包含 `android.intent.category.HOME` 与 `android.intent.category.HOME_ONLY`**；
    - 两个包均须具备 `package='cc.dicore.caros'`、`versionCode='206'`、`versionName='0.2.6'`、`targetSdkVersion:'30'` 及 46+ 项比亚迪权限；
-3. V1/V2/V3 证书签名与零入库密钥校验：必须通过 `apksigner verify --verbose --print-certs` 全方案验证，证书主体含 `CN=DiCore CarOS`（或由外部 Secret 注入）、双包证书指纹一致，且仓库工作树零 `.p12/.jks/.keystore` 私钥文件与零遗留硬编码口令；
-4. 双 ABI 原生库完整性：必须包含 `arm64-v8a` 与 `armeabi-v7a` `libdicore_jni.so`，已剥离调试符号且 `arm64-v8a` 满足 `>= 16384` (16KB) 页对齐；
-5. 1:1 原版前端资产完整性：`dashboard`、12 套主题壁纸及全部 14 个 `core-*` 内置插件 100% 齐备；
-6. 输出双包 `dist/SHA256SUMS.txt` 与结构化 Markdown 审计报告 `dist/audit-report.md`。
+3. Release DEX 四大组件 `public <init>()V` 字节码硬门禁：
+   - 从 `aapt2 dump xmltree` 提取 `AndroidManifest.xml` 中全部 `activity` / `service` / `receiver` / `provider` 组件类名，
+     直接解析 APK 内全部 `classes*.dex` 的 `string_ids` + `type_ids` + `proto_ids` + `method_ids` + `class_defs` + `class_data_item` 结构，
+     硬断言每一个 Manifest 组件类均为非抽象 `public` 类且存在 `public` 无参构造器 `<init>()V`（彻底阻断 `InstantiationException`）；
+4. V1/V2/V3 证书签名与零入库密钥校验：必须通过 `apksigner verify --verbose --print-certs` 全方案验证，证书主体含 `CN=DiCore CarOS`（或由外部 Secret 注入）、双包证书指纹一致，且仓库工作树零 `.p12/.jks/.keystore` 私钥文件与零遗留硬编码口令；
+5. 双 ABI 原生库完整性：必须包含 `arm64-v8a` 与 `armeabi-v7a` `libdicore_jni.so`，已剥离调试符号且 `arm64-v8a` 满足 `>= 16384` (16KB) 页对齐；
+6. 1:1 原版前端资产完整性：`dashboard`、12 套主题壁纸及全部 14 个 `core-*` 内置插件 100% 齐备；
+7. 输出双包 `dist/SHA256SUMS.txt` 与结构化 Markdown 审计报告 `dist/audit-report.md`。
 """
 
 from __future__ import annotations
@@ -94,6 +98,7 @@ class ApkAuditMetrics:
     has_home_category: bool
     has_home_only_category: bool
     byd_perm_count: int
+    manifest_component_count: int
     arm64_size: int
     arm64_align: int
     armv7_size: int
@@ -101,11 +106,30 @@ class ApkAuditMetrics:
     wallpaper_count: int
 
 
+@dataclass
+class DexClassInitInfo:
+    """单个 DEX 类定义的访问修饰符与 `<init>` 构造器签名审计快照。"""
+
+    dex_entry: str
+    class_access_flags: int
+    has_public_zero_arg_init: bool
+    init_signatures: list[str]
+
+
 def find_sdk_tool(tool_name: str) -> str:
-    """优先在 Android SDK build-tools 最新版本目录中定位 aapt2 / apksigner，未命中时回退系统 PATH。"""
-    sdk_root = os.environ.get("ANDROID_SDK_ROOT") or os.environ.get("ANDROID_HOME")
-    if sdk_root:
-        bt_dir = pathlib.Path(sdk_root) / "build-tools"
+    """优先在 Android SDK build-tools 最新版本目录中定位 aapt2 / apksigner，未命中时回退常见默认 SDK 目录或系统 PATH。"""
+    sdk_candidates: list[pathlib.Path] = []
+    for env_key in ("ANDROID_SDK_ROOT", "ANDROID_HOME"):
+        raw_env = os.environ.get(env_key)
+        if raw_env:
+            sdk_candidates.append(pathlib.Path(raw_env))
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        sdk_candidates.append(pathlib.Path(local_app_data) / "Android" / "Sdk")
+    sdk_candidates.append(pathlib.Path.home() / "Android" / "Sdk")
+
+    for sdk_root in sdk_candidates:
+        bt_dir = sdk_root / "build-tools"
         if bt_dir.is_dir():
             for ver_dir in sorted(bt_dir.iterdir(), reverse=True):
                 if not ver_dir.is_dir():
@@ -196,6 +220,218 @@ def extract_axml_string_pool(raw_axml: bytes) -> list[str]:
         offset += chunk_size
 
     raise ValueError("二进制 AndroidManifest.xml 中未找到 RES_STRING_POOL_TYPE 字符串池")
+
+
+def extract_manifest_components_from_xmltree(xmltree: str, package_name: str) -> list[tuple[str, str]]:
+    """从 `aapt2 dump xmltree` 输出中提取全部 `activity` / `service` / `receiver` / `provider` 四大组件的完整类名。"""
+    component_tags = {"activity", "service", "receiver", "provider"}
+    elem_re = re.compile(r"^\s*E:\s+([A-Za-z0-9_.-]+)")
+    name_attr_re = re.compile(r'^\s*A:\s+.*:name\(0x01010003\)="([^"]+)"')
+
+    current_tag: str | None = None
+    captured_for_current = False
+    discovered: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    for line in xmltree.splitlines():
+        elem_match = elem_re.match(line)
+        if elem_match:
+            tag = elem_match.group(1)
+            current_tag = tag if tag in component_tags else None
+            captured_for_current = False
+            continue
+
+        if current_tag and not captured_for_current:
+            attr_match = name_attr_re.match(line)
+            if attr_match:
+                raw_name = attr_match.group(1).strip()
+                captured_for_current = True
+                if not raw_name:
+                    continue
+                if raw_name.startswith("."):
+                    fqcn = f"{package_name}{raw_name}"
+                elif "." not in raw_name:
+                    fqcn = f"{package_name}.{raw_name}"
+                else:
+                    fqcn = raw_name
+                item = (current_tag, fqcn)
+                if item not in seen:
+                    seen.add(item)
+                    discovered.append(item)
+
+    return discovered
+
+
+def _read_uleb128(buf: bytes, pos: int) -> tuple[int, int]:
+    """按 Dalvik DEX 规范读取无符号 LEB128 变长整数。"""
+    result = 0
+    shift = 0
+    while True:
+        if pos >= len(buf):
+            raise ValueError("DEX ULEB128 越界截断")
+        byte_val = buf[pos]
+        pos += 1
+        result |= (byte_val & 0x7F) << shift
+        if (byte_val & 0x80) == 0:
+            return result, pos
+        shift += 7
+
+
+def inspect_dex_class_constructors(raw_dex: bytes, dex_entry: str) -> dict[str, DexClassInitInfo]:
+    """
+    直接解析 DEX 二进制结构（`string_ids` + `type_ids` + `proto_ids` + `method_ids` + `class_defs` + `class_data_item`），
+    提取所有类的访问标志及其直接定义的 `<init>` 构造器签名，零外部工具依赖完成跨平台确定性字节码审计。
+    """
+    if len(raw_dex) < 112 or not raw_dex.startswith(b"dex\n") or raw_dex[7] != 0:
+        raise ValueError(f"{dex_entry} 非有效 Dalvik DEX 字节码文件")
+
+    endian_tag = struct.unpack_from("<I", raw_dex, 40)[0]
+    if endian_tag != 0x12345678:
+        raise ValueError(f"{dex_entry} 非标准小端 DEX 字节序: 0x{endian_tag:08x}")
+
+    (
+        string_ids_size,
+        string_ids_off,
+        type_ids_size,
+        type_ids_off,
+        proto_ids_size,
+        proto_ids_off,
+        _field_ids_size,
+        _field_ids_off,
+        method_ids_size,
+        method_ids_off,
+        class_defs_size,
+        class_defs_off,
+    ) = struct.unpack_from("<12I", raw_dex, 56)
+
+    string_cache: dict[int, str] = {}
+
+    def get_string(str_idx: int) -> str:
+        cached = string_cache.get(str_idx)
+        if cached is not None:
+            return cached
+        if str_idx < 0 or str_idx >= string_ids_size:
+            raise ValueError(f"{dex_entry} string_idx 越界: {str_idx}")
+        data_off = struct.unpack_from("<I", raw_dex, string_ids_off + str_idx * 4)[0]
+        _utf16_len, pos = _read_uleb128(raw_dex, data_off)
+        nul_pos = raw_dex.index(0, pos)
+        val = raw_dex[pos:nul_pos].decode("utf-8", errors="replace")
+        string_cache[str_idx] = val
+        return val
+
+    def get_type_desc(type_idx: int) -> str:
+        if type_idx < 0 or type_idx >= type_ids_size:
+            raise ValueError(f"{dex_entry} type_idx 越界: {type_idx}")
+        desc_str_idx = struct.unpack_from("<I", raw_dex, type_ids_off + type_idx * 4)[0]
+        return get_string(desc_str_idx)
+
+    def format_proto(proto_idx: int) -> tuple[bool, str]:
+        if proto_idx < 0 or proto_idx >= proto_ids_size:
+            raise ValueError(f"{dex_entry} proto_idx 越界: {proto_idx}")
+        _shorty_idx, return_type_idx, params_off = struct.unpack_from(
+            "<III", raw_dex, proto_ids_off + proto_idx * 12
+        )
+        ret_desc = get_type_desc(return_type_idx)
+        if params_off == 0:
+            return (ret_desc == "V"), f"(){ret_desc}"
+        param_count = struct.unpack_from("<I", raw_dex, params_off)[0]
+        params: list[str] = []
+        for pidx in range(param_count):
+            t_idx = struct.unpack_from("<H", raw_dex, params_off + 4 + pidx * 2)[0]
+            params.append(get_type_desc(t_idx))
+        return (param_count == 0 and ret_desc == "V"), f"({''.join(params)}){ret_desc}"
+
+    classes: dict[str, DexClassInitInfo] = {}
+    for ci in range(class_defs_size):
+        (
+            class_type_idx,
+            class_access_flags,
+            _super_idx,
+            _interfaces_off,
+            _source_file_idx,
+            _annotations_off,
+            class_data_off,
+            _static_values_off,
+        ) = struct.unpack_from("<8I", raw_dex, class_defs_off + ci * 32)
+        class_desc = get_type_desc(class_type_idx)
+        has_pub_zero_init = False
+        init_sigs: list[str] = []
+
+        if class_data_off != 0:
+            static_fields_sz, pos = _read_uleb128(raw_dex, class_data_off)
+            instance_fields_sz, pos = _read_uleb128(raw_dex, pos)
+            direct_methods_sz, pos = _read_uleb128(raw_dex, pos)
+            _virtual_methods_sz, pos = _read_uleb128(raw_dex, pos)
+
+            for _ in range(static_fields_sz + instance_fields_sz):
+                _field_diff, pos = _read_uleb128(raw_dex, pos)
+                _field_flags, pos = _read_uleb128(raw_dex, pos)
+
+            method_idx = 0
+            for _ in range(direct_methods_sz):
+                method_idx_diff, pos = _read_uleb128(raw_dex, pos)
+                method_access_flags, pos = _read_uleb128(raw_dex, pos)
+                code_off, pos = _read_uleb128(raw_dex, pos)
+                method_idx += method_idx_diff
+                if method_idx < 0 or method_idx >= method_ids_size:
+                    raise ValueError(f"{dex_entry} method_idx 越界: {method_idx}")
+                _m_cls_idx, m_proto_idx, m_name_idx = struct.unpack_from(
+                    "<HHI", raw_dex, method_ids_off + method_idx * 8
+                )
+                if get_string(m_name_idx) == "<init>":
+                    is_void_noarg, proto_sig = format_proto(m_proto_idx)
+                    is_public = (method_access_flags & 0x0001) != 0
+                    vis = "public" if is_public else f"flags=0x{method_access_flags:x}"
+                    init_sigs.append(f"{vis} <init>{proto_sig}")
+                    if is_void_noarg and is_public and code_off != 0:
+                        has_pub_zero_init = True
+
+        classes[class_desc] = DexClassInitInfo(
+            dex_entry=dex_entry,
+            class_access_flags=class_access_flags,
+            has_public_zero_arg_init=has_pub_zero_init,
+            init_signatures=init_sigs,
+        )
+
+    return classes
+
+
+def verify_manifest_components_dex_zero_arg_init(
+    apk_name: str,
+    manifest_components: list[tuple[str, str]],
+    dex_classes: dict[str, DexClassInitInfo],
+) -> int:
+    """硬断言 AndroidManifest.xml 中声明的每一个四大组件类在 Release DEX 中均为非抽象 public 类且具备 public <init>()V。"""
+    if len(manifest_components) < 7:
+        raise RuntimeError(
+            f"[{apk_name}] 从 AndroidManifest.xml 提取到的四大组件数量异常 ({len(manifest_components)} < 7): {manifest_components}"
+        )
+
+    component_fqcns = {fqcn for _, fqcn in manifest_components}
+    if "cc.dicore.caros.debug.SimDebugReceiver" not in component_fqcns:
+        raise RuntimeError(f"[{apk_name}] AndroidManifest.xml 缺失 SimDebugReceiver 广播组件声明")
+
+    for comp_tag, fqcn in manifest_components:
+        descriptor = "L" + fqcn.replace(".", "/") + ";"
+        info = dex_classes.get(descriptor)
+        if info is None:
+            raise RuntimeError(
+                f"[严重违规] [{apk_name}] Manifest <{comp_tag}> 组件 {fqcn} ({descriptor}) 未在任何 classes*.dex 中找到类定义！"
+            )
+        is_public_cls = (info.class_access_flags & 0x0001) != 0
+        is_abstract_or_iface = (info.class_access_flags & (0x0200 | 0x0400)) != 0
+        if not is_public_cls or is_abstract_or_iface:
+            raise RuntimeError(
+                f"[严重违规] [{apk_name}] Manifest <{comp_tag}> 组件 {fqcn} ({info.dex_entry}) 类访问标志非法 "
+                f"(0x{info.class_access_flags:x})，必须为非抽象 public 类！"
+            )
+        if not info.has_public_zero_arg_init:
+            raise RuntimeError(
+                f"[严重违规] [{apk_name}] Manifest <{comp_tag}> 组件 {fqcn} 在 Release DEX ({info.dex_entry}) 中"
+                f"缺失 public 无参构造器 <init>()V（检出构造器: {info.init_signatures or '无'}），运行期将触发 InstantiationException 崩溃！"
+            )
+
+    return len(manifest_components)
 
 
 def inspect_elf_binary(raw_bytes: bytes, label: str) -> tuple[int, list[str]]:
@@ -384,6 +620,20 @@ def audit_single_apk(
                 f"[{apk_name}] 比亚迪真车权限声明数量不足 ({len(byd_perms)} < 46)"
             )
 
+        # 3.5 Release DEX 四大组件 public <init>()V 字节码硬门禁（阻断 SimDebugReceiver 等组件缺失无参构造器导致 InstantiationException）
+        dex_entries = sorted(n for n in names if re.fullmatch(r"classes\d*\.dex", n))
+        if not dex_entries:
+            raise RuntimeError(f"[{apk_name}] APK 内未找到任何 classes*.dex 字节码文件")
+        merged_dex_classes: dict[str, DexClassInitInfo] = {}
+        for dex_entry in dex_entries:
+            merged_dex_classes.update(inspect_dex_class_constructors(zf.read(dex_entry), dex_entry))
+        manifest_components = extract_manifest_components_from_xmltree(xmltree, EXPECTED_PACKAGE)
+        manifest_component_count = verify_manifest_components_dex_zero_arg_init(
+            apk_name=apk_name,
+            manifest_components=manifest_components,
+            dex_classes=merged_dex_classes,
+        )
+
         # 4. 双 ABI libdicore_jni.so、符号剥离与 arm64-v8a 16KB 页对齐校验
         for req_so in REQUIRED_ABIS:
             if req_so not in names:
@@ -436,6 +686,7 @@ def audit_single_apk(
         has_home_category=has_home_any,
         has_home_only_category=has_home_only_any,
         byd_perm_count=len(byd_perms),
+        manifest_component_count=manifest_component_count,
         arm64_size=arm64_size,
         arm64_align=arm64_align,
         armv7_size=armv7_size,
@@ -508,8 +759,8 @@ def main() -> int:
     std_mb = m_std.apk_bytes / (1024 * 1024)
     print(
         f"::notice title=DiCore v{EXPECTED_VERSION_NAME} Dual APK L4 Audit Passed::"
-        f"bydDirect={m_direct.apk_name} ({direct_mb:.2f}MB, {m_direct.apk_bytes}B, HOME={m_direct.has_home_category}/{m_direct.has_home_only_category}, bydPerms={m_direct.byd_perm_count}, arm64={m_direct.arm64_size}B/align={m_direct.arm64_align}, armv7={m_std.armv7_size}B, sha256={m_direct.sha256_hex}) | "
-        f"standardLauncher={m_std.apk_name} ({std_mb:.2f}MB, {m_std.apk_bytes}B, HOME={m_std.has_home_category}/{m_std.has_home_only_category}, sha256={m_std.sha256_hex}) | "
+        f"bydDirect={m_direct.apk_name} ({direct_mb:.2f}MB, {m_direct.apk_bytes}B, HOME={m_direct.has_home_category}/{m_direct.has_home_only_category}, bydPerms={m_direct.byd_perm_count}, dexInitComponents={m_direct.manifest_component_count}/{m_direct.manifest_component_count}, arm64={m_direct.arm64_size}B/align={m_direct.arm64_align}, armv7={m_std.armv7_size}B, sha256={m_direct.sha256_hex}) | "
+        f"standardLauncher={m_std.apk_name} ({std_mb:.2f}MB, {m_std.apk_bytes}B, HOME={m_std.has_home_category}/{m_std.has_home_only_category}, dexInitComponents={m_std.manifest_component_count}/{m_std.manifest_component_count}, sha256={m_std.sha256_hex}) | "
         f"certSha256={m_direct.cert_sha256}",
         flush=True,
     )
@@ -523,6 +774,7 @@ def main() -> int:
             f"| 产物文件名 | `{m_direct.apk_name}` | `{m_std.apk_name}` | 双包齐备 | PASS |",
             f"| 包名 / 版本 / TargetSDK | `{EXPECTED_PACKAGE}` / `v{EXPECTED_VERSION_NAME} ({EXPECTED_VERSION_CODE})` / `SDK {EXPECTED_TARGET_SDK}` | `{EXPECTED_PACKAGE}` / `v{EXPECTED_VERSION_NAME} ({EXPECTED_VERSION_CODE})` / `SDK {EXPECTED_TARGET_SDK}` | `targetSdk=30` | PASS |",
             f"| 二进制 Manifest `HOME` / `HOME_ONLY` | `HOME={m_direct.has_home_category}`, `HOME_ONLY={m_direct.has_home_only_category}` (**0 残留**) | `HOME={m_std.has_home_category}`, `HOME_ONLY={m_std.has_home_only_category}` (**完整保留**) | 直装零 HOME / 标准含 HOME | PASS |",
+            f"| Release DEX 四大组件 `<init>()V` | `{m_direct.manifest_component_count}/{m_direct.manifest_component_count}` 组件均含 `public <init>()V` | `{m_std.manifest_component_count}/{m_std.manifest_component_count}` 组件均含 `public <init>()V` | 100% 具备 `public <init>()V` | PASS |",
             f"| 比亚迪 `BYDAUTO_*` 权限数 | `{m_direct.byd_perm_count}` 项 | `{m_std.byd_perm_count}` 项 | `>= 46` 项 | PASS |",
             f"| V1/V2/V3 持久化证书指纹 | `{m_direct.cert_sha256[:16]}...` (`CN=DiCore CarOS`) | `{m_std.cert_sha256[:16]}...` (`CN=DiCore CarOS`) | 全方案签名 & 指纹一致 | PASS |",
             f"| APK 总体积 | `{direct_mb:.2f} MB` (`{m_direct.apk_bytes}` B) | `{std_mb:.2f} MB` (`{m_std.apk_bytes}` B) | `<= 8.50 MB` | PASS |",

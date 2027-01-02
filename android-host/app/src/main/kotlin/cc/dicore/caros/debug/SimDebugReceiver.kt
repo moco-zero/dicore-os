@@ -25,8 +25,21 @@ class SimDebugReceiver internal constructor(
     private val sentFromUidProvider: (BroadcastReceiver) -> Int
 ) : BroadcastReceiver() {
 
+    /**
+     * 显式声明 Java `public` 无参构造器（`<init>()V`）：
+     * 供 Android 系统 `ActivityManagerService` / `AppComponentFactory` 反射实例化静态注册广播接收器，
+     * 彻底根治 Release R8 字节码缺失 `public <init>()V` 触发 `InstantiationException` 崩溃问题。
+     */
+    constructor() : this(
+        callingUidProvider = { Binder.getCallingUid() },
+        isRealCarHardwareProvider = { MainActivity.isRealBydHardwareActive() },
+        sentFromUidProvider = { receiver -> resolveSentFromUidReflective(receiver) }
+    )
+
+    /** 供 L3 单元测试按需注入发送方 UID 与真车硬件在线状态的次级有参构造器。 */
+    @JvmOverloads
     constructor(
-        callingUidProvider: () -> Int = { Binder.getCallingUid() },
+        callingUidProvider: () -> Int,
         isRealCarHardwareProvider: () -> Boolean = { MainActivity.isRealBydHardwareActive() }
     ) : this(
         callingUidProvider = callingUidProvider,
