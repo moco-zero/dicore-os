@@ -111,12 +111,19 @@ class SystemMediaDelegate(
         } else true
 
         val (sysDefaultHome, curHomePkg) = resolveCurrentDefaultLauncher(pkg)
-        // bydDirect 直装模式下无需 CATEGORY_HOME，基于「无障碍已开启 + nav.intercept_oem_home == true」零改前端映射默认桌面状态
-        val isDefaultHome = if (isBydDirectProvider()) {
-            accEnabled && RustCoreBridge.getKv("nav.intercept_oem_home", "false").equals("true", ignoreCase = true)
+        val isBydDirect = isBydDirectProvider()
+        val interceptEnabled = if (isBydDirect) {
+            RustCoreBridge.getKv("nav.intercept_oem_home", "false").equals("true", ignoreCase = true)
         } else {
-            sysDefaultHome
+            !RustCoreBridge.getKv("nav.intercept_oem_home", "true").equals("false", ignoreCase = true)
         }
+        // bydDirect 直装模式下无需 CATEGORY_HOME，基于「无障碍已开启 + nav.intercept_oem_home == true」零改前端映射默认桌面状态
+        val isDefaultHome = if (isBydDirect) {
+            accEnabled && interceptEnabled
+        } else {
+            sysDefaultHome || (accEnabled && interceptEnabled)
+        }
+        val homeZeroDelayReady = accEnabled && overlayOk
         val adbGlobalFlag = runCatching {
             Settings.Global.getInt(context.contentResolver, Settings.Global.ADB_ENABLED, 0)
         }.getOrDefault(0)
@@ -138,11 +145,14 @@ class SystemMediaDelegate(
         return JSONObject().apply {
             put("ok", true)
             put("pkg", pkg)
+            put("bydDirectInstall", isBydDirect)
             put("accessibilityEnabled", accEnabled)
             put("notificationEnabled", nlEnabled)
             put("notificationBound", nlBound)
             put("notificationListenerEnabled", nlEnabled)
             put("overlayEnabled", overlayOk)
+            put("homeInterceptEnabled", interceptEnabled)
+            put("homeZeroDelayReady", homeZeroDelayReady)
             put("logCollecting", isLogCollectingNow())
             put("writeSettingsEnabled", writeSettingsOk)
             put("isDefaultLauncher", isDefaultHome)
@@ -278,8 +288,28 @@ class SystemMediaDelegate(
             context = context,
             rawPage = page,
             emitter = emitter,
-            isBydDirect = isBydDirectProvider()
+            isBydDirect = isBydDirectProvider(),
+            privilegedAutoGrantRunner = { isDirect ->
+                tryAutoAuthorizeDefaultHomeViaUid2000(isDirect)
+            }
         )
+
+    /**
+     * 当本机无线 ADB `UID 2000` 已授信就绪时，点击「设为默认桌面」自动静默执行幂等自授权脚本，
+     * 一键打通无障碍、悬浮窗与媒体通知监听（标准桌面版额外尝试 `cmd package set-home-activity`）。
+     */
+    internal fun tryAutoAuthorizeDefaultHomeViaUid2000(isBydDirect: Boolean): Boolean {
+        val (_, uid2000Ready) = resolveAdbPrivilegeReadiness()
+        if (!uid2000Ready) return false
+        val baseScript = RustCoreBridge.getOneClickAuthorizeScript()
+        val fullCmd = if (!isBydDirect) {
+            "$baseScript; cmd package set-home-activity ${context.packageName}/.MainActivity >/dev/null 2>&1 || true"
+        } else {
+            baseScript
+        }
+        val res = execShellInternal(fullCmd, usePrivileged = true, timeoutMs = 8_000, allowEnroll = false)
+        return res.optBoolean("ok", false)
+    }
 
     /** 执行一键特权自授权（交互态允许首次密钥注册 `allowEnroll = true`）并附带最新 `status` 回传前端。 */
     fun oneClickAuthorize(reqId: String) {

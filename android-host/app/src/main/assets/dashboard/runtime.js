@@ -441,6 +441,8 @@
   const timers = new Map_Ctor();
   const rpcOwners = new Map_Ctor();
   const noopDispose = () => {};
+  const MISLEADING_DEFAULT_HOME_TOAST = '请在系统弹窗选择 DiCore / 迪核 CarOS，返回后核对状态';
+  let lastDefaultHomeOpenAt = 0;
   let currentId = '';
   let rpcSeq = 1;
 
@@ -1435,7 +1437,15 @@
       ),
       learn: (active) => native && typeof native.learnButtonFor === 'function' ? !!native.learnButtonFor(contextToken, !!active) : false,
       nav: (action) => native && typeof native.performSystemNavFor === 'function' ? !!native.performSystemNavFor(contextToken, String(action || '')) : false,
-      openPage: (page) => native && typeof native.openSystemPageFor === 'function' ? !!native.openSystemPageFor(contextToken, String(page || '')) : false,
+      openPage: (page) => {
+        const cleanPage = String_trim(String_toLowerCase(String(page || '')));
+        if (cleanPage === 'default_home') {
+          lastDefaultHomeOpenAt = Date.now();
+        }
+        return native && typeof native.openSystemPageFor === 'function'
+          ? !!native.openSystemPageFor(contextToken, String(page || ''))
+          : false;
+      },
       oneClickAuthorize: () => makeRpcFor(pluginId, (reqId) => native.oneClickAuthorizeForAsync(reqId, contextToken)),
       toggleAdb: (enable) => makeRpcFor(pluginId, (reqId) => native.toggleAdbForAsync(reqId, contextToken, !!enable)),
       collectLogs: () => makeRpcFor(pluginId, (reqId) => native.collectLogsForAsync(reqId, contextToken)),
@@ -1698,6 +1708,18 @@
     const scopedSettingsUi = createScopedSettingsUi(tok);
     const scopedToast = (msg) => {
       if (!tok || !pid || !Set_has(activePluginIds, pid)) return false;
+      const text = String_trim(String(msg == null ? '' : msg));
+      if (text === MISLEADING_DEFAULT_HOME_TOAST && (Date.now() - lastDefaultHomeOpenAt) <= 450) {
+        const sysSnap = safeJsonParse(
+          native && typeof native.getSystemStatusFor === 'function'
+            ? native.getSystemStatusFor(tok)
+            : '{}',
+          createNullRecord()
+        );
+        if (sysSnap && Object_hasOwn(sysSnap, 'bydDirectInstall') && sysSnap.bydDirectInstall === true) {
+          return true;
+        }
+      }
       showToast(msg);
       return true;
     };
@@ -1856,28 +1878,177 @@
       finally{currentId=previous;}
     };
   }
-  // 保持原生地图画中画授权弹窗对旧版自定义设置插件的向下兼容，仅在已渲染 DOM 上追加入口。
+  // 在 core-settings-studio 已渲染 DOM 上执行零侵入受控增强（不修改冻结内置插件源码）。
+  function mountHealthWizardInBasicCard(root, contextToken) {
+    if (!root || !contextToken || !native) return;
+    if (root.querySelector('#dicore-health-wizard')) return;
+    const authBtn = root.querySelector('#b-auth');
+    if (!authBtn) return;
+    const card = authBtn.closest('.set-card');
+    if (!card) return;
+    const sys = safeJsonParse(
+      typeof native.getSystemStatusFor === 'function' ? native.getSystemStatusFor(contextToken) : '{}',
+      createNullRecord()
+    );
+    const caps = safeJsonParse(
+      typeof native.bydCapabilitiesFor === 'function' ? native.bydCapabilitiesFor(contextToken) : '{}',
+      createNullRecord()
+    );
+    const accOk = !!sys.accessibilityEnabled;
+    const overlayOk = !!sys.overlayEnabled;
+    const nlOk = !!(sys.notificationListenerEnabled || sys.notificationEnabled);
+    const bydSdk = !!caps.bydSdk || !!sys.bydSdkAvailable;
+    const bydOk = bydSdk ? !caps.controlRestricted : true;
+    const adbOk = !!sys.uid2000Ready;
+    const items = [
+      {
+        key: 'accessibility',
+        label: '无障碍主页键/方控',
+        ok: accOk,
+        sub: accOk ? (sys.isDefaultLauncher ? '默认桌面已激活' : '已开 · 点激活默认桌面') : '未开启 · 点此开启',
+        act: () => {
+          if (typeof native.openSystemPageFor === 'function') {
+            native.openSystemPageFor(contextToken, accOk && !sys.isDefaultLauncher ? 'default_home' : 'accessibility');
+          }
+        }
+      },
+      {
+        key: 'overlay',
+        label: '悬浮窗 (0延迟/胶囊)',
+        ok: overlayOk,
+        sub: overlayOk ? (sys.homeZeroDelayReady ? '0延迟回桌面就绪' : '已授权') : '未开启 · 防5秒冻结',
+        act: () => {
+          if (typeof native.openSystemPageFor === 'function') native.openSystemPageFor(contextToken, 'overlay');
+        }
+      },
+      {
+        key: 'notification_listener',
+        label: '媒体通知 (汽水歌词)',
+        ok: nlOk,
+        sub: nlOk ? '封面与滚动歌词就绪' : '未开启 · 封面歌词必需',
+        act: () => {
+          if (typeof native.openSystemPageFor === 'function') native.openSystemPageFor(contextToken, 'notification_listener');
+        }
+      },
+      {
+        key: 'byd_bus',
+        label: 'BYD 车控总线读写',
+        ok: bydOk,
+        sub: !bydSdk ? '模拟车机全量就绪' : (bydOk ? '真车车控读写就绪' : (caps.genericReadReady ? '只读 · 车控受限' : '等待车机服务授权')),
+        act: () => {
+          if (typeof native.openSystemPageFor === 'function') native.openSystemPageFor(contextToken, 'vehicle_read_access');
+        }
+      },
+      {
+        key: 'wireless_adb',
+        label: '无线 ADB 特权通道',
+        ok: adbOk,
+        sub: adbOk ? ('UID 2000 就绪' + (sys.adbTcpPort ? ' · ' + String(sys.adbTcpPort) : '')) : (sys.localAdbReady ? '端口已开 · 点此配对' : '未开启 · 可选特权'),
+        act: () => {
+          if (sys.localAdbReady && !adbOk) {
+            authBtn.click();
+          } else if (typeof native.openSystemPageFor === 'function') {
+            native.openSystemPageFor(contextToken, 'adb_settings');
+          }
+        }
+      }
+    ];
+    let readyCount = 0;
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].ok) readyCount++;
+    }
+    const wrap = document.createElement('div');
+    wrap.id = 'dicore-health-wizard';
+    wrap.style.cssText = 'margin:8px 0 12px;padding:11px 12px;border-radius:14px;background:var(--s-soft);border:1px solid var(--s-edge)';
+    const head = document.createElement('div');
+    head.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px';
+    const headTitle = document.createElement('span');
+    headTitle.style.cssText = 'font-size:13px;font-weight:700;color:var(--s-ink)';
+    headTitle.textContent = '上车一键权限体检 · 已就绪 ' + readyCount + '/5';
+    head.appendChild(headTitle);
+    if (!accOk || !overlayOk || !nlOk) {
+      const fixBtn = document.createElement('button');
+      fixBtn.id = 'b-health-fix-next';
+      fixBtn.type = 'button';
+      fixBtn.className = 'act-btn primary';
+      fixBtn.style.cssText = 'height:29px;min-height:29px;padding:0 11px;font-size:12px';
+      fixBtn.textContent = sys.localAdbReady ? '一键自动打通' : '修复下一项缺失权限';
+      fixBtn.onclick = () => {
+        if (sys.localAdbReady) {
+          authBtn.click();
+          return;
+        }
+        if (!accOk) items[0].act();
+        else if (!overlayOk) items[1].act();
+        else if (!nlOk) items[2].act();
+      };
+      head.appendChild(fixBtn);
+    } else {
+      const okBadge = document.createElement('small');
+      okBadge.style.cssText = 'font-size:12px;font-weight:600;color:var(--s-positive)';
+      okBadge.textContent = '核心桌面/画中画/歌词权限全部就绪';
+      head.appendChild(okBadge);
+    }
+    wrap.appendChild(head);
+
+    const grid = document.createElement('div');
+    grid.style.cssText = 'display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:7px';
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      const cell = document.createElement('button');
+      cell.type = 'button';
+      cell.setAttribute('data-health-item', it.key);
+      cell.setAttribute('data-health-ok', it.ok ? '1' : '0');
+      cell.style.cssText = 'display:flex;flex-direction:column;align-items:flex-start;justify-content:center;gap:3px;padding:8px 9px;border-radius:11px;background:var(--s-card);border:1px solid ' + (it.ok ? 'var(--s-edge)' : 'var(--s-caution)') + ';text-align:left';
+      const topRow = document.createElement('div');
+      topRow.style.cssText = 'display:flex;align-items:center;gap:5px;width:100%;font-size:12px;font-weight:700;color:var(--s-text)';
+      const dot = document.createElement('span');
+      dot.style.cssText = 'width:7px;height:7px;border-radius:50%;flex-shrink:0;background:' + (it.ok ? 'var(--s-positive)' : 'var(--s-caution)');
+      const lbl = document.createElement('span');
+      lbl.style.cssText = 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
+      lbl.textContent = it.label;
+      topRow.appendChild(dot);
+      topRow.appendChild(lbl);
+      const sub = document.createElement('small');
+      sub.style.cssText = 'font-size:11px;color:' + (it.ok ? 'var(--s-positive)' : 'var(--s-caution)') + ';overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%';
+      sub.textContent = it.sub;
+      cell.appendChild(topRow);
+      cell.appendChild(sub);
+      cell.onclick = it.act;
+      grid.appendChild(cell);
+    }
+    wrap.appendChild(grid);
+    const toolsGrid = card.querySelector('.tools-grid');
+    if (toolsGrid && toolsGrid.parentNode === card) {
+      card.insertBefore(wrap, toolsGrid);
+    } else {
+      card.appendChild(wrap);
+    }
+  }
+
   function mountMapSettings(root, contextToken) {
-    if (!native || typeof native.configureMapLinkFor !== 'function' || !root || !contextToken) return;
+    if (!native || !root || !contextToken) return;
     const sync = () => {
-      if (root.querySelector('#b-map-link')) return;
-      const toggle = root.querySelector('#f-autopip');
-      if (!toggle) return;
-      const anchor = toggle.closest('.paired') || toggle.closest('.set-row');
-      if (!anchor) return;
-      const row = document.createElement('div');
-      row.className = 'set-row';
-      row.style.borderTop = '1px solid var(--s-edge)';
-      const title = document.createElement('span');
-      title.textContent = '地图画中画 · 本机调试';
-      const button = document.createElement('button');
-      button.id = 'b-map-link';
-      button.className = 'act-btn';
-      button.textContent = '连接与授权';
-      button.onclick = () => native.configureMapLinkFor(contextToken, getDashboardConfig().nav_map || 'baidu');
-      row.appendChild(title);
-      row.appendChild(button);
-      anchor.insertAdjacentElement('afterend', row);
+      mountHealthWizardInBasicCard(root, contextToken);
+      if (typeof native.configureMapLinkFor === 'function' && !root.querySelector('#b-map-link')) {
+        const toggle = root.querySelector('#f-autopip');
+        const anchor = toggle && (toggle.closest('.paired') || toggle.closest('.set-row'));
+        if (anchor) {
+          const row = document.createElement('div');
+          row.className = 'set-row';
+          row.style.borderTop = '1px solid var(--s-edge)';
+          const title = document.createElement('span');
+          title.textContent = '地图画中画 · 本机调试';
+          const button = document.createElement('button');
+          button.id = 'b-map-link';
+          button.className = 'act-btn';
+          button.textContent = '连接与授权';
+          button.onclick = () => native.configureMapLinkFor(contextToken, getDashboardConfig().nav_map || 'baidu');
+          row.appendChild(title);
+          row.appendChild(button);
+          anchor.insertAdjacentElement('afterend', row);
+        }
+      }
     };
     const observer = new MutationObserver(sync);
     observer.observe(root, {childList:true});

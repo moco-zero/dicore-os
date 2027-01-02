@@ -66,6 +66,7 @@ class BydDirectHomeTakeoverTest {
 
     @After
     fun tearDown() {
+        org.robolectric.shadows.ShadowSettings.setCanDrawOverlays(false)
         CarAccessibilityService.resetStateForTest()
     }
 
@@ -111,9 +112,22 @@ class BydDirectHomeTakeoverTest {
         assertTrue(activeStatus.getBoolean("accessibilityEnabled"))
         assertTrue("无障碍开启且接管激活后 isDefaultLauncher 必须为 true", activeStatus.getBoolean("isDefaultLauncher"))
 
-        // 4. 无障碍已开启时再次点击「设为默认桌面」：直接提示已开启接管并推送 host.resumed 刷新状态徽标
+        // 4. 无障碍已开启但悬浮窗尚未开启时点击「设为默认桌面」：自动跳转悬浮窗授权页提示消除 5 秒切换延迟
         emitter.events.clear()
         emitter.toasts.clear()
+        while (shadowApp.nextStartedActivity != null) { /* 清空历史启动队列 */ }
+        assertTrue(SystemPageRouter.openSystemPage(context, "default_home", emitter, isBydDirect = true))
+        assertTrue(emitter.toasts.any { it.contains("开启悬浮窗可消除按主页键 5 秒切换延迟") })
+        val overlayIntent = shadowApp.nextStartedActivity
+        assertNotNull("无障碍已开启但缺悬浮窗时应引导开启悬浮窗", overlayIntent)
+        assertEquals(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, overlayIntent.action)
+        assertFalse(JSONObject(delegate.getSystemStatusJson()).getBoolean("homeZeroDelayReady"))
+
+        // 4b. 悬浮窗一并开启后：homeZeroDelayReady 为 true，再次点击直接确认 0 延迟接管就绪
+        org.robolectric.shadows.ShadowSettings.setCanDrawOverlays(true)
+        emitter.events.clear()
+        emitter.toasts.clear()
+        assertTrue(JSONObject(delegate.getSystemStatusJson()).getBoolean("homeZeroDelayReady"))
         assertTrue(SystemPageRouter.openSystemPage(context, "default_home", emitter, isBydDirect = true))
         assertTrue(emitter.toasts.contains("已开启车机主页键无障碍秒级接管"))
         assertTrue(emitter.events.any { it.first == "host.resumed" })
@@ -263,6 +277,111 @@ class BydDirectHomeTakeoverTest {
         assertNotNull("MainActivity 未启动且磁盘 launcher.boot=true 时应自动拉起桌面", launched)
         assertEquals(MainActivity::class.java.name, launched.component?.className)
         assertTrue("未活跃自启路径同样严禁调用 initKernel(useMockSource=true)", JSONObject(RustCoreBridge.getBydTelemetry()).optBoolean("bydSdk", false))
+    }
+
+    @Test
+    fun testV025DynamicOemResolverConsecutiveHomeNonFullscreenAndUid2000AutoGrant() {
+        val context: Context = RuntimeEnvironment.getApplication()
+        val shadowApp = Shadows.shadowOf(RuntimeEnvironment.getApplication())
+        val shadowPm = Shadows.shadowOf(context.packageManager)
+        while (shadowApp.nextStartedActivity != null) { /* 清空启动队列 */ }
+
+        // 1. 验证 MainActivity excludeFromRecents=false 保留最近任务栈卡片
+        val mainComp = android.content.ComponentName(context, MainActivity::class.java)
+        val actInfo = context.packageManager.getActivityInfo(mainComp, 0)
+        assertEquals(
+            "MainActivity 必须设置 excludeFromRecents=false 以保留最近任务卡片防后台回收",
+            0,
+            actInfo.flags and android.content.pm.ActivityInfo.FLAG_EXCLUDE_FROM_RECENTS
+        )
+
+        // 2. 动态注册第三方 OEM 桌面与 FallbackHome，验证 OemLauncherResolver 精准识别与排除
+        val customOemHomeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+        val customResolveInfo = android.content.pm.ResolveInfo().apply {
+            activityInfo = android.content.pm.ActivityInfo().apply {
+                packageName = "com.dilink.custom.home"
+                name = "com.dilink.custom.home.SplitDockQuickstepActivity"
+            }
+        }
+        val settingsFallbackInfo = android.content.pm.ResolveInfo().apply {
+            activityInfo = android.content.pm.ActivityInfo().apply {
+                packageName = "com.android.settings"
+                name = "com.android.settings.FallbackHome"
+            }
+        }
+        shadowPm.addResolveInfoForIntent(customOemHomeIntent, customResolveInfo)
+        shadowPm.addResolveInfoForIntent(customOemHomeIntent, settingsFallbackInfo)
+        OemLauncherResolver.invalidateCache()
+
+        assertTrue(OemLauncherResolver.isOemLauncherPackage(context, "com.byd.carlauncher"))
+        assertTrue(OemLauncherResolver.isOemLauncherPackage(context, "com.byd.dilink.launcher.pad"))
+        assertTrue(OemLauncherResolver.isOemLauncherPackage(context, "com.dilink.custom.home"))
+        assertFalse(OemLauncherResolver.isOemLauncherPackage(context, "cc.dicore.caros"))
+        assertFalse(OemLauncherResolver.isOemLauncherPackage(context, "com.android.settings"))
+
+        // 3. 验证 isFullScreen=false + 非标准类名 + 连续处于同一原车桌面 (pkg == prev) 均能 0 延迟拉回，不再永久卡死
+        var fakeClockMs = 20_000L
+        CarAccessibilityService.clockMsProvider = { fakeClockMs }
+        CarAccessibilityService.elapsedRealtimeProvider = { 500_000L }
+        // 同时验证 standardLauncher 在 DiLink 4.0 锁死 ROLE_HOME（非系统默认桌面）下同样支持无障碍秒级接管
+        CarAccessibilityService.directModeOverrideForTest = false
+        RustCoreBridge.setKv("nav.intercept_oem_home", "true")
+
+        val svcController = Robolectric.buildService(CarAccessibilityService::class.java).create()
+        val service = svcController.get()
+        try {
+            service.onServiceConnected()
+            // 第 1 次按 Home 键：isFullScreen = false，定制类名 SplitDockQuickstepActivity
+            fakeClockMs += 600L
+            service.onAccessibilityEvent(
+                windowEvent("com.dilink.custom.home", "com.dilink.custom.home.SplitDockQuickstepActivity", fullScreen = false)
+            )
+            assertNotNull("非全屏 DiLink 分屏常驻底栏原车桌面必须被立即拦截拉回", shadowApp.nextStartedActivity)
+
+            // 第 2 次连续在相同原车桌面包下再次触发窗口事件 (pkg == prev)：防抖过后依然必须拦截，绝不卡死在原车桌面
+            fakeClockMs += 600L
+            service.onAccessibilityEvent(
+                windowEvent("com.dilink.custom.home", "com.dilink.custom.home.SplitDockQuickstepActivity", fullScreen = false)
+            )
+            assertNotNull("连续命中同一原车桌面包 (pkg == prev) 时防抖过后必须再次拉回迪核", shadowApp.nextStartedActivity)
+
+            // 验证常规 startActivity 抛异常时自动触发 UID 2000 兜底协助唤醒
+            var uid2000FallbackTriggered = false
+            CarAccessibilityService.activityStarterOverrideForTest = { throw SecurityException("simulated ROM block") }
+            CarAccessibilityService.uid2000AssistFallbackForTest = { fromHome ->
+                uid2000FallbackTriggered = fromHome
+            }
+            fakeClockMs += 600L
+            service.onAccessibilityEvent(
+                windowEvent("com.byd.carlauncher", "com.byd.carlauncher.QuickstepLauncher", fullScreen = false)
+            )
+            assertTrue("常规拉起受阻时必须自动触发 UID 2000 异步协助唤醒", uid2000FallbackTriggered)
+        } finally {
+            service.onDestroy()
+        }
+
+        // 4. 验证无线 ADB uid2000Ready=true 时点击 default_home 自动静默执行一键自授权脚本
+        val rawBridge = BydRawBridge(context).apply { initialize() }
+        val emitter = CapturingEmitter()
+        val executedAdbCmds = mutableListOf<String>()
+        val adbDelegate = SystemMediaDelegate(
+            context = context,
+            bydRawBridge = rawBridge,
+            pipHostProvider = { null },
+            emitter = emitter,
+            isBydDirectProvider = { true },
+            localAdbProber = { true },
+            adbIdentityChecker = { true },
+            localAdbAuthVerifier = { """{"ok":true,"verified":true}""" },
+            localAdbExecutor = { cmd, _, _ ->
+                executedAdbCmds.add(cmd)
+                """{"ok":true,"mode":"local_adb","exitCode":0,"output":"AUTH_DONE"}"""
+            }
+        )
+        assertTrue(adbDelegate.openSystemPage("default_home"))
+        assertTrue("UID 2000 就绪时点设为默认桌面应自动下发幂等自授权脚本", executedAdbCmds.isNotEmpty())
+        assertTrue(executedAdbCmds.first().contains("SYSTEM_ALERT_WINDOW"))
+        assertTrue(emitter.toasts.any { it.contains("0 延迟默认桌面已激活") })
     }
 
     @Suppress("DEPRECATION")

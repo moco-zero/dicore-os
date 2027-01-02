@@ -14,9 +14,16 @@ import cc.dicore.caros.BuildConfig
 import cc.dicore.caros.MainActivity
 import cc.dicore.caros.ffi.RustCoreBridge
 import cc.dicore.caros.service.CarAccessibilityService
+import cc.dicore.caros.service.OemLauncherResolver
 
 /**
  * 100% 对齐原版 `HostJsBridge.openSystemPage` 与 `ShellShizukuBridge.openSystemPage` 的 16+ 项系统与车机页面路由器。
+ *
+ * v0.2.5 默认桌面激活流增强：
+ * 1. 点击「设为默认桌面」（`default_home`）时统一置 `nav.intercept_oem_home = "true"`；
+ * 2. 若本机无线 ADB `uid2000Ready == true`，优先调用 [privilegedAutoGrantRunner] 自动静默打通
+ *    「无障碍 + `SYSTEM_ALERT_WINDOW` 悬浮窗 + `NotificationListener` 通知监听」（标准桌面版额外尝试 `cmd package set-home-activity`）；
+ * 3. 若未开启无线 ADB，按「缺无障碍跳比亚迪辅助功能 → 无障碍已开但缺悬浮窗跳悬浮窗授权页提示防 5 秒延迟 → 全部就绪即时激活」阶梯引导。
  */
 object SystemPageRouter {
 
@@ -36,31 +43,31 @@ object SystemPageRouter {
 
     /**
      * 按页面代号路由打开系统设置、比亚迪原生车机设置、RoleManager 默认桌面弹窗或原车 OEM 桌面。
-     *
-     * 在 `bydDirect` 比亚迪车机免拦截直装模式下，`default_home` 与 `reset_home` 自动切换无障碍原车主页键接管开关，
-     * 并推送 `"host.resumed"` 事件使前端设置页零改动实时刷新「已设为默认桌面 / 未设为默认桌面」徽标。
      */
     fun openSystemPage(
         context: Context,
         rawPage: String,
         emitter: HostEventEmitter? = null,
         activeActivityProvider: () -> Activity? = { MainActivity.getActiveActivity() },
-        isBydDirect: Boolean = BuildConfig.BYD_DIRECT_INSTALL
+        isBydDirect: Boolean = BuildConfig.BYD_DIRECT_INSTALL,
+        privilegedAutoGrantRunner: ((isBydDirect: Boolean) -> Boolean)? = null
     ): Boolean {
         val page = rawPage.trim().lowercase()
         return try {
             when (page) {
-                "default_home" -> {
-                    if (isBydDirect) {
-                        handleBydDirectSetDefaultHome(context, emitter)
-                    } else {
-                        openDefaultHomeRoleOrSettings(context, activeActivityProvider())
-                    }
-                }
+                "default_home" -> handleSetDefaultHome(
+                    context = context,
+                    emitter = emitter,
+                    activity = activeActivityProvider(),
+                    isBydDirect = isBydDirect,
+                    privilegedAutoGrantRunner = privilegedAutoGrantRunner
+                )
                 "reset_home" -> {
                     if (isBydDirect) {
                         handleBydDirectResetDefaultHome(context, emitter)
                     } else {
+                        RustCoreBridge.setKv("nav.intercept_oem_home", "false")
+                        dispatchHostResumedRefresh(emitter)
                         launchSafeOrStart(context, Intent(Settings.ACTION_HOME_SETTINGS))
                     }
                 }
@@ -71,16 +78,10 @@ object SystemPageRouter {
                 "wifi" -> launchSafeOrStart(context, Intent(Settings.ACTION_WIFI_SETTINGS))
                 "bluetooth" -> launchSafeOrStart(context, Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
                 "date" -> launchSafeOrStart(context, Intent(Settings.ACTION_DATE_SETTINGS))
-                "accessibility" -> {
-                    if (openBydAccessibilityDirect(context)) true
-                    else launchSafeOrStart(context, Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                }
+                "accessibility" -> openAccessibilitySettings(context)
                 "notification", "notification_listener" ->
                     launchSafeOrStart(context, Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-                "overlay" -> launchSafeOrStart(
-                    context,
-                    Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))
-                )
+                "overlay" -> openOverlayPermissionPage(context)
                 "write_settings" -> launchSafeOrStart(
                     context,
                     Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:${context.packageName}"))
@@ -130,23 +131,63 @@ object SystemPageRouter {
         }
     }
 
-    private fun handleBydDirectSetDefaultHome(context: Context, emitter: HostEventEmitter?): Boolean {
+    private fun handleSetDefaultHome(
+        context: Context,
+        emitter: HostEventEmitter?,
+        activity: Activity?,
+        isBydDirect: Boolean,
+        privilegedAutoGrantRunner: ((isBydDirect: Boolean) -> Boolean)?
+    ): Boolean {
         RustCoreBridge.setKv("nav.intercept_oem_home", "true")
+
+        // 1. 若本机无线 ADB UID 2000 已授信就绪，直接静默执行幂等自授权打通无障碍 + 悬浮窗 + 通知监听
+        val autoGranted = runCatching { privilegedAutoGrantRunner?.invoke(isBydDirect) == true }.getOrDefault(false)
+        if (autoGranted) {
+            notifyToast(
+                context,
+                emitter,
+                "已通过无线 ADB 自动开启无障碍、悬浮窗与通知监听，0 延迟默认桌面已激活"
+            )
+            dispatchHostResumedRefresh(emitter)
+            return true
+        }
+
         val accEnabled = SystemMediaDelegate.isAccessibilityServiceEnabled(context)
-        return if (accEnabled) {
+        val overlayOk = isOverlayPermissionGranted(context)
+
+        if (isBydDirect) {
+            if (!accEnabled) {
+                val opened = openAccessibilitySettings(context)
+                notifyToast(context, emitter, "直装版：请开启「迪核无障碍服务」以接管原车主页键")
+                dispatchHostResumedRefresh(emitter)
+                return opened || true
+            }
+            if (!overlayOk) {
+                val opened = openOverlayPermissionPage(context)
+                notifyToast(context, emitter, "已开启车机主页键无障碍秒级接管；开启悬浮窗可消除按主页键 5 秒切换延迟")
+                dispatchHostResumedRefresh(emitter)
+                return opened || true
+            }
             notifyToast(context, emitter, "已开启车机主页键无障碍秒级接管")
             dispatchHostResumedRefresh(emitter)
-            true
-        } else {
-            val opened = if (openBydAccessibilityDirect(context)) {
-                true
-            } else {
-                launchSafeOrStart(context, Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-            }
-            notifyToast(context, emitter, "直装版：请开启「迪核无障碍服务」以接管原车主页键")
-            dispatchHostResumedRefresh(emitter)
-            opened || true
+            return true
         }
+
+        // standardLauncher 分支：优先检查无障碍与悬浮窗保障 DiLink 4.0 锁死 ROLE_HOME 时亦能 0 延迟接管，再调系统默认桌面选择器
+        if (!accEnabled) {
+            openDefaultHomeRoleOrSettings(context, activity)
+            dispatchHostResumedRefresh(emitter)
+            return true
+        }
+        if (!overlayOk) {
+            openOverlayPermissionPage(context)
+            notifyToast(context, emitter, "开启悬浮窗可消除按主页键 5 秒切换延迟")
+            dispatchHostResumedRefresh(emitter)
+            return true
+        }
+        val opened = openDefaultHomeRoleOrSettings(context, activity)
+        dispatchHostResumedRefresh(emitter)
+        return opened
     }
 
     private fun handleBydDirectResetDefaultHome(context: Context, emitter: HostEventEmitter?): Boolean {
@@ -155,6 +196,27 @@ object SystemPageRouter {
         dispatchHostResumedRefresh(emitter)
         return true
     }
+
+    private fun isOverlayPermissionGranted(context: Context): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            runCatching { Settings.canDrawOverlays(context) }.getOrDefault(false)
+        } else {
+            true
+        }
+
+    private fun openAccessibilitySettings(context: Context): Boolean {
+        return if (openBydAccessibilityDirect(context)) {
+            true
+        } else {
+            launchSafeOrStart(context, Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        }
+    }
+
+    private fun openOverlayPermissionPage(context: Context): Boolean =
+        launchSafeOrStart(
+            context,
+            Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))
+        )
 
     private fun notifyToast(context: Context, emitter: HostEventEmitter?, message: String) {
         if (emitter != null) {
@@ -225,16 +287,15 @@ object SystemPageRouter {
         return false
     }
 
-    /** 返回比亚迪原车桌面（显式排除 `cc.dicore.caros` 自身防止 HOME_ONLY 自我回环）。 */
+    /** 返回比亚迪原车桌面（结合 [OemLauncherResolver] 动态识别全系桌面包名并显式排除 `cc.dicore.caros` 自身防回环）。 */
     private fun openOemOrBydLauncherExcludingSelf(context: Context, page: String): Boolean {
         CarAccessibilityService.allowOemHomeTemporarily(12_000L)
         val selfPkg = context.packageName
         val pm = context.packageManager
-        val candidates = if (page == "byd_home") {
-            arrayOf("com.byd.launcher", "com.android.launcher3")
-        } else {
-            arrayOf("com.android.launcher3", "com.byd.launcher")
-        }
+        val candidates = OemLauncherResolver.resolveOrderedLauncherCandidates(
+            context = context,
+            preferBydFirst = page == "byd_home"
+        )
 
         for (pkg in candidates) {
             if (pkg == selfPkg) continue
@@ -242,7 +303,7 @@ object SystemPageRouter {
                 for (cls in arrayOf("com.android.launcher3.home.MainActivity", "com.android.launcher3.Launcher")) {
                     val explicit = Intent(Intent.ACTION_MAIN).apply {
                         setClassName(pkg, cls)
-                        addCategory("android.intent.category.HOME_ONLY")
+                        addCategory(OemLauncherResolver.CATEGORY_BYD_HOME_ONLY)
                     }
                     if (pm.resolveActivity(explicit, 0) != null && launchSafeOrStart(context, explicit)) {
                         return true
@@ -250,7 +311,7 @@ object SystemPageRouter {
                 }
             }
             if (pm != null) {
-                for (category in arrayOf("android.intent.category.HOME_ONLY", Intent.CATEGORY_HOME)) {
+                for (category in arrayOf(OemLauncherResolver.CATEGORY_BYD_HOME_ONLY, Intent.CATEGORY_HOME)) {
                     val hi = Intent(Intent.ACTION_MAIN).addCategory(category).setPackage(pkg)
                     val ri = runCatching { pm.resolveActivity(hi, PackageManager.MATCH_DEFAULT_ONLY) }.getOrNull()
                     val actPkg = ri?.activityInfo?.packageName
@@ -258,6 +319,16 @@ object SystemPageRouter {
                     if (actPkg == pkg && actPkg != selfPkg && !actCls.isNullOrBlank()) {
                         hi.setClassName(pkg, actCls)
                         if (launchSafeOrStart(context, hi)) return true
+                    }
+                }
+                val anyHome = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME).setPackage(pkg)
+                val homeList = runCatching { pm.queryIntentActivities(anyHome, 0) }.getOrNull().orEmpty()
+                for (ri in homeList) {
+                    val actPkg = ri.activityInfo?.packageName
+                    val actCls = ri.activityInfo?.name
+                    if (actPkg == pkg && actPkg != selfPkg && !actCls.isNullOrBlank()) {
+                        val explicit = Intent(anyHome).setClassName(pkg, actCls)
+                        if (launchSafeOrStart(context, explicit)) return true
                     }
                 }
             }

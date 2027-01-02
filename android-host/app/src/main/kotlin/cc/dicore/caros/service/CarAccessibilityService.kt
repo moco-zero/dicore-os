@@ -2,9 +2,17 @@ package cc.dicore.caros.service
 
 import android.accessibilityservice.AccessibilityService
 import android.content.Intent
-import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
+import android.provider.Settings
+import android.view.Gravity
 import android.view.KeyEvent
+import android.view.View
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import cc.dicore.caros.BuildConfig
 import cc.dicore.caros.MainActivity
@@ -12,15 +20,17 @@ import cc.dicore.caros.ffi.RustCoreBridge
 import org.json.JSONObject
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.Executors
 
 /**
- * 比亚迪方向盘实体按键（`0x130` 语音键、`0x125` 滚轮按压键、旋转键、自定义键）捕获与原车主页键无障碍秒级接管服务。
+ * 比亚迪方向盘实体按键（`0x130` 语音键、`0x125` 滚轮按压键、旋转键、自定义键）捕获与原车主页键 0 延迟无障碍秒级接管服务。
  *
  * 核心职责：
  * 1. 方控按键重映射：通过 [RustCoreBridge.resolveSteeringKey] 调用 `dicore-auto` 解析槽位与绑定动作；
- * 2. 原车桌面秒级接管：监听 `TYPE_WINDOW_STATE_CHANGED`，在比亚迪 DiLink 4.0 直装免拦截模式（`bydDirect`）或标准桌面模式下，
- *    当检测到 SystemUI 强拉原车桌面（`com.byd.launcher` / `com.android.launcher3`）时毫秒级拉回 [MainActivity] 并推送 `"nav.home"`；
- *    同时支持用户点击「返回原车桌面」时的 12 秒放行窗口，以及离开原车桌面后立即清零放行计时；
+ * 2. 原车桌面 0 延迟接管（v0.2.5 实车深度修复）：
+ *    - 通过 [OemLauncherResolver] 动态识别实车全部 `CATEGORY_HOME` / `HOME_ONLY` 及比亚迪已知桌面包名族；
+ *    - 移除 `event.isFullScreen || isOemLauncherMainClass(cls)` 与 `pkg != prev` 误杀陷阱，解决 DiLink 4.0 顶栏/底栏常驻导致 `isFullScreen == false` 及连续按 Home 键不切回的问题；
+ *    - 当 `SYSTEM_ALERT_WINDOW` 悬浮窗已开启时豁免 Android 10 `stopAppSwitches()` 5 秒主页键冻结；若常规拉起异常且本机 `UID 2000` 就绪则异步兜底协助唤醒；
  * 3. 开机延迟自启补偿：在车机冷启动 180 秒窗口内服务绑定成功且开启 `launcher.boot` 时自动唤醒迪核桌面；
  * 4. 全局最近任务支持：暴露 [performRecents] 供桌面底部虚拟导航栏调用 `GLOBAL_ACTION_RECENTS`。
  */
@@ -51,6 +61,10 @@ class CarAccessibilityService : AccessibilityService() {
         @Volatile
         private var activeServiceInstance: CarAccessibilityService? = null
 
+        private val assistFallbackExecutor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "dicore-home-adb-assist").apply { isDaemon = true }
+        }
+
         /** 可注入单调时钟源（供 L3 Robolectric 无头单测精准推进 12s 放行窗口与 450ms 防抖）。 */
         internal var clockMsProvider: () -> Long = { SystemClock.uptimeMillis() }
 
@@ -59,6 +73,12 @@ class CarAccessibilityService : AccessibilityService() {
 
         /** 可选直装模式开关覆写（仅用于 L3 单测同时覆盖 `bydDirect` 与 `standardLauncher` 双分支）。 */
         internal var directModeOverrideForTest: Boolean? = null
+
+        /** 可注入 Activity 启动器钩子（供 L3 单测模拟常规拉起受限并验证 UID 2000 兜底协助唤醒）。 */
+        internal var activityStarterOverrideForTest: ((Intent) -> Unit)? = null
+
+        /** 可注入本机 UID 2000 兜底唤醒回调（供 L3 单测断言异常兜底链路）。 */
+        internal var uid2000AssistFallbackForTest: ((Boolean) -> Unit)? = null
 
         /** 查询当前无障碍服务实例是否已由系统成功绑定连接。 */
         fun isConnected(): Boolean = activeServiceInstance != null
@@ -122,30 +142,19 @@ class CarAccessibilityService : AccessibilityService() {
                 low.contains("autovoice")
         }
 
-        /** 判断是否为比亚迪 DiLink 原车桌面包名。 */
+        /** 判断是否为比亚迪 DiLink 原车系统桌面包名（联合静态比亚迪桌面族与动态 HOME 解析器）。 */
         internal fun isOemLauncherPkg(pkg: String): Boolean =
-            pkg == "com.byd.launcher" || pkg == "com.android.launcher3"
+            OemLauncherResolver.isOemLauncherPackage(activeServiceInstance, pkg)
 
-        /** 排除原车桌面包内的对话框、Toast、Popup、最近任务或微件配置子窗口。 */
+        /** 仅排除原车桌面包内的对话框、Toast、Popup、权限弹窗或输入法子窗口（严禁依赖 `isFullScreen` 误杀分屏/常驻底栏桌面）。 */
         internal fun isExcludedSubWindowClass(cls: String): Boolean {
             if (cls.isBlank()) return false
             val low = cls.lowercase(Locale.ROOT)
             return low.contains("dialog") ||
                 low.contains("toast") ||
                 low.contains("popup") ||
-                low.contains("recent") ||
-                low.contains("widget")
-        }
-
-        /** 判断类名是否属于原车桌面主 Launcher Activity。 */
-        internal fun isOemLauncherMainClass(cls: String): Boolean {
-            if (cls.isBlank()) return true
-            if (isExcludedSubWindowClass(cls)) return false
-            val low = cls.lowercase(Locale.ROOT)
-            return low.endsWith(".launcher") ||
-                low.endsWith(".mainactivity") ||
-                low.contains("launcher3.launcher") ||
-                low.contains("launcher3.home")
+                low.contains("permission") ||
+                low.contains("inputmethod")
         }
 
         /** 仅供 L3 单元测试重置静态状态使用。 */
@@ -155,12 +164,18 @@ class CarAccessibilityService : AccessibilityService() {
             lastWindowPkg = ""
             lastHomeRedirectAtMs = -10_000L
             directModeOverrideForTest = null
+            activityStarterOverrideForTest = null
+            uid2000AssistFallbackForTest = null
             clockMsProvider = { SystemClock.uptimeMillis() }
             elapsedRealtimeProvider = { SystemClock.elapsedRealtime() }
+            OemLauncherResolver.resetForTest()
+            MainActivity.resetResumedStateForTest()
         }
     }
 
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var downTimestampMs: Long = 0L
+    private var antiFreezePulseView: View? = null
 
     public override fun onServiceConnected() {
         super.onServiceConnected()
@@ -172,6 +187,7 @@ class CarAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        removeAntiFreezeOverlayPulse()
         if (activeServiceInstance === this) activeServiceInstance = null
         super.onDestroy()
     }
@@ -184,33 +200,31 @@ class CarAccessibilityService : AccessibilityService() {
         val cls = event.className?.toString()?.trim().orEmpty()
         val prev = lastWindowPkg
 
-        if (isOemLauncherPkg(pkg)) {
+        if (OemLauncherResolver.isOemLauncherPackage(this, pkg)) {
             if (isExcludedSubWindowClass(cls)) return
-            val isMainLauncher = event.isFullScreen || isOemLauncherMainClass(cls)
-            if (!isMainLauncher) return
-
-            val enteredOem = pkg != prev
             lastWindowPkg = pkg
-            if (!enteredOem) return
 
             // 处于用户主动点击「返回原车桌面」的 12 秒临时放行窗口期内则放行
             if (isOemHomeTemporarilyAllowed()) return
 
-            // 校验双模式接管条件
+            // 校验双模式无障碍主页键接管开关（standardLauncher 下即便 DiLink 锁死 ROLE_HOME 亦支持秒级接管）
             if (!shouldInterceptOemHome()) return
+
+            // 若宿主 MainActivity 已经处于前台可见态，跳过冗余重拉起（防止分屏或后台桌面通知引发自激循环）
+            if (MainActivity.isCurrentlyResumed()) return
 
             val now = clockMsProvider()
             if (now - lastHomeRedirectAtMs < HOME_REDIRECT_DEBOUNCE_MS) return
             lastHomeRedirectAtMs = now
 
-            // 毫秒级无障碍拉回迪核桌面并通知前端切回主页视图
+            // 0 延迟无障碍拉回迪核桌面并通知前端切回主页视图
             launchMainActivityFromService(fromHomeIntercept = true)
             MainActivity.dispatchGlobalEvent("nav.home", "{}")
             return
         }
 
         // 一旦离开原车桌面进入第三方应用或回到 DiCore，立即将临时放行计时归零，确保下次按车机 Home 键立刻回迪核
-        if (isOemLauncherPkg(prev) || pkg == packageName) {
+        if (OemLauncherResolver.isOemLauncherPackage(this, prev) || pkg == packageName) {
             allowOemHomeUntilMs = 0L
         }
         lastWindowPkg = pkg
@@ -272,17 +286,9 @@ class CarAccessibilityService : AccessibilityService() {
         return if (isDirect) {
             RustCoreBridge.getKv("nav.intercept_oem_home", "false").equals("true", ignoreCase = true)
         } else {
-            !RustCoreBridge.getKv("nav.intercept_oem_home", "true").equals("false", ignoreCase = true) &&
-                isSelfSystemDefaultHome()
+            !RustCoreBridge.getKv("nav.intercept_oem_home", "true").equals("false", ignoreCase = true)
         }
     }
-
-    private fun isSelfSystemDefaultHome(): Boolean = runCatching {
-        val pm = packageManager ?: return false
-        val hi = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
-        val ri = pm.resolveActivity(hi, PackageManager.MATCH_DEFAULT_ONLY)
-        ri?.activityInfo?.packageName == packageName
-    }.getOrDefault(false)
 
     private fun isBootAutoLaunchEnabled(): Boolean {
         if (RustCoreBridge.getKv("launcher.boot", "false").equals("true", ignoreCase = true)) {
@@ -298,20 +304,108 @@ class CarAccessibilityService : AccessibilityService() {
         }.getOrDefault(false)
     }
 
-    private fun launchMainActivityFromService(fromHomeIntercept: Boolean) {
+    private fun canDrawOverlayZeroDelay(): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            runCatching { Settings.canDrawOverlays(this) }.getOrDefault(false)
+        } else {
+            true
+        }
+
+    /**
+     * 当 `SYSTEM_ALERT_WINDOW` 已获授权时，挂载瞬态 `1x1` 零焦点透明覆盖窗口脉冲（120ms 自动回收），
+     * 确保定制 Android 10 (DiLink 4.0) 窗口管理器同时命中 `BAL_ALLOW_SAW` 与 `hasVisibleWindow` 双重豁免条件，
+     * 彻底消除按下原车主页键后 `stopAppSwitches()` 导致的 5 秒启动冻结。
+     */
+    private fun pulseAntiFreezeOverlayIfPermitted() {
+        if (!canDrawOverlayZeroDelay() || antiFreezePulseView != null) return
         runCatching {
-            val intent = Intent(this, MainActivity::class.java).apply {
-                action = Intent.ACTION_MAIN
-                addFlags(
-                    Intent.FLAG_ACTIVITY_NEW_TASK or
-                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
-                        Intent.FLAG_ACTIVITY_SINGLE_TOP
-                )
-                if (fromHomeIntercept) {
-                    putExtra(EXTRA_FROM_HOME_INTERCEPT, true)
-                }
+            val wm = getSystemService(WINDOW_SERVICE) as? WindowManager ?: return
+            val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            } else {
+                @Suppress("DEPRECATION")
+                WindowManager.LayoutParams.TYPE_PHONE
             }
-            startActivity(intent)
+            val lp = WindowManager.LayoutParams(
+                1,
+                1,
+                type,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = 0
+                y = 0
+            }
+            val pixel = View(this).apply { setBackgroundColor(Color.TRANSPARENT) }
+            wm.addView(pixel, lp)
+            antiFreezePulseView = pixel
+            mainHandler.postDelayed({ removeAntiFreezeOverlayPulse() }, 120L)
+        }
+    }
+
+    private fun removeAntiFreezeOverlayPulse() {
+        val view = antiFreezePulseView ?: return
+        antiFreezePulseView = null
+        runCatching {
+            val wm = getSystemService(WINDOW_SERVICE) as? WindowManager
+            wm?.removeView(view)
+        }
+    }
+
+    private fun launchMainActivityFromService(fromHomeIntercept: Boolean) {
+        if (fromHomeIntercept) {
+            pulseAntiFreezeOverlayIfPermitted()
+        }
+        val intent = Intent(this, MainActivity::class.java).apply {
+            action = Intent.ACTION_MAIN
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_NO_ANIMATION
+            )
+            if (fromHomeIntercept) {
+                putExtra(EXTRA_FROM_HOME_INTERCEPT, true)
+            }
+        }
+        val launchedOk = runCatching {
+            val starter = activityStarterOverrideForTest
+            if (starter != null) {
+                starter.invoke(intent)
+            } else {
+                startActivity(intent)
+            }
+            true
+        }.getOrDefault(false)
+
+        if (!launchedOk) {
+            triggerUid2000AssistFallbackAsync(fromHomeIntercept)
+        }
+    }
+
+    private fun triggerUid2000AssistFallbackAsync(fromHomeIntercept: Boolean) {
+        val testHook = uid2000AssistFallbackForTest
+        if (testHook != null) {
+            testHook.invoke(fromHomeIntercept)
+            return
+        }
+        val selfPkg = packageName
+        assistFallbackExecutor.execute {
+            runCatching {
+                if (!RustCoreBridge.probeLocalAdb()) return@execute
+                val auth = JSONObject(RustCoreBridge.verifyLocalAdbAuth())
+                if (!auth.optBoolean("ok", false) || !auth.optBoolean("verified", false)) return@execute
+                val extraArg = if (fromHomeIntercept) {
+                    " --ez $EXTRA_FROM_HOME_INTERCEPT true"
+                } else {
+                    ""
+                }
+                val cmd = "am start --activity-reorder-to-front --activity-single-top -n $selfPkg/.MainActivity$extraArg"
+                RustCoreBridge.execLocalAdb(cmd, timeoutMs = 3_000, allowEnroll = false)
+            }
         }
     }
 

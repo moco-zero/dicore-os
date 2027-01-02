@@ -61,7 +61,18 @@ class MainActivity : Activity(), HostEventEmitter {
         @Volatile
         private var activeRef: WeakReference<MainActivity>? = null
 
+        @Volatile
+        private var currentlyResumed: Boolean = false
+
         fun hasActiveInstance(): Boolean = activeRef?.get() != null
+
+        /** 查询桌面宿主当前是否正处于前台可见交互态（`onResume` ~ `onPause`）。 */
+        fun isCurrentlyResumed(): Boolean = currentlyResumed && activeRef?.get() != null
+
+        /** 仅供 L3 单元测试重置静态前台标记使用。 */
+        internal fun resetResumedStateForTest() {
+            currentlyResumed = false
+        }
 
         /** 获取当前前台活跃的 [MainActivity] 引用（供 `RoleManager.ROLE_HOME` 默认桌面授权弹窗发起 `startActivityForResult`）。 */
         fun getActiveActivity(): Activity? = activeRef?.get()
@@ -332,11 +343,17 @@ class MainActivity : Activity(), HostEventEmitter {
     override fun onResume() {
         super.onResume()
         activeRef = WeakReference(this)
+        currentlyResumed = true
         restoreFastRealCarPollingOnWakeup()
         CarAccessibilityService.notifyHostResumed(packageName)
         applyImmersiveSystemUi()
         dispatchEventToJs("host.resumed", "{}")
         dispatchEventToJs("music.state", MediaNotificationService.latestMusicStateJson())
+    }
+
+    override fun onPause() {
+        currentlyResumed = false
+        super.onPause()
     }
 
     /** 宿主 `onResume` 或外部遥测唤醒时，若真车轮询处于 `1500ms` 驻车退避态则立即切回 `500ms` 高频采样。 */
@@ -358,6 +375,7 @@ class MainActivity : Activity(), HostEventEmitter {
     }
 
     override fun onStop() {
+        currentlyResumed = false
         synchronized(telemetryScheduleLock) {
             telemetryLoopActive = false
             telemetrySchedule?.cancel(false)
@@ -371,6 +389,7 @@ class MainActivity : Activity(), HostEventEmitter {
     }
 
     override fun onDestroy() {
+        currentlyResumed = false
         synchronized(telemetryScheduleLock) {
             telemetryLoopActive = false
             telemetrySchedule?.cancel(true)

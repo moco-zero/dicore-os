@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  DiCore（迪核 CarOS / cc.dicore.caros）v0.2.3 Android 双层 WebView 宿主主清单配置
+  DiCore（迪核 CarOS / cc.dicore.caros）v0.2.5 Android 双层 WebView 宿主主清单配置
   职责：
   1. 默认适配比亚迪 DiLink 4.0 (5G) 免拦截直装模式（bydDirect），仅声明普通应用启动器入口，
      彻底剥离桌面类类别以 100% 规避比亚迪车机 PackageInstaller 桌面类应用安装拦截弹窗；
@@ -108,11 +108,11 @@
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
         android:usesCleartextTraffic="false">
 
-        <!-- 双层 WebView 桌面主容器：主清单仅保留 LAUNCHER 普通启动入口，确保比亚迪车机免拦截直装 -->
+        <!-- 双层 WebView 桌面主容器：保留最近任务卡片防后台回收并支持最近任务秒切，主清单仅保留 LAUNCHER 普通启动入口 -->
         <activity
             android:name=".MainActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|uiMode"
-            android:excludeFromRecents="true"
+            android:excludeFromRecents="false"
             android:exported="true"
             android:launchMode="singleTask"
             android:screenOrientation="landscape"
