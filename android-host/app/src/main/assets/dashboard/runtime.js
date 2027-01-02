@@ -1352,6 +1352,7 @@
       oneClickAuthorize: unboundDeniedAsync,
       toggleAdb: unboundDeniedAsync,
       collectLogs: unboundDeniedAsync,
+      lanCompanion: unboundDeniedSync,
       rebootApp: () => false
     }),
     config: defineFrozenRecord({
@@ -1574,6 +1575,12 @@
       oneClickAuthorize: () => makeRpcFor(pluginId, (reqId) => native.oneClickAuthorizeForAsync(reqId, contextToken)),
       toggleAdb: (enable) => makeRpcFor(pluginId, (reqId) => native.toggleAdbForAsync(reqId, contextToken, !!enable)),
       collectLogs: () => makeRpcFor(pluginId, (reqId) => native.collectLogsForAsync(reqId, contextToken)),
+      lanCompanion: (action) => safeJsonParse(
+        native && typeof native.lanCompanionControlFor === 'function'
+          ? native.lanCompanionControlFor(contextToken, String(action || 'status'))
+          : '{"ok":false,"denied":true}',
+        defineFrozenRecord({ ok: false, denied: true })
+      ),
       rebootApp: () => native && typeof native.rebootAppFor === 'function' ? !!native.rebootAppFor(contextToken) : false
     });
   }
@@ -2298,12 +2305,134 @@
     }
   }
 
+  function openLanCompanionModal(root, contextToken) {
+    if (!root || !contextToken || !native || typeof native.lanCompanionControlFor !== 'function') return;
+    const existing = document.getElementById('dicore-lan-modal');
+    if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
+    const res = safeJsonParse(native.lanCompanionControlFor(contextToken, 'start'), defineFrozenRecord({ ok: false }));
+    if (!isResultOk(res)) {
+      showToast((res && res.error) || '无法启动局域网快传服务');
+      return;
+    }
+    const mask = document.createElement('div');
+    mask.id = 'dicore-lan-modal';
+    mask.style.cssText = 'position:fixed;inset:0;top:0;left:0;right:0;bottom:0;z-index:120;display:flex;align-items:center;justify-content:center;padding:18px;background:rgba(6,10,18,.62);pointer-events:auto';
+    const box = document.createElement('div');
+    box.style.cssText = 'width:min(480px,94vw);background:#131c2e;color:#f1f5f9;border:1px solid rgba(255,255,255,.16);border-radius:20px;padding:18px 20px;box-shadow:0 18px 46px rgba(0,0,0,.48);text-align:center';
+    const titleEl = document.createElement('div');
+    titleEl.style.cssText = 'font-size:17px;font-weight:750;margin-bottom:6px';
+    titleEl.textContent = '手机扫码局域网快传与配置备份';
+    const subEl = document.createElement('div');
+    subEl.style.cssText = 'font-size:12.5px;color:#94a3b8;line-height:1.5;margin-bottom:14px';
+    subEl.textContent = '请确保手机与车机连接同一 Wi-Fi / 热点，用手机相机或浏览器扫码即可推送 API 密钥、备份恢复数据或直传高德共存版 APK（空闲 10 分钟自动关闭）。';
+    const qrBox = document.createElement('div');
+    qrBox.id = 'dicore-lan-qr-box';
+    qrBox.style.cssText = 'width:200px;height:200px;margin:0 auto 12px;padding:10px;background:#ffffff;border-radius:14px;display:flex;align-items:center;justify-content:center';
+    const svgRaw = String(res.qrSvg || '');
+    if (String_startsWith(svgRaw, '<svg')) {
+      qrBox.innerHTML = svgRaw;
+      const svgEl = qrBox.querySelector('svg');
+      if (svgEl) {
+        svgEl.style.width = '100%';
+        svgEl.style.height = '100%';
+      }
+    }
+    const urlEl = document.createElement('div');
+    urlEl.style.cssText = 'font:11.5px ui-monospace,monospace;color:#34d399;background:#0b1120;padding:7px 10px;border-radius:9px;word-break:break-all;margin-bottom:14px;user-select:text';
+    urlEl.textContent = String(res.url || '');
+    const btnRow = document.createElement('div');
+    btnRow.style.cssText = 'display:flex;gap:10px;justify-content:center';
+    const stopBtn = document.createElement('button');
+    stopBtn.id = 'b-lan-stop-close';
+    stopBtn.type = 'button';
+    stopBtn.style.cssText = 'height:38px;padding:0 18px;border-radius:11px;border:none;background:#ef4444;color:#fff;font:600 13.5px sans-serif;cursor:pointer';
+    stopBtn.textContent = '停止快传并关闭端口';
+    const closeAndStop = () => {
+      try { native.lanCompanionControlFor(contextToken, 'stop'); } catch (_) {}
+      if (mask.parentNode) mask.parentNode.removeChild(mask);
+      showToast('已关闭局域网快传监听端口');
+    };
+    stopBtn.onclick = closeAndStop;
+    const hideBtn = document.createElement('button');
+    hideBtn.id = 'b-lan-keep-hide';
+    hideBtn.type = 'button';
+    hideBtn.style.cssText = 'height:38px;padding:0 16px;border-radius:11px;border:1px solid rgba(255,255,255,.22);background:#1e293b;color:#f1f5f9;font:600 13.5px sans-serif;cursor:pointer';
+    hideBtn.textContent = '后台保持（10分钟内有效）';
+    hideBtn.onclick = () => {
+      if (mask.parentNode) mask.parentNode.removeChild(mask);
+    };
+    btnRow.appendChild(hideBtn);
+    btnRow.appendChild(stopBtn);
+    box.appendChild(titleEl);
+    box.appendChild(subEl);
+    box.appendChild(qrBox);
+    box.appendChild(urlEl);
+    box.appendChild(btnRow);
+    mask.appendChild(box);
+    document.body.appendChild(mask);
+  }
+
+  function mountCabinLinkageAndLanSettings(root, contextToken) {
+    if (!root || !contextToken || !native) return;
+    // C. 在「条件联动 → 车辆联动」卡片挂载宋PLUS DM-i 专属 3 项智能舒适联动开关
+    if (!root.querySelector('#l-dmi-seat-auto')) {
+      const doorVolInput = root.querySelector('#l-doorvol');
+      const doorVolRow = doorVolInput && doorVolInput.closest('.set-row');
+      if (doorVolRow) {
+        const seatRow = createKvCheckboxRow(
+          'l-dmi-seat-auto',
+          '冬夏上车自动主驾座椅温控（宋PLUS DM-i）',
+          '冷启动室温 ≤10℃ 自动加热 2 挡、≥30℃ 自动通风 2 挡，满 15 分钟自动降 1 挡（手动调挡即退）',
+          contextToken,
+          'linkage.seasonal_seat_auto',
+          false
+        );
+        const rDuckRow = createKvCheckboxRow(
+          'l-dmi-rduck',
+          '挂 R 挡倒车自动压低音乐音量',
+          '进入 R 挡压低媒体音量至 ≤3 以便听清倒车雷达，离开 R 挡自动平滑恢复原音量',
+          contextToken,
+          'linkage.r_gear_duck_vol',
+          true
+        );
+        const pWinRow = createKvCheckboxRow(
+          'l-dmi-pwin',
+          '挂 P 挡解安全带未关窗语音提醒',
+          '驻车解开主驾安全带或熄火前检测到任一车窗未关严，立即弹窗 + 语音提醒',
+          contextToken,
+          'linkage.p_window_alert',
+          true
+        );
+        doorVolRow.insertAdjacentElement('afterend', pWinRow);
+        doorVolRow.insertAdjacentElement('afterend', rDuckRow);
+        doorVolRow.insertAdjacentElement('afterend', seatRow);
+      }
+    }
+    // F. 在「基础设置 → 车机权限与工具」卡片挂载手机扫码局域网快传与配置备份入口
+    if (typeof native.lanCompanionControlFor === 'function' && !root.querySelector('#b-lan-companion')) {
+      const authBtn = root.querySelector('#b-auth');
+      const card = authBtn && authBtn.closest('.set-card');
+      const toolLinks = card && card.querySelector('.tool-links');
+      if (toolLinks) {
+        const sep = document.createElement('b');
+        const lanBtn = document.createElement('button');
+        lanBtn.id = 'b-lan-companion';
+        lanBtn.type = 'button';
+        lanBtn.textContent = '手机扫码快传/备份';
+        lanBtn.onclick = () => openLanCompanionModal(root, contextToken);
+        toolLinks.appendChild(sep);
+        toolLinks.appendChild(lanBtn);
+      }
+    }
+  }
+
   function mountMapSettings(root, contextToken) {
     if (!native || !root || !contextToken) return;
     const sync = () => {
       mountHealthWizardInBasicCard(root, contextToken);
       mountMusicAutoResumeSetting(root, contextToken);
       mountCapsuleAndRotationSettings(root, contextToken);
+      mountCabinLinkageAndLanSettings(root, contextToken);
       if (typeof native.configureMapLinkFor === 'function' && !root.querySelector('#b-map-link')) {
         const toggle = root.querySelector('#f-autopip');
         const anchor = toggle && (toggle.closest('.paired') || toggle.closest('.set-row'));
@@ -2327,7 +2456,11 @@
     const observer = new MutationObserver(sync);
     observer.observe(root, {childList:true});
     sync();
-    return () => observer.disconnect();
+    return () => {
+      observer.disconnect();
+      const lanModal = document.getElementById('dicore-lan-modal');
+      if (lanModal && lanModal.parentNode) lanModal.parentNode.removeChild(lanModal);
+    };
   }
 
   function mountFor(manifest,allowAutoRollback){

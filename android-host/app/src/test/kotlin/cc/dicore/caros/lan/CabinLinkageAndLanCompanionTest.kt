@@ -1,0 +1,346 @@
+package cc.dicore.caros.lan
+
+import android.content.Context
+import cc.dicore.caros.bridge.CarOSNativeBridge
+import cc.dicore.caros.bridge.HostEventEmitter
+import cc.dicore.caros.ffi.RustCoreBridge
+import cc.dicore.caros.hardware.BydRawBridge
+import cc.dicore.caros.hardware.CabinLinkageCoordinator
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+
+/**
+ * L3 Android 宿主单元测试（v0.2.5 宋PLUS DM-i 座舱智能舒适联动包与手机扫码局域网快传备份专项）。
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [29])
+class CabinLinkageAndLanCompanionTest {
+
+    private class CapturingEmitter : HostEventEmitter {
+        val events = mutableListOf<Pair<String, String>>()
+        val toasts = mutableListOf<String>()
+        override fun dispatchEventToJs(type: String, payloadJson: String) {
+            events.add(type to payloadJson)
+        }
+        override fun showToast(message: String) {
+            toasts.add(message)
+        }
+        override fun updateMapHoleCss(leftCss: Float, topCss: Float, rightCss: Float, bottomCss: Float) {}
+        override fun updateMapPassThrough(enabled: Boolean) {}
+        override fun updateImmersiveNavHidden(hidden: Boolean) {}
+        override fun performSystemNav(action: String) {}
+        override fun openStudioWindow() {}
+        override fun syncStudioTheme(themeJson: String) {}
+        override fun rebootHostApp() {}
+    }
+
+    @Before
+    fun setUp() {
+        val ctx = RuntimeEnvironment.getApplication()
+        RustCoreBridge.initKernel(useMockSource = true, filesDir = ctx.filesDir.absolutePath)
+    }
+
+    @After
+    fun tearDown() {
+        val ctx = RuntimeEnvironment.getApplication()
+        runCatching { File(ctx.filesDir, "plugins/lan-demo-card").deleteRecursively() }
+    }
+
+    @Test
+    fun testSongPlusDmISeasonalSeatReverseVolumeDuckAndParkWindowAlert() {
+        val context: Context = RuntimeEnvironment.getApplication()
+        val emitter = CapturingEmitter()
+        val seatCommands = mutableListOf<Pair<String, Int>>()
+        val spokenAlerts = mutableListOf<String>()
+        var simulatedMusicVol = 11
+        var fakeClockMs = 1_000L
+
+        RustCoreBridge.setKv("linkage.seasonal_seat_auto", "true")
+        RustCoreBridge.setKv("linkage.r_gear_duck_vol", "true")
+        RustCoreBridge.setKv("linkage.p_window_alert", "true")
+
+        // 1. 冬季上车冷启动 (innerTemp=6℃ <= 10℃) -> 自动开启主驾座椅加热 2 挡，满 15 分钟自动降为 1 挡
+        val winterCoord = CabinLinkageCoordinator(
+            context = context,
+            emitter = emitter,
+            seatActionExecutor = { act, lv ->
+                seatCommands.add(act to lv)
+                true
+            },
+            musicVolumeGetter = { simulatedMusicVol },
+            musicVolumeSetter = { v -> simulatedMusicVol = v; v },
+            ttsSpeakerOverride = { msg -> spokenAlerts.add(msg) }
+        ).apply {
+            clockMsProvider = { fakeClockMs }
+        }
+
+        winterCoord.onTelemetryUpdated(
+            """{"bydSdk":true,"controlAccess":{"setting":true},"innerTemp":6,"driverSeatHeat":0,"gear":"P","belt":true,"windows":[0,0,0,0]}"""
+        )
+        assertEquals(listOf("driver_seat_heat" to 2), seatCommands)
+
+        fakeClockMs += 2_000L
+        winterCoord.onTelemetryUpdated(
+            """{"bydSdk":true,"controlAccess":{"setting":true},"innerTemp":7,"driverSeatHeat":2,"gear":"D","belt":true,"windows":[0,0,0,0]}"""
+        )
+        fakeClockMs += CabinLinkageCoordinator.SEAT_STEP_DOWN_DURATION_MS
+        winterCoord.onTelemetryUpdated(
+            """{"bydSdk":true,"controlAccess":{"setting":true},"innerTemp":16,"driverSeatHeat":2,"gear":"D","belt":true,"windows":[0,0,0,0]}"""
+        )
+        assertEquals(listOf("driver_seat_heat" to 2, "driver_seat_heat" to 1), seatCommands)
+
+        // 2. 夏季高温 (innerTemp=33℃ >= 30℃) 开启通风 2 挡后车主手动调到 1 挡 -> 立即退出自动接管
+        seatCommands.clear()
+        val summerCoord = CabinLinkageCoordinator(
+            context = context,
+            emitter = emitter,
+            seatActionExecutor = { act, lv ->
+                seatCommands.add(act to lv)
+                true
+            },
+            musicVolumeGetter = { simulatedMusicVol },
+            musicVolumeSetter = { v -> simulatedMusicVol = v; v },
+            ttsSpeakerOverride = { msg -> spokenAlerts.add(msg) }
+        ).apply {
+            clockMsProvider = { fakeClockMs }
+        }
+        summerCoord.onTelemetryUpdated(
+            """{"bydSdk":true,"controlAccess":{"setting":true},"innerTemp":33,"driverSeatVent":0,"gear":"D","belt":true}"""
+        )
+        assertEquals(listOf("driver_seat_vent" to 2), seatCommands)
+        fakeClockMs += 1_000L
+        summerCoord.onTelemetryUpdated(
+            """{"bydSdk":true,"controlAccess":{"setting":true},"innerTemp":32,"driverSeatVent":2,"gear":"D","belt":true}"""
+        )
+        // 模拟车主手动按成 3 挡
+        fakeClockMs += 1_500L
+        summerCoord.onTelemetryUpdated(
+            """{"bydSdk":true,"controlAccess":{"setting":true},"innerTemp":31,"driverSeatVent":3,"gear":"D","belt":true}"""
+        )
+        assertTrue("人工调挡后必须立即退出自动温控接管", summerCoord.isSeatManualOverridden())
+        fakeClockMs += CabinLinkageCoordinator.SEAT_STEP_DOWN_DURATION_MS + 5_000L
+        summerCoord.onTelemetryUpdated(
+            """{"bydSdk":true,"controlAccess":{"setting":true},"innerTemp":26,"driverSeatVent":3,"gear":"D","belt":true}"""
+        )
+        assertEquals("退出接管后满 15 分钟不得强行改回 1 挡", 1, seatCommands.size)
+
+        // 3. 挂 R 挡倒车自动压低音乐音量至 min(11, 3) = 3，切回 P 挡恢复 11
+        simulatedMusicVol = 11
+        winterCoord.onTelemetryUpdated("""{"gear":"R","belt":true,"windows":[0,25,0,0]}""")
+        assertEquals(3, simulatedMusicVol)
+        winterCoord.onTelemetryUpdated("""{"gear":"P","belt":true,"windows":[0,25,0,0]}""")
+        assertEquals(11, simulatedMusicVol)
+
+        // 4. 挂 P 挡主驾解开安全带 (true -> false) 且右前窗开度 25% > 0 -> 立即 Toast + TTS 语音提醒，且写入 linkage.logs
+        fakeClockMs += 2_000L
+        winterCoord.onTelemetryUpdated("""{"gear":"P","belt":false,"windows":[0,25,0,0]}""")
+        assertTrue(emitter.toasts.contains(CabinLinkageCoordinator.UNCLOSED_WINDOW_ALERT_MESSAGE))
+        assertEquals(listOf(CabinLinkageCoordinator.UNCLOSED_WINDOW_ALERT_MESSAGE), spokenAlerts)
+        val logs = JSONArray(RustCoreBridge.getKv("linkage.logs", "[]"))
+        assertTrue(logs.length() >= 3)
+
+        winterCoord.release()
+        summerCoord.release()
+    }
+
+    @Test
+    fun testQrSvgGeneratorAndLanCompanionTokenAuthPushBackupZipApkTimeoutAndZeroPermIsolation() {
+        val context: Context = RuntimeEnvironment.getApplication()
+        val emitter = CapturingEmitter()
+
+        // 1. 验证纯 Kotlin QrSvgGenerator 输出合规矢量 SVG（体积 < 8KB 且具备 ISO/IEC 18004 三角定位图案）
+        val sampleUrl = "http://192.168.43.1:54321/s/0123456789abcdef0123456789abcdef"
+        val matrix = QrSvgGenerator.encodeToMatrix(sampleUrl)
+        assertTrue(matrix.size >= 29)
+        // 左上、右上、左下 7x7 Finder 外框顶角与中心 (3,3) 必为深色模块
+        val n = matrix.size
+        assertTrue(matrix[0][0] && matrix[3][3] && matrix[6][6])
+        assertTrue(matrix[0][n - 1] && matrix[3][n - 4] && matrix[6][n - 7])
+        assertTrue(matrix[n - 1][0] && matrix[n - 4][3] && matrix[n - 7][6])
+        val svg = QrSvgGenerator.generateSvg(sampleUrl)
+        assertTrue(svg.startsWith("<svg") && svg.endsWith("</svg>"))
+        assertTrue("纯矢量二维码 SVG 必须 < 8KB", svg.toByteArray(Charsets.UTF_8).size < 8 * 1024)
+
+        // 2. 验证 LanCompanionServer 默认完全关闭（0 监听端口），按需开启后携带 128-bit Token 鉴权
+        var confirmedApkFile: File? = null
+        var fakeClockMs = 50_000L
+        val server = LanCompanionServer(
+            context = context,
+            emitter = emitter,
+            idleTimeoutMs = 600_000L,
+            bindHostOverrideForTest = "127.0.0.1",
+            apkConfirmHookForTest = { f -> confirmedApkFile = f }
+        ).apply {
+            clockMsProvider = { fakeClockMs }
+        }
+        assertFalse("默认状态必须 0 监听端口完全关闭", server.isRunning())
+
+        try {
+            val started = server.startSession()
+            assertTrue(started.optBoolean("ok"))
+            assertTrue(server.isRunning())
+            val sessionUrl = started.getString("url")
+            val port = started.getInt("port")
+            assertTrue(started.getString("qrSvg").contains("<svg"))
+
+            // 错误或缺失 Token 访问一律返回 HTTP 403 Forbidden
+            val wrongConn = (URL("http://127.0.0.1:$port/s/deadbeef00000000deadbeef00000000").openConnection() as HttpURLConnection)
+            assertEquals(403, wrongConn.responseCode)
+            wrongConn.disconnect()
+
+            val rootConn = (URL("http://127.0.0.1:$port/").openConnection() as HttpURLConnection)
+            assertEquals(403, rootConn.responseCode)
+            rootConn.disconnect()
+
+            // 合法 Token 访问返回响应式中文一站式 H5 页
+            val pageConn = (URL(sessionUrl).openConnection() as HttpURLConnection)
+            assertEquals(200, pageConn.responseCode)
+            val html = pageConn.inputStream.bufferedReader(Charsets.UTF_8).readText()
+            assertTrue(html.contains("宋PLUS DM-i 手机快传助手"))
+            pageConn.disconnect()
+
+            // ① 手机推送 API 密钥与家庭/公司地址到车机
+            val pushPayload = JSONObject()
+                .put("llmBase", "https://api.deepseek.com")
+                .put("llmKey", "sk-lanPushedOfficialKey2025")
+                .put("llmModel", "deepseek-flash")
+                .put("homeAddress", "西安市曲江新区芙蓉南路")
+                .put("companyAddress", "西安市高新区比亚迪大道")
+                .toString()
+            val (pushCode, pushBody) = httpPostBytes("$sessionUrl/api/push-config", "application/json", pushPayload.toByteArray(Charsets.UTF_8))
+            assertEquals(200, pushCode)
+            assertTrue(JSONObject(pushBody).optBoolean("ok"))
+            val updatedCfg = JSONObject(RustCoreBridge.getConfig())
+            assertTrue(updatedCfg.optBoolean("api_key_set"))
+            assertEquals("西安市曲江新区芙蓉南路", updatedCfg.optString("home_address"))
+            assertEquals("西安市高新区比亚迪大道", updatedCfg.optString("company_address"))
+
+            // ② 导出桌面备份 JSON（确认含方控绑定与主题、且零明文 API 密钥泄露），修改后再导入恢复
+            RustCoreBridge.setKv("theme.slot", "8")
+            RustCoreBridge.setKv("keys.bindings", """{"singleMode":"open_climate"}""")
+            val expConn = (URL("$sessionUrl/api/backup-export").openConnection() as HttpURLConnection)
+            assertEquals(200, expConn.responseCode)
+            val backupText = expConn.inputStream.bufferedReader(Charsets.UTF_8).readText()
+            expConn.disconnect()
+            assertFalse("备份 JSON 严禁包含任何明文 API Key", backupText.contains("sk-lanPushedOfficialKey2025"))
+            val backupObj = JSONObject(backupText)
+            assertEquals("8", backupObj.getJSONObject("kv_store").getString("theme.slot"))
+            assertEquals("""{"singleMode":"open_climate"}""", backupObj.getJSONObject("kv_store").getString("keys.bindings"))
+
+            RustCoreBridge.setKv("theme.slot", "1")
+            val (impCode, impBody) = httpPostBytes("$sessionUrl/api/backup-import", "application/json", backupText.toByteArray(Charsets.UTF_8))
+            assertEquals(200, impCode)
+            assertTrue(JSONObject(impBody).optBoolean("ok"))
+            assertEquals("8", RustCoreBridge.getKv("theme.slot", ""))
+
+            // ③ 手机直传 .zip 插件包（安全落盘且默认 enabled = false）与 .apk 安装包（流式落盘触发车机端确认）
+            val zipBytes = buildValidPluginZipBytes("lan-demo-card")
+            val (zipCode, zipResp) = httpPostBytes(
+                "$sessionUrl/api/upload-plugin",
+                "application/octet-stream",
+                zipBytes,
+                mapOf("X-File-Name" to "lan-demo-card.zip")
+            )
+            assertEquals(200, zipCode)
+            val zipJson = JSONObject(zipResp)
+            assertTrue(zipJson.optBoolean("ok"))
+            assertFalse("上传新插件必须默认处于 enabled=false 安全停用态", zipJson.getJSONObject("manifest").optBoolean("enabled", true))
+
+            val fakeApkBytes = ByteArrayOutputStream().apply {
+                ZipOutputStream(this).use { zos ->
+                    zos.putNextEntry(ZipEntry("AndroidManifest.xml"))
+                    zos.write("fake-apk-payload".toByteArray(Charsets.UTF_8))
+                    zos.closeEntry()
+                }
+            }.toByteArray()
+            val (apkCode, apkResp) = httpPostBytes(
+                "$sessionUrl/api/upload-apk",
+                "application/octet-stream",
+                fakeApkBytes,
+                mapOf("X-File-Name" to "amapauto8_coexist.apk")
+            )
+            assertEquals(200, apkCode)
+            assertTrue(JSONObject(apkResp).optBoolean("ok"))
+            assertNotNull("APK 流式落盘完成后必须触发车机端安装确认弹窗", confirmedApkFile)
+            assertTrue(confirmedApkFile!!.isFile && confirmedApkFile!!.length() == fakeApkBytes.size.toLong())
+
+            // ④ 空闲满 10 分钟自动销毁并关闭端口
+            fakeClockMs += 605_000L
+            assertTrue(server.checkIdleTimeoutAndCloseIfExpired())
+            assertFalse("空闲超时后必须立即关闭 ServerSocket", server.isRunning())
+        } finally {
+            server.stopSession()
+        }
+
+        // 3. 验证 0 权限第三方插件与未绑定调用 100% 无法触碰 lanCompanionControl
+        val rawBridge = BydRawBridge(context).apply { initialize() }
+        val bridge = CarOSNativeBridge(context, rawBridge, { null }, emitter)
+        try {
+            RustCoreBridge.pluginCreate("""{"id":"ext-zero-lan","name":"ZeroLan","slot":"extra-cards"}""")
+            val setTok = bridge.issueHostPluginContext("core-settings-studio")
+            for (dom in listOf("byd.read", "byd.write", "car.provider", "sys.control", "sys.shell", "net.access", "plugin.manage")) {
+                bridge.setPluginPermission(setTok, "ext-zero-lan", dom, "deny")
+            }
+            val zeroTok = bridge.issueHostPluginContext("ext-zero-lan")
+            assertTrue(JSONObject(bridge.lanCompanionControl("start")).optBoolean("denied"))
+            assertTrue(JSONObject(bridge.lanCompanionControlFor(zeroTok, "start")).optBoolean("denied"))
+            assertTrue(JSONObject(bridge.lanCompanionControlFor(zeroTok, "status")).optBoolean("denied"))
+            assertFalse(bridge.lanCompanionServer.isRunning())
+        } finally {
+            bridge.shutdown()
+        }
+    }
+
+    private fun buildValidPluginZipBytes(pluginId: String): ByteArray {
+        val baos = ByteArrayOutputStream()
+        ZipOutputStream(baos).use { zos ->
+            zos.putNextEntry(ZipEntry("manifest.json"))
+            zos.write(
+                """{"id":"$pluginId","name":"局域网测试卡片","version":"1.0.0","slot":"extra-cards","entry":"plugin.js"}"""
+                    .toByteArray(Charsets.UTF_8)
+            )
+            zos.closeEntry()
+            zos.putNextEntry(ZipEntry("plugin.js"))
+            zos.write("ctx.el.textContent = 'LAN OK'; return {};".toByteArray(Charsets.UTF_8))
+            zos.closeEntry()
+        }
+        return baos.toByteArray()
+    }
+
+    private fun httpPostBytes(
+        urlStr: String,
+        contentType: String,
+        body: ByteArray,
+        headers: Map<String, String> = emptyMap()
+    ): Pair<Int, String> {
+        val conn = URL(urlStr).openConnection() as HttpURLConnection
+        conn.requestMethod = "POST"
+        conn.doOutput = true
+        conn.setFixedLengthStreamingMode(body.size)
+        conn.setRequestProperty("Content-Type", contentType)
+        for ((k, v) in headers) conn.setRequestProperty(k, v)
+        conn.outputStream.use { it.write(body) }
+        val code = conn.responseCode
+        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+        val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+        conn.disconnect()
+        return code to text
+    }
+}

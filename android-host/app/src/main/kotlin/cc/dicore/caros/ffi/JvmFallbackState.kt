@@ -125,6 +125,9 @@ internal object JvmFallbackState {
         kvMap["car.fuel_capacity"] = "48"
         kvMap["weather.city"] = "西安"
         kvMap["keys.master_enabled"] = "true"
+        kvMap["linkage.seasonal_seat_auto"] = "false"
+        kvMap["linkage.r_gear_duck_vol"] = "true"
+        kvMap["linkage.p_window_alert"] = "true"
 
         apiKeySecret = ""
         apiKeyOrigin = ""
@@ -1381,5 +1384,50 @@ internal object JvmFallbackState {
             .put("dedicatedLongPress", dedicatedLong)
             .put("boundAction", boundAct)
             .toString()
+    }
+
+    private val SAFE_STEERING_PREF_KEYS = setOf(
+        "keys.master_enabled",
+        "keys.vol_click_play",
+        "keys.bindings",
+        "keys.ctrl_notice",
+        "keys.speed_vol",
+        "keys.avc_link",
+        "keys.ac_link"
+    )
+
+    private fun isSensitiveKvKeyInternal(key: String): Boolean {
+        if (key in SAFE_STEERING_PREF_KEYS) return false
+        val low = key.lowercase()
+        return low.contains("key") || low.contains("token") || low.contains("secret") || low.contains("password")
+    }
+
+    @Synchronized
+    fun exportSafeKvJson(): String {
+        val out = JSONObject()
+        for ((k, v) in kvMap.entries.sortedBy { it.key }) {
+            if (isSensitiveKvKeyInternal(k)) continue
+            out.put(k, v)
+        }
+        return out.toString()
+    }
+
+    @Synchronized
+    fun importSafeKvJson(rawJson: String): String {
+        val obj = runCatching { JSONObject(rawJson) }.getOrNull()
+            ?: return """{"ok":false,"error":"备份 KV JSON 格式无效"}"""
+        var imported = 0
+        val it = obj.keys()
+        while (it.hasNext()) {
+            val k = it.next().trim()
+            if (k.isEmpty() || k.length > 160 || k.contains("..") || isSensitiveKvKeyInternal(k)) continue
+            val v = obj.opt(k)
+            if (v is String && v.length <= 512_000) {
+                kvMap[k] = v
+                imported++
+            }
+        }
+        flushStorage()
+        return JSONObject().put("ok", true).put("importedCount", imported).toString()
     }
 }

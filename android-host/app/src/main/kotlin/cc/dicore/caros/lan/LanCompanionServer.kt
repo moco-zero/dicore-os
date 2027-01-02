@@ -1,0 +1,690 @@
+package cc.dicore.caros.lan
+
+import android.app.AlertDialog
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import cc.dicore.caros.MainActivity
+import cc.dicore.caros.bridge.HostEventEmitter
+import cc.dicore.caros.bridge.PluginAssetUnpacker
+import cc.dicore.caros.ffi.RustCoreBridge
+import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.NetworkInterface
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.URLDecoder
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+
+/**
+ * 手机扫码局域网快传与桌面配置备份轻量 HTTP 服务（纯 Kotlin `ServerSocket`，零第三方库依赖）。
+ *
+ * 严格安全边界：
+ * 1. **默认完全关闭（0 监听端口）**：仅当持有 `sys.control` 的设置页主动调用 [startSession] 时按需开启；
+ * 2. **10 分钟空闲超时自动销毁 + 宿主 `onDestroy` 强制关闭**：杜绝后台常驻暴露面；
+ * 3. **128-bit `SecureRandom` 一次性会话路径令牌 + `MessageDigest.isEqual` 常量时间核验**：任何未携带或令牌不匹配请求一律返回 `403 Forbidden`；
+ * 4. **严格有界流式传输**：配置 JSON `<= 1 MB`、插件 `.zip` `<= 4 MB`、安装包 `.apk` `<= 250 MB`（`16 KB` 分块直写磁盘，零内存堆积，上传完成后车机端弹窗确认才调起系统安装器）。
+ */
+class LanCompanionServer(
+    private val context: Context,
+    private val emitter: HostEventEmitter,
+    private val idleTimeoutMs: Long = DEFAULT_IDLE_TIMEOUT_MS,
+    private val bindHostOverrideForTest: String? = null,
+    private val apkConfirmHookForTest: ((apkFile: File) -> Unit)? = null
+) {
+
+    companion object {
+        /** 默认 10 分钟无活跃请求自动关闭服务。 */
+        const val DEFAULT_IDLE_TIMEOUT_MS = 10L * 60L * 1_000L
+
+        /** JSON 配置与备份恢复请求最大允许字节数（1 MB）。 */
+        const val MAX_JSON_BODY_BYTES = 1 * 1024 * 1024
+
+        /** 插件 `.zip` 上传最大允许字节数（4 MB）。 */
+        const val MAX_PLUGIN_ZIP_BYTES = 4 * 1024 * 1024
+
+        /** 车机应用 `.apk` 流式上传最大允许字节数（250 MB）。 */
+        const val MAX_APK_UPLOAD_BYTES = 250L * 1024L * 1024L
+
+        private val SAFE_BACKUP_CONFIG_KEYS = setOf(
+            "chat_model",
+            "phone_model",
+            "builder_model",
+            "volc_tts_speaker",
+            "volc_tts_rate",
+            "wake_word",
+            "vad_threshold",
+            "wake_enabled",
+            "barge_in_enabled",
+            "oem_voice_auto",
+            "voice_keycode",
+            "phone_keycode",
+            "home_address",
+            "company_address",
+            "nav_map",
+            "theme_mode",
+            "phone_persona"
+        )
+    }
+
+    private val lock = Any()
+    private val secureRandom = SecureRandom()
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private var serverSocket: ServerSocket? = null
+    private var sessionToken: String = ""
+    private var boundHost: String = ""
+    private var boundPort: Int = 0
+    private var lastActivityAtMs: Long = 0L
+    private var watchdogScheduler: ScheduledExecutorService? = null
+    private var watchdogFuture: ScheduledFuture<*>? = null
+
+    /** 可注入单调时钟（供 L3 单元测试精确验证 10 分钟空闲超时自动关闭）。 */
+    internal var clockMsProvider: () -> Long = { SystemClock.uptimeMillis() }
+
+    /** 查询局域网快传服务当前是否正在监听。 */
+    fun isRunning(): Boolean = synchronized(lock) {
+        val sock = serverSocket
+        sock != null && !sock.isClosed && sessionToken.isNotEmpty()
+    }
+
+    /**
+     * 启动全新的一次性令牌局域网快传会话，返回含 `url` 与纯矢量 `qrSvg` 的状态 JSON。
+     */
+    fun startSession(): JSONObject {
+        stopSession()
+        val hostIp = bindHostOverrideForTest ?: resolveLanIpv4OrNull()
+            ?: return JSONObject()
+                .put("ok", false)
+                .put("running", false)
+                .put("error", "车机当前未连接 Wi-Fi 或手机热点局域网，请先连接同一热点后再开启扫码快传")
+
+        return try {
+            val tokenBytes = ByteArray(16)
+            secureRandom.nextBytes(tokenBytes)
+            val freshToken = tokenBytes.joinToString("") { "%02x".format(it) }
+            val bindAddr = InetAddress.getByName(hostIp)
+            val sock = ServerSocket(0, 16, bindAddr)
+            val actualPort = sock.localPort
+            val url = "http://$hostIp:$actualPort/s/$freshToken"
+            val qrSvg = QrSvgGenerator.generateSvg(url)
+
+            val scheduler = Executors.newSingleThreadScheduledExecutor { r ->
+                Thread(r, "dicore-lan-watchdog").apply { isDaemon = true }
+            }
+
+            synchronized(lock) {
+                serverSocket = sock
+                sessionToken = freshToken
+                boundHost = hostIp
+                boundPort = actualPort
+                lastActivityAtMs = clockMsProvider()
+                watchdogScheduler = scheduler
+                watchdogFuture = scheduler.scheduleWithFixedDelay(
+                    { checkIdleTimeoutAndCloseIfExpired() },
+                    15_000L,
+                    15_000L,
+                    TimeUnit.MILLISECONDS
+                )
+            }
+
+            Thread({ acceptLoop(sock) }, "dicore-lan-accept-$actualPort").apply {
+                isDaemon = true
+                start()
+            }
+
+            JSONObject()
+                .put("ok", true)
+                .put("running", true)
+                .put("host", hostIp)
+                .put("port", actualPort)
+                .put("url", url)
+                .put("qrSvg", qrSvg)
+                .put("idleTimeoutSec", (idleTimeoutMs / 1000L).toInt())
+        } catch (t: Throwable) {
+            stopSession()
+            JSONObject()
+                .put("ok", false)
+                .put("running", false)
+                .put("error", "启动局域网快传服务失败: ${t.message}")
+        }
+    }
+
+    /** 查询当前快传会话状态（未启动时零端口、零令牌返回 `running: false`）。 */
+    fun statusJson(): JSONObject = synchronized(lock) {
+        val sock = serverSocket
+        if (sock == null || sock.isClosed || sessionToken.isEmpty()) {
+            JSONObject().put("ok", true).put("running", false)
+        } else {
+            val url = "http://$boundHost:$boundPort/s/$sessionToken"
+            val elapsedMs = (clockMsProvider() - lastActivityAtMs).coerceAtLeast(0L)
+            val remainSec = ((idleTimeoutMs - elapsedMs).coerceAtLeast(0L) / 1000L).toInt()
+            JSONObject()
+                .put("ok", true)
+                .put("running", true)
+                .put("host", boundHost)
+                .put("port", boundPort)
+                .put("url", url)
+                .put("qrSvg", QrSvgGenerator.generateSvg(url))
+                .put("remainSec", remainSec)
+        }
+    }
+
+    /** 立即关闭 `ServerSocket` 并销毁一次性会话令牌（0 残留监听端口）。 */
+    fun stopSession(): JSONObject {
+        val sockToClose: ServerSocket?
+        val schedToStop: ScheduledExecutorService?
+        synchronized(lock) {
+            sockToClose = serverSocket
+            schedToStop = watchdogScheduler
+            watchdogFuture?.cancel(false)
+            watchdogFuture = null
+            watchdogScheduler = null
+            serverSocket = null
+            sessionToken = ""
+            boundHost = ""
+            boundPort = 0
+        }
+        runCatching { sockToClose?.close() }
+        runCatching { schedToStop?.shutdownNow() }
+        return JSONObject().put("ok", true).put("running", false)
+    }
+
+    /** 触发一次空闲超时检查（供后台守护定时器与 L3 单元测试调用）。 */
+    internal fun checkIdleTimeoutAndCloseIfExpired(): Boolean {
+        val expired = synchronized(lock) {
+            val sock = serverSocket
+            sock != null && !sock.isClosed && (clockMsProvider() - lastActivityAtMs) >= idleTimeoutMs
+        }
+        if (expired) {
+            stopSession()
+            emitter.showToast("手机局域网快传已空闲满 10 分钟，自动安全关闭")
+            return true
+        }
+        return false
+    }
+
+    private fun acceptLoop(sock: ServerSocket) {
+        while (!sock.isClosed) {
+            val client = try {
+                sock.accept()
+            } catch (_: Throwable) {
+                break
+            }
+            Thread({ handleClientConnection(client) }, "dicore-lan-req").apply {
+                isDaemon = true
+                start()
+            }
+        }
+    }
+
+    private fun handleClientConnection(socket: Socket) {
+        socket.use { client ->
+            runCatching {
+                client.soTimeout = 30_000
+                val rawIn = BufferedInputStream(client.getInputStream())
+                val rawOut = client.getOutputStream()
+
+                val requestLine = readAsciiHeaderLine(rawIn, maxLen = 2048) ?: return
+                val parts = requestLine.split(' ')
+                if (parts.size < 2) {
+                    writeJsonResponse(rawOut, 400, "Bad Request", JSONObject().put("ok", false).put("error", "请求行非法"))
+                    return
+                }
+                val method = parts[0].uppercase(Locale.ROOT)
+                val fullTarget = parts[1]
+                val rawPath = fullTarget.substringBefore('?')
+
+                val headers = LinkedHashMap<String, String>()
+                var headerCount = 0
+                while (headerCount < 64) {
+                    val line = readAsciiHeaderLine(rawIn, maxLen = 4096) ?: break
+                    if (line.isEmpty()) break
+                    headerCount++
+                    val colon = line.indexOf(':')
+                    if (colon > 0) {
+                        val hk = line.substring(0, colon).trim().lowercase(Locale.ROOT)
+                        val hv = line.substring(colon + 1).trim()
+                        headers[hk] = hv
+                    }
+                }
+
+                // 强制核验 /s/<128-bit-token> 一次性路径令牌（常量时间比对，不匹配一律 403）
+                val (verifiedToken, subRoute) = verifyPathTokenConstantTime(rawPath)
+                if (verifiedToken == null) {
+                    writeJsonResponse(
+                        rawOut,
+                        403,
+                        "Forbidden",
+                        JSONObject().put("ok", false).put("denied", true).put("error", "会话令牌无效或已过期")
+                    )
+                    return
+                }
+
+                touchSessionActivity()
+                val contentLength = headers["content-length"]?.toLongOrNull() ?: 0L
+                val sessionPrefix = "/s/$verifiedToken"
+
+                when {
+                    method == "GET" && (subRoute.isEmpty() || subRoute == "/") -> {
+                        val htmlBytes = LanCompanionHtmlPage.renderHtml(sessionPrefix).toByteArray(Charsets.UTF_8)
+                        writeRawResponse(rawOut, 200, "OK", "text/html; charset=utf-8", htmlBytes)
+                    }
+                    method == "GET" && subRoute == "/api/backup-export" -> {
+                        val backupBytes = buildDesktopBackupJson().toString(2).toByteArray(Charsets.UTF_8)
+                        writeRawResponse(
+                            rawOut,
+                            200,
+                            "OK",
+                            "application/json; charset=utf-8",
+                            backupBytes,
+                            extraHeaders = mapOf("Content-Disposition" to "attachment; filename=\"dicore-caros-backup.json\"")
+                        )
+                    }
+                    method == "POST" && subRoute == "/api/push-config" -> {
+                        val bodyJson = readBoundedJsonBody(rawIn, contentLength)
+                        val res = applyPushedConfig(bodyJson)
+                        writeJsonResponse(rawOut, if (res.optBoolean("ok")) 200 else 400, "OK", res)
+                    }
+                    method == "POST" && subRoute == "/api/backup-import" -> {
+                        val bodyJson = readBoundedJsonBody(rawIn, contentLength)
+                        val res = applyImportedBackup(bodyJson)
+                        writeJsonResponse(rawOut, if (res.optBoolean("ok")) 200 else 400, "OK", res)
+                    }
+                    method == "POST" && subRoute == "/api/upload-plugin" -> {
+                        if (contentLength <= 0L || contentLength > MAX_PLUGIN_ZIP_BYTES) {
+                            writeJsonResponse(
+                                rawOut,
+                                413,
+                                "Payload Too Large",
+                                JSONObject().put("ok", false).put("error", "插件 ZIP 体积必须 > 0 且 <= 4 MB")
+                            )
+                            return
+                        }
+                        val boundedZip = LimitedInputStream(rawIn, contentLength.coerceAtMost(MAX_PLUGIN_ZIP_BYTES.toLong()))
+                        val pluginsRoot = context.filesDir?.let { File(it, "plugins") }
+                        val installRes = PluginAssetUnpacker.installZipFromStream(boundedZip, pluginsRoot)
+                        if (installRes.optBoolean("ok", false)) {
+                            val pid = installRes.optString("id", "")
+                            installRes.put("message", "已安装插件 [$pid]（默认安全停用，可在插件工作室启用）")
+                            emitter.showToast("📦 已接收手机上传插件: $pid")
+                            emitter.dispatchEventToJs("plugins.changed", JSONObject().put("id", pid).put("action", "installed").toString())
+                        }
+                        writeJsonResponse(rawOut, if (installRes.optBoolean("ok")) 200 else 400, "OK", installRes)
+                    }
+                    method == "POST" && subRoute == "/api/upload-apk" -> {
+                        if (contentLength <= 0L || contentLength > MAX_APK_UPLOAD_BYTES) {
+                            writeJsonResponse(
+                                rawOut,
+                                413,
+                                "Payload Too Large",
+                                JSONObject().put("ok", false).put("error", "APK 安装包体积必须 > 0 且 <= 250 MB")
+                            )
+                            return
+                        }
+                        val rawName = headers["x-file-name"]?.let {
+                            runCatching { URLDecoder.decode(it, "UTF-8") }.getOrDefault(it)
+                        }.orEmpty()
+                        val apkRes = streamApkUploadToDisk(rawIn, contentLength, rawName)
+                        writeJsonResponse(rawOut, if (apkRes.optBoolean("ok")) 200 else 400, "OK", apkRes)
+                    }
+                    else -> {
+                        writeJsonResponse(rawOut, 404, "Not Found", JSONObject().put("ok", false).put("error", "未知端点"))
+                    }
+                }
+            }
+        }
+    }
+
+    private fun verifyPathTokenConstantTime(rawPath: String): Pair<String?, String> {
+        val expectedToken = synchronized(lock) { sessionToken }
+        if (expectedToken.length != 32 || !rawPath.startsWith("/s/")) {
+            return null to ""
+        }
+        val afterPrefix = rawPath.removePrefix("/s/")
+        val slashIdx = afterPrefix.indexOf('/')
+        val candidateToken = if (slashIdx >= 0) afterPrefix.substring(0, slashIdx) else afterPrefix
+        val subRoute = if (slashIdx >= 0) afterPrefix.substring(slashIdx) else ""
+        val matched = MessageDigest.isEqual(
+            expectedToken.toByteArray(Charsets.UTF_8),
+            candidateToken.toByteArray(Charsets.UTF_8)
+        )
+        return if (matched) expectedToken to subRoute else null to ""
+    }
+
+    private fun touchSessionActivity() {
+        synchronized(lock) {
+            lastActivityAtMs = clockMsProvider()
+        }
+    }
+
+    private fun applyPushedConfig(payload: JSONObject): JSONObject {
+        val llmBase = payload.optString("llmBase", "").trim()
+        val llmKey = payload.optString("llmKey", "").trim()
+        val llmModel = payload.optString("llmModel", "").trim()
+        val speechBase = payload.optString("speechBase", "").trim()
+        val speechKey = payload.optString("speechKey", "").trim()
+        val homeAddr = payload.optString("homeAddress", "").trim()
+        val compAddr = payload.optString("companyAddress", "").trim()
+
+        val updatedFields = mutableListOf<String>()
+
+        if (llmBase.isNotEmpty() || llmKey.isNotEmpty() || llmModel.isNotEmpty() ||
+            speechBase.isNotEmpty() || speechKey.isNotEmpty()
+        ) {
+            val curCfg = runCatching { JSONObject(RustCoreBridge.getConfig()) }.getOrElse { JSONObject() }
+            val aiPayload = JSONObject().apply {
+                put(
+                    "llm",
+                    JSONObject().apply {
+                        put("base", llmBase.ifEmpty { curCfg.optString("base_url", "https://api.deepseek.com") })
+                        if (llmKey.isNotEmpty()) put("key", llmKey)
+                        if (llmModel.isNotEmpty()) put("model", llmModel)
+                    }
+                )
+                put(
+                    "speech",
+                    JSONObject().apply {
+                        put("base", speechBase.ifEmpty { curCfg.optString("volc_speech_base", "https://openspeech.bytedance.com") })
+                        if (speechKey.isNotEmpty()) put("key", speechKey)
+                    }
+                )
+            }
+            val aiRes = runCatching { JSONObject(RustCoreBridge.saveAiApiSettings(aiPayload.toString())) }
+                .getOrElse { JSONObject().put("ok", false).put("error", it.message ?: "保存 API 失败") }
+            if (!aiRes.optBoolean("ok", false)) {
+                return JSONObject().put("ok", false).put("error", aiRes.optString("error", "API 地址或密钥格式校验未通过"))
+            }
+            if (llmKey.isNotEmpty() || llmBase.isNotEmpty() || llmModel.isNotEmpty()) updatedFields.add("大模型API")
+            if (speechKey.isNotEmpty() || speechBase.isNotEmpty()) updatedFields.add("语音API")
+        }
+
+        if (payload.has("homeAddress") && homeAddr.isNotEmpty()) {
+            RustCoreBridge.setConfig("home_address", homeAddr)
+            updatedFields.add("家的地址")
+        }
+        if (payload.has("companyAddress") && compAddr.isNotEmpty()) {
+            RustCoreBridge.setConfig("company_address", compAddr)
+            updatedFields.add("公司地址")
+        }
+
+        if (updatedFields.isEmpty()) {
+            return JSONObject().put("ok", false).put("error", "未填写任何待更新的配置字段")
+        }
+
+        val summary = "已同步更新：${updatedFields.joinToString("、")}"
+        emitter.showToast("📱 手机快传 · $summary")
+        emitter.dispatchEventToJs("host.resumed", "{}")
+        return JSONObject().put("ok", true).put("message", summary)
+    }
+
+    private fun buildDesktopBackupJson(): JSONObject {
+        RustCoreBridge.flushStorage()
+        val fullCfg = runCatching { JSONObject(RustCoreBridge.getConfig()) }.getOrElse { JSONObject() }
+        val safeCfg = JSONObject()
+        for (key in SAFE_BACKUP_CONFIG_KEYS) {
+            if (fullCfg.has(key)) {
+                safeCfg.put(key, fullCfg.get(key))
+            }
+        }
+        val safeKv = runCatching { JSONObject(RustCoreBridge.exportSafeKvJson()) }.getOrElse { JSONObject() }
+        return JSONObject()
+            .put("schema", "dicore.desktop.backup.v1")
+            .put("versionName", "0.2.5")
+            .put("exportedAtMs", System.currentTimeMillis())
+            .put("config", safeCfg)
+            .put("kv_store", safeKv)
+    }
+
+    private fun applyImportedBackup(backup: JSONObject): JSONObject {
+        if (backup.optString("schema", "") != "dicore.desktop.backup.v1") {
+            return JSONObject().put("ok", false).put("error", "备份文件 schema 标识不匹配")
+        }
+        var updatedCfgCount = 0
+        backup.optJSONObject("config")?.let { cfg ->
+            for (key in SAFE_BACKUP_CONFIG_KEYS) {
+                if (cfg.has(key) && !cfg.isNull(key)) {
+                    val r = runCatching { JSONObject(RustCoreBridge.setConfig(key, cfg.get(key).toString())) }.getOrNull()
+                    if (r?.optBoolean("ok", false) == true) updatedCfgCount++
+                }
+            }
+        }
+        val kvObj = backup.optJSONObject("kv_store") ?: JSONObject()
+        val kvRes = runCatching { JSONObject(RustCoreBridge.importSafeKvJson(kvObj.toString())) }
+            .getOrElse { JSONObject().put("ok", false).put("error", "恢复 KV 失败") }
+        if (!kvRes.optBoolean("ok", false)) {
+            return kvRes
+        }
+        val importedKv = kvRes.optInt("importedCount", 0)
+        emitter.showToast("📱 已从手机备份恢复桌面配置与报表 ($importedKv 项)")
+        emitter.dispatchEventToJs("host.resumed", "{}")
+        emitter.dispatchEventToJs("reports.updated", "{}")
+        return JSONObject()
+            .put("ok", true)
+            .put("updatedConfigCount", updatedCfgCount)
+            .put("importedKvCount", importedKv)
+    }
+
+    private fun streamApkUploadToDisk(
+        rawIn: InputStream,
+        expectedBytes: Long,
+        rawFileName: String
+    ): JSONObject {
+        val cleanName = sanitizeApkFileName(rawFileName)
+        val downloadDir = context.getExternalFilesDir("downloads")
+            ?: File(context.filesDir, "downloads")
+        runCatching { downloadDir.mkdirs() }
+        val targetFile = File(downloadDir, cleanName)
+        val tmpFile = File(downloadDir, "$cleanName.part")
+
+        return try {
+            val buffer = ByteArray(16 * 1024)
+            var remaining = expectedBytes
+            var totalWritten = 0L
+            var checkedMagic = false
+
+            FileOutputStream(tmpFile).use { fos ->
+                while (remaining > 0L) {
+                    val toRead = minOf(buffer.size.toLong(), remaining).toInt()
+                    val n = rawIn.read(buffer, 0, toRead)
+                    if (n <= 0) break
+                    if (!checkedMagic) {
+                        if (n < 4 || buffer[0] != 0x50.toByte() || buffer[1] != 0x4B.toByte()) {
+                            throw IllegalArgumentException("上传文件不是有效的 APK (ZIP) 二进制包头")
+                        }
+                        checkedMagic = true
+                    }
+                    fos.write(buffer, 0, n)
+                    remaining -= n
+                    totalWritten += n
+                    if (totalWritten > MAX_APK_UPLOAD_BYTES) {
+                        throw IllegalArgumentException("APK 流式写入超出 250 MB 安全上限")
+                    }
+                }
+                fos.fd.sync()
+            }
+            if (totalWritten <= 4L || remaining != 0L) {
+                runCatching { tmpFile.delete() }
+                return JSONObject().put("ok", false).put("error", "APK 传输未完整结束")
+            }
+            if (targetFile.exists()) runCatching { targetFile.delete() }
+            if (!tmpFile.renameTo(targetFile)) {
+                tmpFile.copyTo(targetFile, overwrite = true)
+                tmpFile.delete()
+            }
+
+            promptUserInstallApkOnCarScreen(targetFile)
+            val mbStr = String.format(Locale.US, "%.2f", totalWritten / 1_048_576.0)
+            JSONObject()
+                .put("ok", true)
+                .put("fileName", cleanName)
+                .put("bytes", totalWritten)
+                .put("path", targetFile.absolutePath)
+                .put("message", "已传输至车机 ($mbStr MB)，请在车机屏幕点击确认安装")
+        } catch (t: Throwable) {
+            runCatching { tmpFile.delete() }
+            JSONObject().put("ok", false).put("error", t.message ?: "APK 落盘失败")
+        }
+    }
+
+    private fun promptUserInstallApkOnCarScreen(apkFile: File) {
+        val testHook = apkConfirmHookForTest
+        if (testHook != null) {
+            testHook.invoke(apkFile)
+            return
+        }
+        val mbStr = String.format(Locale.US, "%.1f", apkFile.length() / 1_048_576.0)
+        emitter.showToast("📱 已收到手机传来的 ${apkFile.name} ($mbStr MB)")
+        mainHandler.post {
+            val act = MainActivity.getActiveActivity()
+            if (act == null || act.isFinishing) return@post
+            runCatching {
+                AlertDialog.Builder(act)
+                    .setTitle("收到手机传来的安装包")
+                    .setMessage("文件名：${apkFile.name}\n大小：$mbStr MB\n\n是否立即调起车机系统安装器？")
+                    .setNegativeButton("稍后") { dlg, _ -> dlg.dismiss() }
+                    .setPositiveButton("立即安装") { dlg, _ ->
+                        dlg.dismiss()
+                        launchSystemPackageInstaller(act, apkFile)
+                    }
+                    .show()
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun launchSystemPackageInstaller(activityContext: Context, apkFile: File) {
+        runCatching {
+            val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(Uri.fromFile(apkFile), "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            activityContext.startActivity(installIntent)
+        }.onFailure {
+            emitter.showToast("安装包已保存至：${apkFile.absolutePath}，可在车机文件管理中点击安装")
+        }
+    }
+
+    private fun sanitizeApkFileName(raw: String): String {
+        val base = raw.substringAfterLast('/').substringAfterLast('\\').trim()
+        val safe = base.replace(Regex("[^A-Za-z0-9._\\-\\u4e00-\\u9fa5]"), "_").take(80)
+        if (safe.isEmpty()) return "upload_${System.currentTimeMillis()}.apk"
+        return if (safe.endsWith(".apk", ignoreCase = true)) safe else "$safe.apk"
+    }
+
+    private fun readBoundedJsonBody(rawIn: InputStream, contentLength: Long): JSONObject {
+        if (contentLength <= 0L || contentLength > MAX_JSON_BODY_BYTES) {
+            throw IllegalArgumentException("JSON 请求体体积非法 ($contentLength)")
+        }
+        val buf = ByteArray(contentLength.toInt())
+        var offset = 0
+        while (offset < buf.size) {
+            val n = rawIn.read(buf, offset, buf.size - offset)
+            if (n < 0) break
+            offset += n
+        }
+        return JSONObject(String(buf, 0, offset, Charsets.UTF_8))
+    }
+
+    private fun readAsciiHeaderLine(input: InputStream, maxLen: Int): String? {
+        val baos = ByteArrayOutputStream(128)
+        while (baos.size() < maxLen) {
+            val b = input.read()
+            if (b < 0) return if (baos.size() == 0) null else baos.toString("UTF-8").trimEnd('\r')
+            if (b == '\n'.code) return baos.toString("UTF-8").trimEnd('\r')
+            baos.write(b)
+        }
+        return baos.toString("UTF-8").trimEnd('\r')
+    }
+
+    private fun writeJsonResponse(out: OutputStream, status: Int, reason: String, json: JSONObject) {
+        writeRawResponse(
+            out = out,
+            status = status,
+            reason = reason,
+            contentType = "application/json; charset=utf-8",
+            body = json.toString().toByteArray(Charsets.UTF_8)
+        )
+    }
+
+    private fun writeRawResponse(
+        out: OutputStream,
+        status: Int,
+        reason: String,
+        contentType: String,
+        body: ByteArray,
+        extraHeaders: Map<String, String> = emptyMap()
+    ) {
+        val sb = StringBuilder()
+        sb.append("HTTP/1.1 $status $reason\r\n")
+        sb.append("Content-Type: $contentType\r\n")
+        sb.append("Content-Length: ${body.size}\r\n")
+        sb.append("Cache-Control: no-store\r\n")
+        sb.append("X-Frame-Options: DENY\r\n")
+        sb.append("Connection: close\r\n")
+        for ((k, v) in extraHeaders) {
+            sb.append("$k: $v\r\n")
+        }
+        sb.append("\r\n")
+        out.write(sb.toString().toByteArray(Charsets.UTF_8))
+        out.write(body)
+        out.flush()
+    }
+
+    private fun resolveLanIpv4OrNull(): String? {
+        return try {
+            val nics = NetworkInterface.getNetworkInterfaces() ?: return null
+            while (nics.hasMoreElements()) {
+                val ni = nics.nextElement() ?: continue
+                if (!ni.isUp || ni.isLoopback) continue
+                val addrs = ni.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val addr = addrs.nextElement()
+                    if (addr is Inet4Address && !addr.isLoopbackAddress && addr.isSiteLocalAddress) {
+                        val ip = addr.hostAddress
+                        if (!ip.isNullOrBlank()) return ip
+                    }
+                }
+            }
+            null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private class LimitedInputStream(
+        private val delegate: InputStream,
+        private var remaining: Long
+    ) : InputStream() {
+        override fun read(): Int {
+            if (remaining <= 0L) return -1
+            val b = delegate.read()
+            if (b >= 0) remaining--
+            return b
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            if (remaining <= 0L) return -1
+            val maxRead = minOf(len.toLong(), remaining).toInt()
+            val n = delegate.read(b, off, maxRead)
+            if (n > 0) remaining -= n
+            return n
+        }
+    }
+}

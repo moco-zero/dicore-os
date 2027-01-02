@@ -20,6 +20,7 @@ import cc.dicore.caros.ffi.RustCoreBridge
 import cc.dicore.caros.ffi.TelemetryPollDelta
 import cc.dicore.caros.hardware.BridgeOperatingMode
 import cc.dicore.caros.hardware.BydRawBridge
+import cc.dicore.caros.hardware.CabinLinkageCoordinator
 import cc.dicore.caros.hardware.RealCarPollCadenceController
 import cc.dicore.caros.hardware.ScreenRotationCoordinator
 import cc.dicore.caros.overlay.GlobalBarService
@@ -116,6 +117,7 @@ class MainActivity : Activity(), HostEventEmitter {
         private set
     lateinit var bydRawBridge: BydRawBridge
         private set
+    private lateinit var cabinLinkageCoordinator: CabinLinkageCoordinator
 
     val touchController = TouchPassThroughController()
     internal val realCarPollCadence = RealCarPollCadenceController()
@@ -192,6 +194,18 @@ class MainActivity : Activity(), HostEventEmitter {
             bydRawBridge = bydRawBridge,
             pipHostProvider = { layer0PipHost },
             emitter = this
+        )
+        cabinLinkageCoordinator = CabinLinkageCoordinator(
+            context = applicationContext,
+            emitter = this,
+            seatActionExecutor = { action, level ->
+                val res = carOsBridge.bydDelegate.actionFor(
+                    "__dashboard__",
+                    action,
+                    JSONObject().put("level", level).toString()
+                )
+                runCatching { JSONObject(res).optBoolean("ok", false) }.getOrDefault(false)
+            }
         )
 
         layer1DashboardWeb = CarDashboardWebView(
@@ -399,6 +413,9 @@ class MainActivity : Activity(), HostEventEmitter {
             telemetrySchedule = null
         }
         mainHandler.removeCallbacks(triggerStudioEscapeRunnable)
+        if (::cabinLinkageCoordinator.isInitialized) {
+            runCatching { cabinLinkageCoordinator.onBeforeHostStandby() }
+        }
         RustCoreBridge.setTelemetryActive(false)
         // 切入后台或车机 STR 熄火待机前立即同步刷盘所有待防抖落盘的 KV 键值，确保零丢数据
         runCatching { RustCoreBridge.flushStorage() }
@@ -416,6 +433,9 @@ class MainActivity : Activity(), HostEventEmitter {
         runCatching { telemetryWorker.shutdownNow() }
         runCatching { RustCoreBridge.flushStorage() }
         mainHandler.removeCallbacksAndMessages(null)
+        if (::cabinLinkageCoordinator.isInitialized) {
+            runCatching { cabinLinkageCoordinator.release() }
+        }
         if (::carOsBridge.isInitialized) {
             runCatching { carOsBridge.shutdown() }
         }
@@ -609,6 +629,9 @@ class MainActivity : Activity(), HostEventEmitter {
             emitTelemetryDelta(initialDelta)
         } else {
             val fallbackJson = RustCoreBridge.getBydTelemetry()
+            if (::cabinLinkageCoordinator.isInitialized) {
+                cabinLinkageCoordinator.onTelemetryUpdated(fallbackJson)
+            }
             dispatchEventToJs("car.telemetry", fallbackJson)
             dispatchEventToJs("car.peripherals", fallbackJson)
         }
@@ -617,6 +640,9 @@ class MainActivity : Activity(), HostEventEmitter {
 
     private fun emitTelemetryDelta(delta: TelemetryPollDelta) {
         MapDayNightSyncHelper.onTelemetryUpdated(applicationContext, delta.telemetryJson)
+        if (::cabinLinkageCoordinator.isInitialized) {
+            cabinLinkageCoordinator.onTelemetryUpdated(delta.telemetryJson)
+        }
         dispatchEventToJs("car.telemetry", delta.telemetryJson)
         if (delta.peripheralChanged) {
             dispatchEventToJs("car.peripherals", delta.telemetryJson)

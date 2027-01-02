@@ -5,6 +5,7 @@ import android.content.res.Configuration
 import android.webkit.JavascriptInterface
 import cc.dicore.caros.ffi.RustCoreBridge
 import cc.dicore.caros.hardware.BydRawBridge
+import cc.dicore.caros.lan.LanCompanionServer
 import cc.dicore.caros.pip.MapDayNightSyncHelper
 import cc.dicore.caros.pip.PipDisplayHost
 import org.json.JSONArray
@@ -51,6 +52,7 @@ class CarOSNativeBridge(
     val systemDelegate = SystemMediaDelegate(context, bydRawBridge, pipHostProvider, emitter)
     val bydDelegate = BydBridgeDelegate(bydRawBridge, emitter) { task -> submitIo(task) }
     val sysProviderDelegate = SysProviderDelegate(context, emitter)
+    val lanCompanionServer = LanCompanionServer(context, emitter)
     private val contextRegistry = PluginContextRegistry()
 
     /** 重置当前桌面页面会话并吊销全部旧插件句柄（由 `CarDashboardWebView` 页面重新加载时触发）。 */
@@ -135,8 +137,9 @@ class CarOSNativeBridge(
         return true
     }
 
-    /** 释放桥接后台 I/O 线程池（由 `MainActivity.onDestroy()` 统一调用）。 */
+    /** 释放桥接后台 I/O 线程池与局域网快传临时监听端口（由 `MainActivity.onDestroy()` 统一调用）。 */
     fun shutdown() {
+        runCatching { lanCompanionServer.stopSession() }
         runCatching { ioExecutor.shutdownNow() }
     }
 
@@ -778,6 +781,20 @@ class CarOSNativeBridge(
     fun openSystemPageFor(callerToken: String?, page: String?): Boolean {
         if (!BridgeAccessGuard.verifySysControl(contextRegistry, callerToken)) return false
         return systemDelegate.openSystemPage(page.orEmpty())
+    }
+
+    @JavascriptInterface
+    fun lanCompanionControl(action: String?): String = lanCompanionControlFor("", action)
+
+    @JavascriptInterface
+    fun lanCompanionControlFor(callerToken: String?, action: String?): String {
+        BridgeAccessGuard.checkSysControlOrDeniedJson(contextRegistry, callerToken, allowDashboard = false)
+            ?.let { return it }
+        return when (action?.trim()?.lowercase()) {
+            "start" -> lanCompanionServer.startSession().toString()
+            "stop" -> lanCompanionServer.stopSession().toString()
+            else -> lanCompanionServer.statusJson().toString()
+        }
     }
 
     @JavascriptInterface

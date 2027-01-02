@@ -33,6 +33,9 @@ const BUILTIN_KV_DEFAULTS: &[(&str, &str)] = &[
     ("keys.master_enabled", "true"),
     ("keys.vol_click_play", "true"),
     ("linkage.wiper_mirror", "true"),
+    ("linkage.seasonal_seat_auto", "false"),
+    ("linkage.r_gear_duck_vol", "true"),
+    ("linkage.p_window_alert", "true"),
     ("linkage.r_drop_half", "true"),
     ("linkage.restore_media_vol", "12"),
     ("linkage.restore_nav_vol", "6"),
@@ -143,6 +146,76 @@ impl KvStore {
         }
         let val = self.get_kv(key, "");
         Ok(redact_sensitive_text(&val, &[]))
+    }
+
+    /// 判断是否为已知安全的方向盘方控按键配置键（虽前缀为 `keys.` 但不含任何凭据密钥）。
+    fn is_safe_steering_preference_key(key: &str) -> bool {
+        matches!(
+            key,
+            "keys.master_enabled"
+                | "keys.vol_click_play"
+                | "keys.bindings"
+                | "keys.ctrl_notice"
+                | "keys.speed_vol"
+                | "keys.avc_link"
+                | "keys.ac_link"
+        )
+    }
+
+    /// 导出全部非敏感常规 KV 键值快照对象（含主题、方控绑定、联动规则与行程补能报表，自动剔除一切含密钥/令牌特征的键）。
+    pub fn export_non_secret_json(&self) -> serde_json::Value {
+        let mut map = serde_json::Map::new();
+        for (k, v) in &self.entries {
+            if !Self::is_safe_steering_preference_key(k) && is_sensitive_kv_key(k) {
+                continue;
+            }
+            map.insert(k.clone(), serde_json::Value::String(v.clone()));
+        }
+        serde_json::Value::Object(map)
+    }
+
+    /// 从备份 JSON 对象批量恢复非敏感常规 KV 键值并触发落盘，返回实际导入的条目数。
+    pub fn import_non_secret_json(
+        &mut self,
+        kv_obj: &serde_json::Value,
+    ) -> Result<usize, DiCoreError> {
+        let obj = kv_obj
+            .as_object()
+            .ok_or_else(|| DiCoreError::InvalidPayload {
+                reason: "备份数据中的 kv_store 字段必须为 JSON 对象".to_string(),
+            })?;
+        if obj.len() > 2_048 {
+            return Err(DiCoreError::InvalidPayload {
+                reason: "备份 KV 条目数量超出安全上限 (2048)".to_string(),
+            });
+        }
+        let mut imported = 0usize;
+        for (raw_k, raw_v) in obj {
+            let k = raw_k.trim();
+            if k.is_empty()
+                || k.len() > 160
+                || k.contains("..")
+                || (!Self::is_safe_steering_preference_key(k) && is_sensitive_kv_key(k))
+            {
+                continue;
+            }
+            let Some(val_str) = raw_v.as_str() else {
+                continue;
+            };
+            if val_str.len() > 512_000 {
+                continue;
+            }
+            self.entries.insert(k.to_string(), val_str.to_string());
+            imported += 1;
+        }
+        if imported > 0 {
+            if let Some(ref path) = self.storage_path {
+                self.flusher
+                    .schedule_flush(path.clone(), self.entries.clone())?;
+                self.flusher.flush_now()?;
+            }
+        }
+        Ok(imported)
     }
 }
 

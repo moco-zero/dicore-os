@@ -12,7 +12,10 @@ pub mod rule;
 pub mod steering_keys;
 pub mod turn_signal;
 
-pub use cabin_assist::CabinAssistProcessor;
+pub use cabin_assist::{
+    CabinAssistProcessor, DmICabinLinkageAction, DmICabinLinkageInput, DmICabinLinkageTracker,
+    SeasonalSeatMode,
+};
 pub use clock::{Clock, SystemClock, VirtualClock};
 pub use dicore_protocol::DICORE_PROTOCOL_VERSION;
 pub use engine::{validate_whitelisted_write, AutomationEngine};

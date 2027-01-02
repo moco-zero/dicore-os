@@ -520,3 +520,51 @@ fn test_l1_save_ai_settings_payload_transactional_clone_on_write_and_cross_origi
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_v025_kv_store_export_and_import_non_secret_backup_filters_secrets() {
+    let dir = env::temp_dir().join("dicore_test_kv_safe_backup");
+    let _ = fs::remove_dir_all(&dir);
+    let kv_path = dir.join("kv_store.json");
+    let mut kv = KvStore::load_or_default(&kv_path);
+
+    kv.set_kv("theme.slot", "9").expect("set theme");
+    kv.set_kv("keys.bindings", "{\"singleRotate\":\"toggle_theme\"}")
+        .expect("set steering bindings");
+    kv.set_kv("linkage.r_gear_duck_vol", "true")
+        .expect("set r duck");
+    kv.set_kv("custom_api_key", "sk-shouldNeverBeExported")
+        .expect("set secret-like key");
+    kv.set_kv("auth_token_cache", "secret_tok")
+        .expect("set token-like key");
+
+    let exported = kv.export_non_secret_json();
+    assert_eq!(exported.get("theme.slot"), Some(&json!("9")));
+    assert_eq!(
+        exported.get("keys.bindings"),
+        Some(&json!("{\"singleRotate\":\"toggle_theme\"}"))
+    );
+    assert_eq!(
+        exported.get("linkage.r_gear_duck_vol"),
+        Some(&json!("true"))
+    );
+    assert!(
+        exported.get("custom_api_key").is_none() && exported.get("auth_token_cache").is_none(),
+        "导出备份 JSON 必须 100% 剔除含密钥/令牌特征的敏感键"
+    );
+
+    let mut target_kv = KvStore::new();
+    let count = target_kv
+        .import_non_secret_json(&json!({
+            "theme.slot": "3",
+            "reports.trips": "[{\"id\":\"t1\",\"km\":18.6}]",
+            "injected_api_key": "sk-blockedOnImport",
+            "../bad": "blocked"
+        }))
+        .expect("import should succeed");
+    assert_eq!(count, 2);
+    assert_eq!(target_kv.get_kv("theme.slot", ""), "3");
+    assert_eq!(target_kv.get_kv("injected_api_key", ""), "");
+
+    let _ = fs::remove_dir_all(&dir);
+}

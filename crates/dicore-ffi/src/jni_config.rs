@@ -147,6 +147,42 @@ pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeFlushStorag
     into_jstring(&env, &out)
 }
 
+/// 导出全量非密钥常规 KV 快照 JSON（仅供宿主受 `sys.control` + 一次性会话令牌保护的局域网备份服务调用）。
+#[no_mangle]
+pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeExportSafeKvJson(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) -> jstring {
+    let out = run_guarded_direct_json(|| {
+        with_global_runtime(|rt| Ok(rt.kv_store.export_non_secret_json()))
+    });
+    into_jstring(&env, &out)
+}
+
+/// 批量导入恢复非密钥常规 KV 快照 JSON（自动过滤任何敏感密钥键并同步刷盘）。
+#[no_mangle]
+pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeImportSafeKvJson(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    kv_json: JString<'_>,
+) -> jstring {
+    let out = run_guarded_direct_json(|| {
+        let raw = read_jstring(&mut env, &kv_json)?;
+        let parsed: Value =
+            serde_json::from_str(&raw).map_err(|e| DiCoreError::InvalidPayload {
+                reason: format!("解析备份 KV JSON 失败: {e}"),
+            })?;
+        with_global_runtime(|rt| {
+            let count = rt.kv_store.import_non_secret_json(&parsed)?;
+            Ok(json!({
+                "ok": true,
+                "importedCount": count,
+            }))
+        })
+    });
+    into_jstring(&env, &out)
+}
+
 /// 导出 `Studio.model()` 标准脱敏模型配置 JSON。
 #[no_mangle]
 pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeStudioModel(

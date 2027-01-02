@@ -145,3 +145,108 @@ fn test_l1_non_whitelisted_and_chassis_features_100_percent_blocked() {
         assert!(validate_whitelisted_write(dangerous_code).is_err());
     }
 }
+
+#[test]
+fn test_v025_song_plus_dmi_seasonal_seat_reverse_duck_and_park_window_alert() {
+    use crate::cabin_assist::{
+        DmICabinLinkageAction, DmICabinLinkageInput, DmICabinLinkageTracker,
+    };
+
+    // 1. 冬季低温 (6.0℃ <= 10℃) 冷启动首次读到真实 innerTemp -> 开启加热 2 挡，满 15 分钟自动降为 1 挡
+    let mut winter_tracker = DmICabinLinkageTracker::new();
+    let mut inp = DmICabinLinkageInput {
+        now_ms: 1_000,
+        seasonal_seat_enabled: true,
+        r_gear_duck_enabled: true,
+        p_window_alert_enabled: true,
+        inner_temp_c: Some(6.0),
+        driver_seat_heat: Some(0),
+        driver_seat_vent: Some(0),
+        gear: Some("P"),
+        door_duck_active: false,
+        driver_belt: Some(true),
+        any_window_open: Some(false),
+        current_music_vol: 11,
+    };
+    let act_start = winter_tracker.evaluate_tick(&inp);
+    assert!(matches!(
+        act_start.as_slice(),
+        [DmICabinLinkageAction::SetDriverSeatHeat { level: 2, .. }]
+    ));
+
+    // 总线回传已进入 2 挡，运行 15 分钟后自动降为 1 挡
+    inp.now_ms += 2_000;
+    inp.driver_seat_heat = Some(2);
+    assert!(winter_tracker.evaluate_tick(&inp).is_empty());
+
+    inp.now_ms += DmICabinLinkageTracker::SEAT_STEP_DOWN_DURATION_MS;
+    let act_step = winter_tracker.evaluate_tick(&inp);
+    assert!(matches!(
+        act_step.as_slice(),
+        [DmICabinLinkageAction::SetDriverSeatHeat { level: 1, .. }]
+    ));
+
+    // 2. 夏季高温 (33.0℃ >= 30℃) 开启通风 2 挡，期间车主手动改到 3 挡 -> 立即退出自动接管（满 15 分钟不再强降 1 挡）
+    let mut summer_tracker = DmICabinLinkageTracker::new();
+    inp.now_ms = 10_000;
+    inp.inner_temp_c = Some(33.0);
+    inp.driver_seat_vent = Some(0);
+    let summer_start = summer_tracker.evaluate_tick(&inp);
+    assert!(matches!(
+        summer_start.as_slice(),
+        [DmICabinLinkageAction::SetDriverSeatVent { level: 2, .. }]
+    ));
+    inp.now_ms += 1_000;
+    inp.driver_seat_vent = Some(2);
+    summer_tracker.evaluate_tick(&inp);
+    // 车主手动切为 3 挡
+    inp.now_ms += 2_000;
+    inp.driver_seat_vent = Some(3);
+    assert!(summer_tracker.evaluate_tick(&inp).is_empty());
+    assert!(summer_tracker.is_seat_manual_overridden());
+    inp.now_ms += DmICabinLinkageTracker::SEAT_STEP_DOWN_DURATION_MS + 5_000;
+    assert!(
+        summer_tracker.evaluate_tick(&inp).is_empty(),
+        "人工手动调挡后严禁在 15 分钟时强行降回 1 挡"
+    );
+
+    // 3. 挂 R 挡倒车自动将音量从 11 压低至 3，切 D 挡平滑恢复 11
+    inp.gear = Some("R");
+    inp.current_music_vol = 11;
+    let r_acts = winter_tracker.evaluate_tick(&inp);
+    assert!(matches!(
+        r_acts.as_slice(),
+        [DmICabinLinkageAction::SetMusicVolume { target_vol: 3, .. }]
+    ));
+    inp.current_music_vol = 3;
+    inp.gear = Some("D");
+    let d_acts = winter_tracker.evaluate_tick(&inp);
+    assert!(matches!(
+        d_acts.as_slice(),
+        [DmICabinLinkageAction::SetMusicVolume { target_vol: 11, .. }]
+    ));
+
+    // 4. 挂 P 挡主驾解安全带 (true -> false) 且存在未关严车窗 -> 立即提醒，60 秒冷却期内不重复轰炸
+    inp.gear = Some("P");
+    inp.driver_belt = Some(true);
+    inp.any_window_open = Some(true);
+    winter_tracker.evaluate_tick(&inp);
+
+    inp.now_ms += 1_000;
+    inp.driver_belt = Some(false);
+    let win_acts = winter_tracker.evaluate_tick(&inp);
+    assert_eq!(
+        win_acts,
+        vec![DmICabinLinkageAction::AlertUnclosedWindow {
+            message: "请注意，检测到车窗尚未关严".to_string()
+        }]
+    );
+
+    // 冷却期内再次系带解带不重复触发，满 60 秒后恢复可提醒
+    inp.now_ms += 10_000;
+    inp.driver_belt = Some(true);
+    winter_tracker.evaluate_tick(&inp);
+    inp.now_ms += 1_000;
+    inp.driver_belt = Some(false);
+    assert!(winter_tracker.evaluate_tick(&inp).is_empty());
+}

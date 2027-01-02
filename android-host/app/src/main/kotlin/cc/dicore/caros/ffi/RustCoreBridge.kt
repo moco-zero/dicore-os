@@ -506,6 +506,14 @@ object RustCoreBridge {
     fun flushStorage(): String =
         if (isNativeLoaded) nativeFlushStorage() else JvmFallbackState.flushStorage()
 
+    /** 导出全量非敏感常规 KV 快照 JSON（供局域网手机扫码备份导出使用）。 */
+    fun exportSafeKvJson(): String =
+        if (isNativeLoaded) nativeExportSafeKvJson() else JvmFallbackState.exportSafeKvJson()
+
+    /** 从备份 JSON 恢复非敏感常规 KV 快照（自动过滤任何敏感密钥键并同步刷盘）。 */
+    fun importSafeKvJson(kvJson: String): String =
+        if (isNativeLoaded) nativeImportSafeKvJson(kvJson) else JvmFallbackState.importSafeKvJson(kvJson)
+
     fun studioModel(): String = if (isNativeLoaded) {
         nativeStudioModel()
     } else {
@@ -635,6 +643,8 @@ object RustCoreBridge {
     @JvmStatic private external fun nativeGetKv(key: String, defVal: String): String
     @JvmStatic private external fun nativeSetKv(key: String, value: String): String
     @JvmStatic private external fun nativeFlushStorage(): String
+    @JvmStatic private external fun nativeExportSafeKvJson(): String
+    @JvmStatic private external fun nativeImportSafeKvJson(kvJson: String): String
     @JvmStatic private external fun nativeStudioModel(): String
     @JvmStatic private external fun nativeStudioStageKey(url: String, key: String): String
     @JvmStatic private external fun nativeStudioDiscardKey(): String
