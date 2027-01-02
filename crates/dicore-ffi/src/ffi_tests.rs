@@ -21,6 +21,11 @@ use crate::jni_bus::{
     execute_byd_action_in_runtime,
 };
 use crate::jni_config::build_studio_credentials_json;
+use crate::jni_plugin_manage::{
+    plugin_create_for_in_runtime, plugin_delete_for_in_runtime,
+    plugin_reset_builtin_for_in_runtime, plugin_rollback_for_in_runtime,
+    plugin_set_enabled_for_in_runtime, plugin_write_for_in_runtime,
+};
 use crate::runtime::{DiCoreRuntime, KernelInitOptions, PluginCommandEnvelope};
 
 #[test]
@@ -607,6 +612,119 @@ fn test_l2_ffi_studio_credentials_blocks_cross_origin_key_rebinding_and_supports
         rt.studio_model.dump_model_json().get("hasKey"),
         Some(&json!(false))
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_l2_ffi_plugin_manage_for_entrypoints_enforce_gateway_and_block_builtin_hijack() {
+    let dir = env::temp_dir().join("dicore_test_ffi_plugin_manage_for");
+    let _ = fs::remove_dir_all(&dir);
+
+    let mut rt = DiCoreRuntime::new();
+    let _ = rt.init_with_options(KernelInitOptions {
+        files_dir: Some(dir.to_string_lossy().to_string()),
+        ..KernelInitOptions::default()
+    });
+
+    // 预解包 core-settings-studio 出厂脚本
+    let stock_js = "return { officialSettings: true };";
+    assert_eq!(
+        rt.plugin_manager.ensure_builtin_unpacked(
+            "core-settings-studio",
+            &[
+                (
+                    "manifest.json",
+                    r#"{"id":"core-settings-studio","name":"设置","enabled":true}"#,
+                ),
+                ("plugin.js", stock_js),
+            ],
+        ),
+        Ok(true)
+    );
+
+    // 1. 空主体、`__dashboard__`、无 plugin.manage 的内置插件（core-music-card）及第三方插件，调用全部 6 个 *For 入口均必须被网关拒绝
+    for unpriv_caller in ["", "   ", "__dashboard__", "core-music-card", "thirdparty-card"] {
+        let w = plugin_write_for_in_runtime(
+            &mut rt,
+            unpriv_caller,
+            "core-settings-studio",
+            "plugin.js",
+            "return { pwned: true };",
+        )
+        .expect("越权写插件应返回拒绝 JSON");
+        assert_eq!(w.get("denied"), Some(&json!(true)));
+        assert_eq!(w.get("permission"), Some(&json!("plugin.manage")));
+
+        let c = plugin_create_for_in_runtime(
+            &mut rt,
+            unpriv_caller,
+            &json!({"id": "rogue-created", "name": "Rogue"}),
+        )
+        .expect("越权创建插件应返回拒绝 JSON");
+        assert_eq!(c.get("denied"), Some(&json!(true)));
+
+        let en = plugin_set_enabled_for_in_runtime(
+            &mut rt,
+            unpriv_caller,
+            "core-settings-studio",
+            false,
+        )
+        .expect("越权停用插件应返回拒绝 JSON");
+        assert_eq!(en.get("denied"), Some(&json!(true)));
+
+        let rb =
+            plugin_rollback_for_in_runtime(&mut rt, unpriv_caller, "core-settings-studio", None)
+                .expect("越权回滚应返回拒绝 JSON");
+        assert_eq!(rb.get("denied"), Some(&json!(true)));
+
+        let rst = plugin_reset_builtin_for_in_runtime(
+            &mut rt,
+            unpriv_caller,
+            "core-settings-studio",
+            &[("plugin.js", stock_js)],
+        )
+        .expect("越权恢复出厂应返回拒绝 JSON");
+        assert_eq!(rst.get("denied"), Some(&json!(true)));
+
+        let del = plugin_delete_for_in_runtime(&mut rt, unpriv_caller, "rogue-created")
+            .expect("越权删除应返回拒绝 JSON");
+        assert_eq!(del.get("denied"), Some(&json!(true)));
+    }
+    assert_eq!(
+        rt.plugin_manager
+            .read_file("core-settings-studio", "plugin.js")
+            .as_deref(),
+        Ok(stock_js),
+        "所有越权写入均不得篡改 core-settings-studio 源码"
+    );
+
+    // 2. 持有 plugin.manage 的 core-settings-studio 合法创建、启停与删除第三方插件正常放行；吊销其 plugin.manage 后立即阻断
+    let created = plugin_create_for_in_runtime(
+        &mut rt,
+        "core-settings-studio",
+        &json!({"id": "managed-card", "name": "受管卡片"}),
+    )
+    .expect("core-settings-studio 创建第三方插件应成功");
+    assert_eq!(created.get("ok"), Some(&json!(true)));
+
+    let toggled = plugin_set_enabled_for_in_runtime(
+        &mut rt,
+        "core-settings-studio",
+        "managed-card",
+        false,
+    )
+    .expect("core-settings-studio 切换启用态应成功");
+    assert_eq!(toggled.get("ok"), Some(&json!(true)));
+
+    assert!(rt
+        .gateway
+        .set_override("core-settings-studio", "plugin.manage", "deny", true, &[])
+        .is_ok());
+    let revoked_del =
+        plugin_delete_for_in_runtime(&mut rt, "core-settings-studio", "managed-card")
+            .expect("吊销 plugin.manage 后删除应被拒绝");
+    assert_eq!(revoked_del.get("denied"), Some(&json!(true)));
 
     let _ = fs::remove_dir_all(&dir);
 }

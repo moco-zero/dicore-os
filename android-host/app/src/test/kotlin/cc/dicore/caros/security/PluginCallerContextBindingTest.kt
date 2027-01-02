@@ -419,6 +419,20 @@ class PluginCallerContextBindingTest {
                 val res = JSONObject(RustCoreBridge.pluginResetBuiltin(badResetId, """{"plugin.js":"return {};"}"""))
                 assertFalse("pluginResetBuiltin 必须硬拒绝非内置 ID: $badResetId", res.optBoolean("ok", true))
             }
+
+            // 6. 直调 JNI/RustCoreBridge *For 入口时，无 plugin.manage 的主体（含空串、__dashboard__、普通内置插件与第三方插件）必须被网关拒绝
+            val originalSettingsJs = RustCoreBridge.pluginRead("core-settings-studio", "plugin.js")
+            for (unprivCaller in listOf("", "__dashboard__", "core-music-card", "thirdparty-card")) {
+                assertTrue(JSONObject(RustCoreBridge.pluginWriteFor(unprivCaller, "core-settings-studio", "plugin.js", "pwned")).optBoolean("denied", false))
+                assertTrue(JSONObject(RustCoreBridge.pluginCreateFor(unprivCaller, """{"id":"jni-rogue"}""")).optBoolean("denied", false))
+                assertTrue(JSONObject(RustCoreBridge.pluginSetEnabledFor(unprivCaller, "core-settings-studio", false)).optBoolean("denied", false))
+                assertTrue(JSONObject(RustCoreBridge.pluginRollbackFor(unprivCaller, "core-settings-studio")).optBoolean("denied", false))
+                assertTrue(JSONObject(RustCoreBridge.pluginResetBuiltinFor(unprivCaller, "core-settings-studio", """{"plugin.js":"x"}""")).optBoolean("denied", false))
+                assertTrue(JSONObject(RustCoreBridge.pluginDeleteFor(unprivCaller, "jni-rogue")).optBoolean("denied", false))
+            }
+            assertEquals("越权调用 RustCoreBridge.pluginWriteFor 绝不能篡改 core-settings-studio 源码", originalSettingsJs, RustCoreBridge.pluginRead("core-settings-studio", "plugin.js"))
+            assertTrue(JSONObject(RustCoreBridge.pluginCreateFor("core-settings-studio", """{"id":"jni-managed-ok","name":"受管插件"}""")).optBoolean("ok", false))
+            assertTrue(JSONObject(RustCoreBridge.pluginDeleteFor("core-settings-studio", "jni-managed-ok")).optBoolean("ok", false))
         } finally {
             bridge.shutdown()
         }

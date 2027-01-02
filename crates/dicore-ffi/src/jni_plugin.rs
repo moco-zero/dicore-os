@@ -431,7 +431,7 @@ pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeGetDiagnost
     into_jstring(&env, &out)
 }
 
-fn parse_file_map(raw_json: &str) -> Result<Vec<(String, String)>, DiCoreError> {
+pub(crate) fn parse_file_map(raw_json: &str) -> Result<Vec<(String, String)>, DiCoreError> {
     let parsed: Value =
         serde_json::from_str(raw_json).map_err(|e| DiCoreError::InvalidPayload {
             reason: format!("解析内置插件文件映射 JSON 失败: {e}"),

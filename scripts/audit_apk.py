@@ -51,6 +51,7 @@ REQUIRED_JNI_SYMBOLS = [
     b"Java_cc_dicore_caros_ffi_RustCoreBridge_nativeApplyRealSignalsPatchIfChanged",
     b"Java_cc_dicore_caros_ffi_RustCoreBridge_nativeLoadReflectedFids",
     b"Java_cc_dicore_caros_ffi_RustCoreBridge_nativePluginsList",
+    b"Java_cc_dicore_caros_ffi_RustCoreBridge_nativePluginWriteFor",
     b"Java_cc_dicore_caros_ffi_RustCoreBridge_nativeFlushStorage",
 ]
 REQUIRED_CORE_ASSETS = [

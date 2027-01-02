@@ -313,6 +313,19 @@ object RustCoreBridge {
             JvmFallbackState.pluginWrite(pluginId, fileName, content)
         }
 
+    fun pluginWriteFor(
+        callerPluginId: String,
+        pluginId: String,
+        fileName: String,
+        content: String
+    ): String = if (isNativeLoaded) {
+        nativePluginWriteFor(callerPluginId, pluginId, fileName, content)
+    } else {
+        val chk = JSONObject(JvmFallbackState.checkDomain(callerPluginId, "plugin.manage"))
+        if (!chk.optBoolean("ok", false)) chk.toString()
+        else JvmFallbackState.pluginWrite(pluginId, fileName, content)
+    }
+
     fun pluginReplaceIfCurrent(
         pluginId: String,
         fileName: String,
@@ -336,16 +349,45 @@ object RustCoreBridge {
         JvmFallbackState.pluginCreate(specJson)
     }
 
+    fun pluginCreateFor(callerPluginId: String, specJson: String): String = if (isNativeLoaded) {
+        nativePluginCreateFor(callerPluginId, specJson)
+    } else {
+        val chk = JSONObject(JvmFallbackState.checkDomain(callerPluginId, "plugin.manage"))
+        if (!chk.optBoolean("ok", false)) chk.toString()
+        else JvmFallbackState.pluginCreate(specJson)
+    }
+
     fun pluginSetEnabled(pluginId: String, enabled: Boolean): String = if (isNativeLoaded) {
         nativePluginSetEnabled(pluginId, enabled)
     } else {
-        """{"ok":true,"id":"$pluginId","enabled":$enabled}"""
+        JvmFallbackState.pluginSetEnabled(pluginId, enabled)
     }
+
+    fun pluginSetEnabledFor(callerPluginId: String, pluginId: String, enabled: Boolean): String =
+        if (isNativeLoaded) {
+            nativePluginSetEnabledFor(callerPluginId, pluginId, enabled)
+        } else {
+            val chk = JSONObject(JvmFallbackState.checkDomain(callerPluginId, "plugin.manage"))
+            if (!chk.optBoolean("ok", false)) chk.toString()
+            else JvmFallbackState.pluginSetEnabled(pluginId, enabled)
+        }
 
     fun pluginRollback(pluginId: String, snapshotName: String = ""): String = if (isNativeLoaded) {
         nativePluginRollback(pluginId, snapshotName)
     } else {
         JvmFallbackState.pluginRollback(pluginId)
+    }
+
+    fun pluginRollbackFor(
+        callerPluginId: String,
+        pluginId: String,
+        snapshotName: String = ""
+    ): String = if (isNativeLoaded) {
+        nativePluginRollbackFor(callerPluginId, pluginId, snapshotName)
+    } else {
+        val chk = JSONObject(JvmFallbackState.checkDomain(callerPluginId, "plugin.manage"))
+        if (!chk.optBoolean("ok", false)) chk.toString()
+        else JvmFallbackState.pluginRollback(pluginId)
     }
 
     fun pluginResetBuiltin(pluginId: String, stockFilesJson: String): String = if (isNativeLoaded) {
@@ -354,10 +396,30 @@ object RustCoreBridge {
         JvmFallbackState.pluginResetBuiltin(pluginId, stockFilesJson)
     }
 
+    fun pluginResetBuiltinFor(
+        callerPluginId: String,
+        pluginId: String,
+        stockFilesJson: String
+    ): String = if (isNativeLoaded) {
+        nativePluginResetBuiltinFor(callerPluginId, pluginId, stockFilesJson)
+    } else {
+        val chk = JSONObject(JvmFallbackState.checkDomain(callerPluginId, "plugin.manage"))
+        if (!chk.optBoolean("ok", false)) chk.toString()
+        else JvmFallbackState.pluginResetBuiltin(pluginId, stockFilesJson)
+    }
+
     fun pluginDelete(pluginId: String): String = if (isNativeLoaded) {
         nativePluginDelete(pluginId)
     } else {
         JvmFallbackState.pluginDelete(pluginId)
+    }
+
+    fun pluginDeleteFor(callerPluginId: String, pluginId: String): String = if (isNativeLoaded) {
+        nativePluginDeleteFor(callerPluginId, pluginId)
+    } else {
+        val chk = JSONObject(JvmFallbackState.checkDomain(callerPluginId, "plugin.manage"))
+        if (!chk.optBoolean("ok", false)) chk.toString()
+        else JvmFallbackState.pluginDelete(pluginId)
     }
 
     fun checkPluginDomain(pluginId: String, domainStr: String): String = if (isNativeLoaded) {
@@ -539,13 +601,19 @@ object RustCoreBridge {
     @JvmStatic private external fun nativePluginRead(pluginId: String, fileName: String): String
     @JvmStatic private external fun nativePluginReadResult(pluginId: String, fileName: String): String
     @JvmStatic private external fun nativePluginWrite(pluginId: String, fileName: String, content: String): String
+    @JvmStatic private external fun nativePluginWriteFor(callerPluginId: String, pluginId: String, fileName: String, content: String): String
     @JvmStatic private external fun nativePluginReplaceIfCurrent(pluginId: String, fileName: String, original: String, updated: String): String
     @JvmStatic private external fun nativePluginPatchOnce(pluginId: String, fileName: String, before: String, after: String): String
     @JvmStatic private external fun nativePluginCreate(specJson: String): String
+    @JvmStatic private external fun nativePluginCreateFor(callerPluginId: String, specJson: String): String
     @JvmStatic private external fun nativePluginSetEnabled(pluginId: String, enabled: Boolean): String
+    @JvmStatic private external fun nativePluginSetEnabledFor(callerPluginId: String, pluginId: String, enabled: Boolean): String
     @JvmStatic private external fun nativePluginRollback(pluginId: String, snapshotName: String): String
+    @JvmStatic private external fun nativePluginRollbackFor(callerPluginId: String, pluginId: String, snapshotName: String): String
     @JvmStatic private external fun nativePluginResetBuiltin(pluginId: String, stockFilesJson: String): String
+    @JvmStatic private external fun nativePluginResetBuiltinFor(callerPluginId: String, pluginId: String, stockFilesJson: String): String
     @JvmStatic private external fun nativePluginDelete(pluginId: String): String
+    @JvmStatic private external fun nativePluginDeleteFor(callerPluginId: String, pluginId: String): String
     @JvmStatic private external fun nativeCheckPluginDomain(pluginId: String, domainStr: String): String
     @JvmStatic private external fun nativePrivilegeStatus(pluginId: String, privilegeCoreJson: String): String
     @JvmStatic private external fun nativePrivilegeMatrix(callerPluginId: String, privilegeCoreJson: String): String

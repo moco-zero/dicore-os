@@ -415,7 +415,7 @@ class CarOSNativeBridge(
             enforceGatewayDomain = true
         )
         if (boundPluginId == null) return deniedJson.orEmpty()
-        return RustCoreBridge.pluginWrite(id.orEmpty(), file.orEmpty(), content.orEmpty())
+        return RustCoreBridge.pluginWriteFor(boundPluginId, id.orEmpty(), file.orEmpty(), content.orEmpty())
     }
 
     @JavascriptInterface
@@ -428,8 +428,10 @@ class CarOSNativeBridge(
         val rid = reqId.orEmpty()
         val tok = callerToken.orEmpty()
         submitIo {
-            if (resolveBoundCallerForAsyncOrReject(rid, tok, "plugin.manage") == null) return@submitIo
-            val res = JSONObject(RustCoreBridge.pluginWrite(id.orEmpty(), file.orEmpty(), content.orEmpty()))
+            val boundPluginId = resolveBoundCallerForAsyncOrReject(rid, tok, "plugin.manage") ?: return@submitIo
+            val res = JSONObject(
+                RustCoreBridge.pluginWriteFor(boundPluginId, id.orEmpty(), file.orEmpty(), content.orEmpty())
+            )
             val ok = res.optBoolean("ok", false)
             emitter.dispatchRpcResult(rid, ok = ok, data = if (ok) res else null, error = res.optString("error", "").ifEmpty { null })
         }
@@ -446,7 +448,7 @@ class CarOSNativeBridge(
             enforceGatewayDomain = true
         )
         if (boundPluginId == null) return deniedJson.orEmpty()
-        return RustCoreBridge.pluginCreate(specJson.orEmpty())
+        return RustCoreBridge.pluginCreateFor(boundPluginId, specJson.orEmpty())
     }
 
     @JavascriptInterface
@@ -461,7 +463,7 @@ class CarOSNativeBridge(
             enforceGatewayDomain = true
         )
         if (boundPluginId == null) return deniedJson.orEmpty()
-        return RustCoreBridge.pluginSetEnabled(id.orEmpty(), enabled)
+        return RustCoreBridge.pluginSetEnabledFor(boundPluginId, id.orEmpty(), enabled)
     }
 
     @JavascriptInterface
@@ -475,7 +477,7 @@ class CarOSNativeBridge(
             enforceGatewayDomain = true
         )
         if (boundPluginId == null) return deniedJson.orEmpty()
-        return RustCoreBridge.pluginRollback(id.orEmpty())
+        return RustCoreBridge.pluginRollbackFor(boundPluginId, id.orEmpty())
     }
 
     @JavascriptInterface
@@ -492,7 +494,7 @@ class CarOSNativeBridge(
         val pid = id?.trim().orEmpty()
         val stockJson = PluginAssetUnpacker.readStockPluginFilesJson(context, pid)
             ?: return """{"ok":false,"error":"非内置核心插件，无法恢复出厂"}"""
-        return RustCoreBridge.pluginResetBuiltin(pid, stockJson)
+        return RustCoreBridge.pluginResetBuiltinFor(boundPluginId, pid, stockJson)
     }
 
     @JavascriptInterface
@@ -506,7 +508,7 @@ class CarOSNativeBridge(
             enforceGatewayDomain = true
         )
         if (boundPluginId == null) return deniedJson.orEmpty()
-        return RustCoreBridge.pluginDelete(id.orEmpty())
+        return RustCoreBridge.pluginDeleteFor(boundPluginId, id.orEmpty())
     }
 
     @JavascriptInterface
