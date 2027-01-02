@@ -20,12 +20,25 @@ class BydAutoController(
     private val appContext: Context,
     private val featureIds: Map<String, Int>,
     private val autoServiceProvider: () -> Any?,
-    classResolver: (String) -> Class<*> = { name -> Class.forName(name) },
-    private val localAdbProber: () -> Boolean = { RustCoreBridge.probeLocalAdb() },
-    private val localAdbExecutor: (String, Int) -> String = { cmd, timeoutMs ->
-        RustCoreBridge.execLocalAdb(cmd, timeoutMs)
-    }
+    classResolver: (String) -> Class<*>,
+    private val localAdbProber: () -> Boolean,
+    private val localAdbExecutor: (String, Int) -> String
 ) {
+
+    /** 保持与既有 3/4 参构造调用 100% JVM 字节码二进制兼容，消除跨 Flavor 增量编译缓存 ABI 漂移。 */
+    constructor(
+        appContext: Context,
+        featureIds: Map<String, Int>,
+        autoServiceProvider: () -> Any?,
+        classResolver: (String) -> Class<*> = { name -> Class.forName(name) }
+    ) : this(
+        appContext = appContext,
+        featureIds = featureIds,
+        autoServiceProvider = autoServiceProvider,
+        classResolver = classResolver,
+        localAdbProber = { RustCoreBridge.probeLocalAdb() },
+        localAdbExecutor = { cmd, timeoutMs -> RustCoreBridge.execLocalAdb(cmd, timeoutMs) }
+    )
 
     companion object {
         private const val LOCAL_ADB_FALLBACK_TIMEOUT_MS = 1500
@@ -49,6 +62,7 @@ class BydAutoController(
     )
 
     /** 在 Rust 权限与参数校验通过后，向真车 `auto` 服务或 `BYDAuto*Device` 下发物理指令。 */
+    @JvmOverloads
     fun executeQuickAction(
         rawAction: String,
         paramsJson: String,
@@ -108,6 +122,7 @@ class BydAutoController(
      * 真车通用特征读取：优先探测 `auto` 服务数组/标量接口与 `BYDAuto*Device`；
      * 仅在调用方明确获授 `sys.shell`（`allowPrivilegedAdbFallback == true`）时才允许回退特权 `LocalADB` `dumpsys auto`。
      */
+    @JvmOverloads
     fun readFeature(
         deviceAlias: String,
         featureKeyOrHex: String,
