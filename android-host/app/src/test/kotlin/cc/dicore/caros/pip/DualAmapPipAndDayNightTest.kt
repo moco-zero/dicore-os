@@ -5,7 +5,9 @@ import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
 import android.content.pm.ResolveInfo
+import android.net.Uri
 import android.view.Display
 import android.view.Surface
 import cc.dicore.caros.bridge.AppCatalogHelper
@@ -13,6 +15,8 @@ import cc.dicore.caros.bridge.CarOSNativeBridge
 import cc.dicore.caros.bridge.HostEventEmitter
 import cc.dicore.caros.ffi.RustCoreBridge
 import cc.dicore.caros.hardware.BydRawBridge
+import cc.dicore.caros.shizuku.ShizukuPrivilegeClient
+import cc.dicore.caros.shizuku.Uid2000PrivilegeEngine
 import cc.dicore.caros.ui.HoleRect
 import cc.dicore.caros.ui.TouchPassThroughController
 import org.json.JSONArray
@@ -52,6 +56,7 @@ class DualAmapPipAndDayNightTest {
     @Before
     fun setUp() {
         val ctx = RuntimeEnvironment.getApplication()
+        Uid2000PrivilegeEngine.resetForTest()
         RustCoreBridge.initKernel(useMockSource = true, filesDir = ctx.filesDir.absolutePath)
         AppCatalogHelper.clearIconCache()
         MapDayNightSyncHelper.resetForTest()
@@ -59,6 +64,7 @@ class DualAmapPipAndDayNightTest {
 
     @After
     fun tearDown() {
+        Uid2000PrivilegeEngine.resetForTest()
         AppCatalogHelper.clearIconCache()
         MapDayNightSyncHelper.resetForTest()
     }
@@ -502,7 +508,8 @@ class DualAmapPipAndDayNightTest {
         actName: String,
         label: String,
         isSystemApp: Boolean,
-        hasLauncherCategory: Boolean
+        hasLauncherCategory: Boolean,
+        versionName: String? = null
     ) {
         val appInfo = ApplicationInfo().apply {
             packageName = pkg
@@ -520,6 +527,7 @@ class DualAmapPipAndDayNightTest {
         }
         val pkgInfo = PackageInfo().apply {
             packageName = pkg
+            this.versionName = versionName
             applicationInfo = appInfo
             activities = arrayOf(actInfo)
         }
@@ -542,5 +550,212 @@ class DualAmapPipAndDayNightTest {
             else addCategory(Intent.CATEGORY_CAR_MODE)
         }
         shadowPm.addResolveInfoForIntent(globalCatIntent, ri)
+    }
+
+    @Test
+    fun testV026DeepActivityFingerprintUid2000DirectDisplayShizukuSelfHealAndFullscreenDegrade() {
+        val app = RuntimeEnvironment.getApplication()
+        val context: Context = app
+        val shadowPm = Shadows.shadowOf(context.packageManager)
+        val shadowApp = Shadows.shadowOf(app)
+        while (shadowApp.nextStartedActivity != null) { /* 清空启动队列 */ }
+
+        // 0. 验证默认 nav_map 已改为 "amap"；若车上仅装有原车百度 com.baidu.mapauto，自动回退已安装的百度包
+        assertEquals("amap", JSONObject(RustCoreBridge.getConfig()).getString("nav_map"))
+        registerMapApp(
+            shadowPm = shadowPm,
+            pkg = "com.baidu.mapauto",
+            actName = "com.baidu.mapauto.MapAutoActivity",
+            label = "百度地图",
+            isSystemApp = true,
+            hasLauncherCategory = true,
+            versionName = "5.4.0"
+        )
+
+        val pipHost = PipDisplayHost(
+            context = context,
+            sdkInt = 29,
+            virtualDisplayFactory = { _, _, _, _, _ ->
+                object : ManagedVirtualDisplay {
+                    override val displayId: Int = 15
+                    override fun resize(widthPx: Int, heightPx: Int, densityDpi: Int) {}
+                    override fun release() {}
+                }
+            },
+            surfaceValidityChecker = { true }
+        )
+        val surface = Surface(android.graphics.SurfaceTexture(9))
+        pipHost.attachReadySurface(surface, 1200, 720)
+        val toasts = mutableListOf<String>()
+        pipHost.toastNotifier = { msg -> toasts.add(msg) }
+
+        assertEquals(
+            "车上无高德仅装有原车百度时，openMapByType(\"amap\") 必须自动回退已安装的 com.baidu.mapauto",
+            "com.baidu.mapauto",
+            pipHost.resolvePreferredPackageForType("amap")
+        )
+
+        // 1. 注册「改包名 + 改标题（无高德/地图后缀）」的魔改高德巡航版 + 简写标题「高德 8.1」
+        RustCoreBridge.setKv("apps.default.nav", "")
+        registerMapApp(
+            shadowPm = shadowPm,
+            pkg = "cn.carclub.cruise_mod_81",
+            actName = "com.autonavi.auto.MainMapActivity",
+            label = "巡航车机版",
+            isSystemApp = false,
+            hasLauncherCategory = true,
+            versionName = "8.1.0"
+        )
+        registerMapApp(
+            shadowPm = shadowPm,
+            pkg = "cn.carclub.gd81_lite",
+            actName = "cn.carclub.gd81_lite.EntryActivity",
+            label = "高德 8.1",
+            isSystemApp = false,
+            hasLauncherCategory = true,
+            versionName = "8.1.2"
+        )
+        // 为 cruise_mod_81 注册 androidauto:// URI 响应以测试 UID 2000 导航 URI 直投
+        val schemeProbe = Intent(
+            Intent.ACTION_VIEW,
+            Uri.parse("androidauto://navi?sourceApplication=DiCore&poiname=${Uri.encode("比亚迪总部")}&lat=22.688&lon=114.342&dev=0&style=2")
+        ).setPackage("cn.carclub.cruise_mod_81")
+        shadowPm.addResolveInfoForIntent(
+            schemeProbe,
+            ResolveInfo().apply {
+                activityInfo = ActivityInfo().apply {
+                    packageName = "cn.carclub.cruise_mod_81"
+                    name = "com.autonavi.auto.MainMapActivity"
+                    enabled = true
+                    exported = true
+                }
+            }
+        )
+
+        assertEquals(
+            "包名与标题均不含高德关键词的魔改包必须通过内部 Activity 指纹识别为 amap",
+            "amap",
+            MapPackageCatalog.classifyInstalledPackage(context.packageManager, "cn.carclub.cruise_mod_81", "巡航车机版")
+        )
+        assertEquals("amap", MapPackageCatalog.classifyMapType("cn.carclub.gd81_lite", "高德 8.1"))
+        assertEquals("baidu", MapPackageCatalog.classifyMapType("com.baidu.mapauto", "百度地图"))
+
+        val appsArr = JSONArray(AppCatalogHelper.listInstalledAppsJson(context, ""))
+        val cruiseObj = (0 until appsArr.length())
+            .map { appsArr.getJSONObject(it) }
+            .firstOrNull { it.getString("pkg") == "cn.carclub.cruise_mod_81" }
+        assertNotNull("内部指纹识别的魔改高德必须出现在 listApps 中", cruiseObj)
+        assertEquals("amap", cruiseObj!!.getString("mapType"))
+        assertEquals("8.1.0", cruiseObj.getString("versionName"))
+        assertFalse(cruiseObj.getBoolean("isSystemApp"))
+        assertTrue(
+            "区分标题必须附带版本号 v8.1.0: ${cruiseObj.getString("name")}",
+            cruiseObj.getString("name").contains("v8.1.0")
+        )
+
+        // 2. Shell 白名单防注入校验
+        assertEquals(null, PipDisplayHost.buildSafeUid2000MainLaunchCommand(15, "bad;rm -rf /", null, false))
+        assertEquals(
+            null,
+            PipDisplayHost.buildSafeUid2000UriNavigateCommand(15, "com.autonavi.amapauto", "javascript:alert(1)")
+        )
+        assertEquals(
+            null,
+            PipDisplayHost.buildSafeUid2000UriNavigateCommand(15, "com.autonavi.amapauto", "androidauto://navi\nid")
+        )
+
+        // 3. 模拟实车 Android 10 普通应用 u0a157 调用 setLaunchDisplayId(15) 必抛 Permission Denial SecurityException
+        val fullscreenLaunchedIntents = mutableListOf<Intent>()
+        pipHost.displayActivityStarterForTest = { intent, options ->
+            if (options != null) {
+                throw SecurityException(
+                    "Permission Denial: starting Intent { pkg=${intent.`package` ?: intent.component?.packageName} } " +
+                        "from ProcessRecord{cc.dicore.caros/u0a157} with launchDisplayId=15"
+                )
+            } else {
+                fullscreenLaunchedIntents.add(intent)
+            }
+        }
+
+        // 3a. 无 Shizuku 且无 LocalADB 时：释放空虚拟屏并自动优雅降级为全屏启动，绝不报错卡死
+        val fallbackRes = pipHost.openAppInPip("cn.carclub.cruise_mod_81")
+        assertTrue(fallbackRes.optBoolean("ok"))
+        assertTrue("无特权遭遇 Permission Denial 时必须自动优雅降级全屏启动", fallbackRes.optBoolean("fallbackFullscreen"))
+        assertFalse("全屏降级后必须释放空虚拟屏", pipHost.hasActiveVirtualDisplay())
+        assertEquals(1, fullscreenLaunchedIntents.size)
+        assertEquals("cn.carclub.cruise_mod_81", fullscreenLaunchedIntents.single().component?.packageName)
+        assertTrue(toasts.any { it.contains("未开启 Shizuku/ADB 画中画特权") })
+
+        // 3b. Shizuku 13.5 正在运行但尚未授权时：自动弹授权框，车主点击允许后立即走路径 A (am start --display 15) 投射进画中画！
+        var shizukuGranted = false
+        var shizukuAuthRequested = 0
+        val executedUid2000Cmds = mutableListOf<String>()
+        ShizukuPrivilegeClient.syncWorkerForTest = true
+        ShizukuPrivilegeClient.overrideBackendForTest(object : ShizukuPrivilegeClient.Backend {
+            override fun isManagerInstalled(context: Context): Boolean = true
+            override fun pingBinder(): Boolean = true
+            override fun checkSelfPermission(): Int =
+                if (shizukuGranted) PackageManager.PERMISSION_GRANTED else PackageManager.PERMISSION_DENIED
+            override fun requestPermission(requestCode: Int) {
+                shizukuAuthRequested++
+            }
+            override fun execRemoteShell(cmd: String, timeoutMs: Int): JSONObject {
+                executedUid2000Cmds.add(cmd)
+                return JSONObject()
+                    .put("ok", true)
+                    .put("mode", "shizuku")
+                    .put("channel", "Shizuku")
+                    .put("exitCode", 0)
+                    .put("output", "Starting: Intent { ... }")
+            }
+        })
+
+        val awaitingRes = pipHost.openAppInPip("cn.carclub.cruise_mod_81")
+        assertFalse(awaitingRes.optBoolean("ok", true))
+        assertTrue(awaitingRes.optBoolean("awaitingShizukuAuth", false))
+        assertEquals(1, shizukuAuthRequested)
+        assertEquals("cn.carclub.cruise_mod_81", pipHost.pendingLaunchAfterPrivilegePkg)
+
+        // 车主点击「允许」授权 -> 自动回调路径 A 执行 am start --display 15 嵌入画中画！
+        shizukuGranted = true
+        ShizukuPrivilegeClient.simulatePermissionResultForTest(grantResult = PackageManager.PERMISSION_GRANTED)
+        Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+
+        assertTrue("授权通过后必须自动将挂起的高德投射进画中画虚拟屏", pipHost.isDisplayingMap())
+        assertEquals("cn.carclub.cruise_mod_81", pipHost.currentActiveMapPackage())
+        assertTrue(
+            "必须通过 UID 2000 执行 am start --display 15 跨屏直投: $executedUid2000Cmds",
+            executedUid2000Cmds.any {
+                it.contains("am start --display 15") &&
+                    it.contains("-n cn.carclub.cruise_mod_81/com.autonavi.auto.MainMapActivity")
+            }
+        )
+
+        // 3c. 验证 UID 2000 就绪时 navigateTo 同样优先走 am start --display 15 -a VIEW 直投导航 URI，彻底绕过 Permission Denial
+        executedUid2000Cmds.clear()
+        RustCoreBridge.setKv("apps.default.nav", "cn.carclub.cruise_mod_81")
+        val uidNavRes = pipHost.navigateTo("比亚迪总部", 22.688, 114.342, "amap")
+        assertTrue(uidNavRes.optBoolean("ok"))
+        assertTrue(uidNavRes.optBoolean("uid2000Direct"))
+        assertEquals("Shizuku", uidNavRes.optString("channel"))
+        assertTrue(
+            executedUid2000Cmds.any {
+                it.startsWith("am start --display 15") &&
+                    it.contains("-a android.intent.action.VIEW") &&
+                    it.contains("-p cn.carclub.cruise_mod_81")
+            }
+        )
+
+        // 4. 验证画中画左下角「🗺️ 选择高德/地图」第二悬浮按钮区域同样不穿透给底层地图
+        val touchCtrl = TouchPassThroughController()
+        touchCtrl.updateMapHoleRect(20, 56, 1080, 776)
+        touchCtrl.updatePipSecondaryActionRectFromCss(16f, 340f, 152f, 374f, density = 2.0f) // px: [32,304) x [680,748)
+        assertFalse(
+            "左下角选地图按钮区域严禁穿透给底层地图，须留给 WebView 打开选包浮层",
+            touchCtrl.shouldPassThroughToMap(120f, 700f, isMapDisplaying = true)
+        )
+        assertTrue("地图中心正常穿透", touchCtrl.shouldPassThroughToMap(520f, 400f, isMapDisplaying = true))
+
+        surface.release()
     }
 }

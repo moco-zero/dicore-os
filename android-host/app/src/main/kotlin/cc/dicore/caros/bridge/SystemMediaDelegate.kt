@@ -610,9 +610,13 @@ class SystemMediaDelegate(
     fun listInstalledAppsJson(keyword: String): String =
         AppCatalogHelper.listInstalledAppsJson(context, keyword)
 
-    /** 按包名或名称拉起应用（对应 `launchApp`）。 */
+    /** 按包名或名称拉起应用（对应 `CarOSNative.launchApp`）。 */
     fun launchApp(nameOrPkg: String): Boolean =
         AppCatalogHelper.launchApp(context, pipHostProvider(), nameOrPkg)
+
+    /** 强制在主显示屏全屏打开目标包名应用（对应 `CarOSNative.launchAppFullscreenFor`）。 */
+    fun launchAppFullscreen(pkg: String): Boolean =
+        AppCatalogHelper.launchAppFullscreen(context, pipHostProvider(), pkg)
 
     /** 读取最近一次定位坐标摘要。 */
     fun getLastLocationJson(): JSONObject = runCatching {

@@ -294,6 +294,19 @@ class CarOSNativeBridge(
     }
 
     @JavascriptInterface
+    fun setPipSecondaryActionRectFor(
+        callerToken: String?,
+        leftCss: Float,
+        topCss: Float,
+        rightCss: Float,
+        bottomCss: Float
+    ): Boolean {
+        if (!BridgeAccessGuard.verifyDashboardOrSysControl(contextRegistry, callerToken)) return false
+        emitter.updatePipSecondaryActionButtonCss(leftCss, topCss, rightCss, bottomCss)
+        return true
+    }
+
+    @JavascriptInterface
     fun setImmersiveNavHidden(hidden: Boolean) {
         setImmersiveNavHiddenFor("", hidden)
     }
@@ -947,6 +960,12 @@ class CarOSNativeBridge(
     }
 
     @JavascriptInterface
+    fun launchAppFullscreenFor(callerToken: String?, pkg: String?): Boolean {
+        if (!BridgeAccessGuard.verifyDashboardOrSysControl(contextRegistry, callerToken)) return false
+        return systemDelegate.launchAppFullscreen(pkg.orEmpty())
+    }
+
+    @JavascriptInterface
     fun getLocation(): String = getLocationFor("")
 
     @JavascriptInterface
@@ -1051,7 +1070,7 @@ class CarOSNativeBridge(
 
     @JavascriptInterface
     fun pipOpenAppFor(callerToken: String?, pkg: String?): String {
-        BridgeAccessGuard.checkSysControlOrDeniedJson(contextRegistry, callerToken)
+        BridgeAccessGuard.checkSysControlOrDeniedJson(contextRegistry, callerToken, allowDashboard = true)
             ?.let { return it }
         return (pipHostProvider()?.openAppInPip(pkg.orEmpty()) ?: JSONObject().put("ok", false)).toString()
     }

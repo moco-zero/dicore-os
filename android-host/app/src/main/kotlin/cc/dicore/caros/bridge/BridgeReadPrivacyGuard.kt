@@ -137,7 +137,7 @@ internal object BridgeReadPrivacyGuard {
         if (boundPluginId == PluginContextRegistry.DASHBOARD_SUBJECT_ID) {
             return JSONObject()
                 .put("theme_mode", full.optString("theme_mode", "light"))
-                .put("nav_map", full.optString("nav_map", "baidu"))
+                .put("nav_map", full.optString("nav_map", "amap"))
                 .put("wake_word", full.optString("wake_word", "你好小迪"))
                 .put("default_base_url", full.optString("default_base_url", DEFAULT_LLM_BASE_URL))
                 .put("default_chat_model", full.optString("default_chat_model", DEFAULT_CHAT_MODEL))

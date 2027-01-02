@@ -50,6 +50,10 @@ class TouchPassThroughController(
     var pipOverlayActionRectPx: HoleRect = HoleRect(0, 0, 0, 0)
         private set
 
+    /** 画中画顶层第二悬浮交互按钮（如左下角「🗺️ 选择高德/地图」）的免穿透排除物理像素区域。 */
+    var pipSecondaryActionRectPx: HoleRect = HoleRect(0, 0, 0, 0)
+        private set
+
     /** 前端 `CarOSNative.setMapPassThrough(enabled)` 同步的穿透总开关（无模态框时默认 `true`）。 */
     private var basePassThroughEnabled: Boolean = true
 
@@ -131,13 +135,32 @@ class TouchPassThroughController(
     }
 
     /**
+     * 更新画中画区域内左下角第二悬浮按钮（如「🗺️ 选择高德/地图」）CSS 矩形（点击该按钮时留在 WebView 处理，不穿透给底层地图）。
+     */
+    fun updatePipSecondaryActionRectFromCss(
+        leftCss: Float,
+        topCss: Float,
+        rightCss: Float,
+        bottomCss: Float,
+        density: Float
+    ): HoleRect {
+        val scale = if (density.isFinite() && density > 0f) density else 1f
+        val l = (leftCss * scale).roundToInt().coerceAtLeast(0)
+        val t = (topCss * scale).roundToInt().coerceAtLeast(0)
+        val r = (rightCss * scale).roundToInt().coerceAtLeast(l)
+        val b = (bottomCss * scale).roundToInt().coerceAtLeast(t)
+        pipSecondaryActionRectPx = HoleRect(left = l, top = t, right = r, bottom = b)
+        return pipSecondaryActionRectPx
+    }
+
+    /**
      * 判断给定物理像素触摸坐标 `(x, y)` 是否应当穿透至底层 Layer 0 导航画中画。
      */
     fun shouldPassThroughToMap(x: Float, y: Float, isMapDisplaying: Boolean = true): Boolean {
         if (!mapPassThrough || !isMapDisplaying) {
             return false
         }
-        if (pipOverlayActionRectPx.contains(x, y)) {
+        if (pipOverlayActionRectPx.contains(x, y) || pipSecondaryActionRectPx.contains(x, y)) {
             return false
         }
         return mapHoleRectPx.contains(x, y)

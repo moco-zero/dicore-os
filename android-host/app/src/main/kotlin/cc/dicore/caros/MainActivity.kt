@@ -264,6 +264,7 @@ class MainActivity : Activity(), HostEventEmitter {
 
         // 4. 组装双层视图栈（Layer 0 画中画 + Layer 1 透明 WebView + StudioWindow 受信层）
         layer0PipHost = PipDisplayHost(this).apply {
+            toastNotifier = { msg -> showToast(msg) }
             onVisibilityChanged = { visible ->
                 dispatchEventToJs("pip.visibility", JSONObject().put("visible", visible).toString())
             }
@@ -824,6 +825,11 @@ class MainActivity : Activity(), HostEventEmitter {
     override fun updatePipActionButtonCss(leftCss: Float, topCss: Float, rightCss: Float, bottomCss: Float) {
         val density = resources.displayMetrics.density
         touchController.updatePipOverlayActionRectFromCss(leftCss, topCss, rightCss, bottomCss, density)
+    }
+
+    override fun updatePipSecondaryActionButtonCss(leftCss: Float, topCss: Float, rightCss: Float, bottomCss: Float) {
+        val density = resources.displayMetrics.density
+        touchController.updatePipSecondaryActionRectFromCss(leftCss, topCss, rightCss, bottomCss, density)
     }
 
     override fun updateMapPassThrough(enabled: Boolean) {

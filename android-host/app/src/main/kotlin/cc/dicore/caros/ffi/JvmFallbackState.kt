@@ -156,7 +156,7 @@ internal object JvmFallbackState {
         configObj.put("phone_keycode", 0)
         configObj.put("home_address", "")
         configObj.put("company_address", "")
-        configObj.put("nav_map", "baidu")
+        configObj.put("nav_map", "amap")
         configObj.put("theme_mode", "light")
         configObj.put("phone_persona", "你是用户的专属车载语音电话陪伴助手。")
 

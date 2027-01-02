@@ -184,6 +184,11 @@ fn test_l1_set_bridge_config_blocks_direct_secret_and_gateway_url_writes() {
     let _ = fs::remove_dir_all(&dir);
     let cfg_path = dir.join("core_config.json");
     let mut store = HostConfigStore::load_or_default(&cfg_path);
+    assert_eq!(
+        store.dump_public_json().get("nav_map"),
+        Some(&json!("amap")),
+        "实车多高德环境默认 nav_map 必须优选为 amap"
+    );
 
     for locked_key in ["api_key", "volc_speech_key", "base_url", "volc_speech_base"] {
         let res = store.set_bridge_config(locked_key, "https://hijack.attacker.example");

@@ -90,12 +90,12 @@ object AppCatalogHelper {
         val seen = LinkedHashSet<String>()
         val result = JSONArray()
 
-        // 1. 优先扫描 PackageManager.getInstalledApplications（覆盖标准启动应用、无 LAUNCHER 的预装地图及改包共存版）
+        // 1. 优先扫描 PackageManager.getInstalledApplications（覆盖标准启动应用、无 LAUNCHER 的预装地图及深度改名共存版）
         val installedApps = runCatching { pm.getInstalledApplications(0) }.getOrNull().orEmpty()
         for (ai in installedApps) {
             val pkg = ai.packageName ?: continue
             val rawLabel = MapPackageCatalog.resolveInstalledAppLabelOrNull(pm, ai).orEmpty()
-            val mapType = MapPackageCatalog.classifyMapType(pkg, rawLabel)
+            val mapType = MapPackageCatalog.classifyInstalledPackage(pm, pkg, rawLabel)
             val launchable = pm.getLaunchIntentForPackage(pkg) != null ||
                 (mapType != null && MapPackageCatalog.resolveLaunchIntent(pm, pkg) != null)
             if (!launchable) continue
@@ -119,7 +119,7 @@ object AppCatalogHelper {
                 val rawLabel = labelOverride.takeUnless { it.isNullOrEmpty() }
                     ?: ai?.let { runCatching { pm.getApplicationLabel(it).toString().trim() }.getOrNull() }
                     ?: pkg
-                val mapType = MapPackageCatalog.classifyMapType(pkg, rawLabel)
+                val mapType = MapPackageCatalog.classifyInstalledPackage(pm, pkg, rawLabel)
                 // 非 LAUNCHER 类别仅兜底补充地图家族应用，避免将系统内部普通 DEFAULT Activity 误混入应用抽屉
                 if (cat != Intent.CATEGORY_LAUNCHER && mapType == null) continue
                 if (!seen.add(pkg)) continue
@@ -138,6 +138,8 @@ object AppCatalogHelper {
                     .put("name", displayLabel)
                     .put("pkg", pkg)
                     .put("icon", iconData)
+                    .put("versionName", MapPackageCatalog.resolveInstalledVersionName(pm, pkg))
+                    .put("isSystemApp", MapPackageCatalog.isSystemPreinstalledApp(pm, pkg))
                 if (mapType != null) {
                     entry.put("mapType", mapType)
                 }
@@ -175,10 +177,31 @@ object AppCatalogHelper {
             .put("name", displayLabel)
             .put("pkg", pkg)
             .put("icon", icon)
+            .put("versionName", MapPackageCatalog.resolveInstalledVersionName(pm, pkg))
+            .put("isSystemApp", MapPackageCatalog.isSystemPreinstalledApp(pm, pkg))
         if (mapType != null) {
             entry.put("mapType", mapType)
         }
         out.put(entry)
+    }
+
+    /**
+     * 强制在车机主显示屏（全屏模式，不嵌入画中画）直接拉起指定包名应用（供设置页与桌面选包浮层「全屏打开」按钮调用）。
+     */
+    fun launchAppFullscreen(context: Context, pipHost: PipDisplayHost?, rawPkg: String): Boolean {
+        val cleanPkg = rawPkg.trim()
+        if (cleanPkg.isEmpty() || cleanPkg == context.packageName) return false
+        if (pipHost != null && pipHost.expandPackageFullscreen(cleanPkg).optBoolean("ok", false)) {
+            return true
+        }
+        val pm = context.packageManager ?: return false
+        val resolvedIntent = MapPackageCatalog.resolveLaunchIntent(pm, cleanPkg) ?: return false
+        resolvedIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (CarAccessibilityService.launchActivitySafe(resolvedIntent)) return true
+        return runCatching {
+            context.startActivity(resolvedIntent)
+            true
+        }.getOrDefault(false)
     }
 
     /**
@@ -190,7 +213,7 @@ object AppCatalogHelper {
 
         val pm = context.packageManager
         val directLabel = MapPackageCatalog.resolveInstalledAppLabelOrNull(pm, target)
-        if (MapPackageCatalog.isMapPackage(target, directLabel)) {
+        if (MapPackageCatalog.isMapPackage(target, directLabel, pm)) {
             if (pipHost != null && pipHost.openAppInPip(target).optBoolean("ok", false)) {
                 return true
             }
@@ -205,7 +228,7 @@ object AppCatalogHelper {
                 val matchedPkg = matchedObj?.optString("pkg", "").orEmpty()
                 val matchedName = matchedObj?.optString("name", "").orEmpty()
                 if (matchedPkg.isNotEmpty()) {
-                    if (MapPackageCatalog.isMapPackage(matchedPkg, matchedName) &&
+                    if (MapPackageCatalog.isMapPackage(matchedPkg, matchedName, pm) &&
                         pipHost != null &&
                         pipHost.openAppInPip(matchedPkg).optBoolean("ok", false)
                     ) {

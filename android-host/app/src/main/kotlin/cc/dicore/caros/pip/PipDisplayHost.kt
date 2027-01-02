@@ -9,6 +9,7 @@ import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.DisplayMetrics
@@ -19,9 +20,15 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.widget.FrameLayout
 import cc.dicore.caros.ffi.RustCoreBridge
+import cc.dicore.caros.shizuku.ShizukuPrivilegeClient
+import cc.dicore.caros.shizuku.Uid2000PrivilegeEngine
 import cc.dicore.caros.ui.HoleRect
 import org.json.JSONObject
+import java.lang.ref.WeakReference
+import java.util.Locale
+import java.util.concurrent.Callable
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * 抽象底层 `VirtualDisplay` 受管句柄，支持按需创建、尺寸调整与确定性释放核验。
@@ -50,11 +57,13 @@ private class SystemManagedVirtualDisplay(
 /**
  * Layer 0 底层导航虚拟屏画中画宿主容器（1:1 动态对齐前端 `#pip-hole` 物理像素矩形，按需懒创建/释放虚拟屏）。
  *
- * v0.2.5 双高德直投与全屏/回嵌增强：
- * 1. [openMapByType] 与 [navigateTo] 优先读取用户选定的 `apps.default.nav`，当包名已安装且归属对应地图家族时直接投射该包；
- *    若未保存或家族不匹配，则按「自装高德共存版 > 标准高德车机版 > 原车预装高德 > 移动版高德」自动优选并回写 `apps.default.nav`；
- * 2. 统一通过 [MapPackageCatalog.resolveLaunchIntent] 兼容无 `CATEGORY_LAUNCHER` 的比亚迪 OEM 预装高德，并对 `minimap` 移动版兼容 `amapuri://` 路线协议；
- * 3. 支持 [expandActiveMapFullscreen] 一键将当前画中画地图投至主屏幕（`Display.DEFAULT_DISPLAY`）全屏交互，回到桌面 `onResume` 时由 [reembedFromFullscreenIfNeeded] 自动回嵌画中画。
+ * v0.2.6 实车多高德与 `UID 2000` 跨屏直投升级：
+ * 1. **路径 A（`UID 2000` 特权直投 — 首选）**：当 `Shizuku` 已授权或 `LocalADB` 已授信时，经严格白名单校验后在独立工作线程执行
+ *    `am start --display <displayId> ...`（限时 `2500ms`），彻底根治 Android 10 普通应用 `u0a*` 调用 `setLaunchDisplayId` 跨屏投射第三方地图触发的 `Permission Denial`；
+ * 2. **路径 B（普通 `startActivity` + `SecurityException` 智能自愈与优雅全屏降级）**：无 `UID 2000` 时尝试常规启动；若捕获 `Permission Denial`：
+ *    - 检测到 `Shizuku` 正在运行但尚未授权时，自动记录 `pendingLaunchAfterPrivilegePkg` 并弹出 Shizuku 授权框，用户点允许后自动走路径 A 投射进画中画；
+ *    - 否则释放空虚拟屏并自动降级为无 `displayId` 全屏启动所选地图（返回 `{"ok":true,"fallbackFullscreen":true}` 并给出友好提示），绝不卡死失败；
+ * 3. 默认优选高德（`nav_map = "amap"`），若车上未装任何高德仅安装了百度地图则自动回退已安装的百度包。
  */
 class PipDisplayHost internal constructor(
     context: Context,
@@ -79,16 +88,81 @@ class PipDisplayHost internal constructor(
         const val KEY_TYPE_AUTONAVI_ROUTE_PLAN = 10038
         /** 拉起高德车机共存版后发送路线规划广播的缓冲延迟（毫秒）。 */
         const val ROUTE_BROADCAST_DELAY_MS = 600L
+        /** `UID 2000` `am start --display` 单次跨屏直投最大等待上限（毫秒）。 */
+        const val UID2000_DIRECT_LAUNCH_TIMEOUT_MS = 2_500
 
-        private val reembedAssistExecutor = Executors.newSingleThreadExecutor { r ->
-            Thread(r, "dicore-pip-reembed-adb").apply { isDaemon = true }
+        private val SAFE_PACKAGE_REGEX = Regex("^[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)+$")
+        private val SAFE_CLASS_REGEX = Regex("^[A-Za-z0-9_.$]+$")
+        private val ALLOWED_NAV_URI_SCHEMES = setOf("androidauto", "amapuri", "baidunavi", "bdnavi")
+
+        private val uid2000LaunchExecutor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "dicore-pip-uid2000").apply { isDaemon = true }
+        }
+
+        /** 校验包名是否严格符合 Android 标识符白名单（防 Shell 命令注入）。 */
+        internal fun isSafeShellPackageName(rawPkg: String): Boolean =
+            rawPkg.length in 3..160 && SAFE_PACKAGE_REGEX.matches(rawPkg)
+
+        /** 校验组件类名是否严格符合 Java/Kotlin 类名白名单（防 Shell 命令注入）。 */
+        internal fun isSafeShellComponentClass(rawCls: String): Boolean =
+            rawCls.isNotEmpty() && rawCls.length <= 220 && SAFE_CLASS_REGEX.matches(rawCls)
+
+        /**
+         * 构造安全的 `UID 2000` 主入口跨屏启动命令（白名单校验不通过时返回 `null` 硬拒绝执行）。
+         */
+        internal fun buildSafeUid2000MainLaunchCommand(
+            displayId: Int,
+            pkg: String,
+            component: ComponentName?,
+            clearTaskForReembed: Boolean
+        ): String? {
+            if (displayId <= 0 || !isSafeShellPackageName(pkg)) return null
+            val flags = if (clearTaskForReembed) {
+                "--activity-clear-top --activity-clear-task"
+            } else {
+                "--activity-single-top --activity-reorder-to-front"
+            }
+            val compPkg = component?.packageName?.trim().orEmpty()
+            val compCls = component?.className?.trim().orEmpty()
+            return if (compPkg.isNotEmpty() && compCls.isNotEmpty() &&
+                isSafeShellPackageName(compPkg) && isSafeShellComponentClass(compCls)
+            ) {
+                "am start --display $displayId $flags -n $compPkg/$compCls"
+            } else {
+                "am start --display $displayId $flags -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p $pkg"
+            }
+        }
+
+        /**
+         * 构造安全的 `UID 2000` 导航 URI 跨屏启动命令（强制限定导航协议 Scheme、禁绝换行/空字节并做 POSIX 单引号转义）。
+         */
+        internal fun buildSafeUid2000UriNavigateCommand(
+            displayId: Int,
+            pkg: String,
+            rawUri: String
+        ): String? {
+            if (displayId <= 0 || !isSafeShellPackageName(pkg)) return null
+            val cleanUri = rawUri.trim()
+            if (cleanUri.isEmpty() || cleanUri.length > 2048) return null
+            if (cleanUri.any { it == '\r' || it == '\n' || it == '\u0000' }) return null
+            val parsed = runCatching { Uri.parse(cleanUri) }.getOrNull() ?: return null
+            val scheme = parsed.scheme?.lowercase(Locale.ROOT).orEmpty()
+            if (scheme !in ALLOWED_NAV_URI_SCHEMES) return null
+            val escapedUri = cleanUri.replace("'", "'\\''")
+            return "am start --display $displayId --activity-single-top --activity-reorder-to-front -a android.intent.action.VIEW -d '$escapedUri' -p $pkg"
         }
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    /** 可注入本机 UID 2000 跨屏迁移钩子（供 L3 单元测试验证 `am start --display <displayId>` 协同指令）。 */
+    /** 可注入本机 UID 2000 跨屏迁移钩子（兼容既有 L3 单元测试验证回嵌协同）。 */
     internal var uid2000DisplayStarterForTest: ((ComponentName, Int) -> Unit)? = null
+
+    /** 可注入带 `ActivityOptions` Bundle 的 `startActivity` 钩子（供 L3 单元测试模拟 Android 10 `launchDisplayId` `SecurityException`）。 */
+    internal var displayActivityStarterForTest: ((Intent, Bundle?) -> Unit)? = null
+
+    /** 宿主 Toast 提示回调（用于在无特权全屏优雅降级或等待 Shizuku 授权时向车主提示）。 */
+    var toastNotifier: ((String) -> Unit)? = null
 
     /** 当前实际生效的画中画渲染模式。 */
     var activeMode: PipRenderMode = PipCompatibilityPolicy.resolveMode(sdkInt)
@@ -121,6 +195,13 @@ class PipDisplayHost internal constructor(
     private var pendingClearTaskReembed: Boolean = false
     private var pendingNavigateRequest: PendingNavigateRequest? = null
 
+    /** 当遭遇 `Permission Denial` 且 `Shizuku` 在线未授权时暂存的待投射包名与导航请求（点允许后自动走路径 A 续投）。 */
+    internal var pendingLaunchAfterPrivilegePkg: String = ""
+        private set
+    private var pendingNavigateAfterPrivilege: PendingNavigateRequest? = null
+
+    private val shizukuAuthListener: () -> Unit
+
     /** 累计成功创建的 `VirtualDisplay` 次数（供 L3 性能生命周期单测断言按需创建）。 */
     internal var virtualDisplayCreateCount: Int = 0
         private set
@@ -137,6 +218,26 @@ class PipDisplayHost internal constructor(
                 surfaceView,
                 LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
             )
+        }
+        val selfRef = WeakReference(this)
+        shizukuAuthListener = {
+            selfRef.get()?.onShizukuAuthorizationGranted()
+        }
+        ShizukuPrivilegeClient.addAuthorizationGrantedListener(shizukuAuthListener)
+    }
+
+    private fun onShizukuAuthorizationGranted() {
+        mainHandler.post {
+            val navReq = pendingNavigateAfterPrivilege
+            val pkgReq = pendingLaunchAfterPrivilegePkg
+            if (navReq != null) {
+                pendingNavigateAfterPrivilege = null
+                pendingLaunchAfterPrivilegePkg = ""
+                navigateTo(navReq.dest, navReq.lat, navReq.lng, navReq.mapType)
+            } else if (pkgReq.isNotBlank()) {
+                pendingLaunchAfterPrivilegePkg = ""
+                openAppInPip(pkgReq)
+            }
         }
     }
 
@@ -224,7 +325,6 @@ class PipDisplayHost internal constructor(
             pendingNavigateRequest == null &&
             pendingLaunchPackage.isBlank()
         ) {
-            // 常规退后台（切汽水音乐、挂 R 挡弹 360 等）触发 Surface 销毁时保存当前地图包，待回桌面 surfaceCreated 自动续投至新 displayId
             pendingLaunchPackage = activePackage
         }
         availableSurface = null
@@ -294,8 +394,9 @@ class PipDisplayHost internal constructor(
 
     /**
      * 解析指定地图类型（`"amap"` | `"baidu"`）应当投射的目标包名：
-     * 1. 若用户已在 `apps.default.nav` 保存了已安装且属于该类型的包名（如自装高德共存版或原车高德），直接命中该包名；
-     * 2. 若未保存或与 `mapType` 家族不匹配，则按高德共存版优先级自动优选已安装包并同步回写 `apps.default.nav`。
+     * 1. 若用户已在 `apps.default.nav` 保存了已安装且属于该类型的包名，直接命中该包名；
+     * 2. 若未保存或与 `mapType` 家族不匹配，则按高德共存版优先级自动优选已安装包并同步回写 `apps.default.nav`；
+     * 3. 若车上未装任何目标类型地图（例如默认 `nav_map = "amap"` 但车上仅装有原车百度地图），自动回退已安装的另一地图家族包。
      */
     internal fun resolvePreferredPackageForType(mapType: String): String {
         val isAmap = mapType.trim().equals(MapPackageCatalog.MAP_TYPE_AMAP, ignoreCase = true)
@@ -304,7 +405,7 @@ class PipDisplayHost internal constructor(
         val savedNav = RustCoreBridge.getKv("apps.default.nav", "").trim()
         val savedLabel = MapPackageCatalog.resolveInstalledAppLabelOrNull(pm, savedNav)
         if (savedNav.isNotEmpty() &&
-            MapPackageCatalog.classifyMapType(savedNav, savedLabel) == normType &&
+            MapPackageCatalog.classifyInstalledPackage(pm, savedNav, savedLabel) == normType &&
             MapPackageCatalog.isPackageInstalledAndLaunchable(pm, savedNav)
         ) {
             return savedNav
@@ -314,6 +415,12 @@ class PipDisplayHost internal constructor(
             RustCoreBridge.setKv("apps.default.nav", bestInstalled)
             return bestInstalled
         }
+        val otherType = if (isAmap) MapPackageCatalog.MAP_TYPE_BAIDU else MapPackageCatalog.MAP_TYPE_AMAP
+        val otherInstalled = MapPackageCatalog.selectBestInstalledPackageForType(pm, otherType)
+        if (!otherInstalled.isNullOrBlank()) {
+            RustCoreBridge.setKv("apps.default.nav", otherInstalled)
+            return otherInstalled
+        }
         return if (isAmap) {
             PipCompatibilityPolicy.AMAP_AUTO_PACKAGE
         } else {
@@ -321,7 +428,7 @@ class PipDisplayHost internal constructor(
         }
     }
 
-    /** 按地图类型（`"baidu"` | `"amap"`）在底层画中画虚拟屏启动导航（对应 `CarOSNative.pipOpen`）。 */
+    /** 按地图类型（`"amap"` | `"baidu"`）在底层画中画虚拟屏启动导航（对应 `CarOSNative.pipOpen`）。 */
     fun openMapByType(mapType: String): JSONObject {
         val pkg = resolvePreferredPackageForType(mapType)
         return openAppInPip(pkg)
@@ -330,8 +437,8 @@ class PipDisplayHost internal constructor(
     /**
      * 在画中画虚拟屏按需创建并启动指定包名应用（对应 `CarOSNative.pipOpenApp`）。
      *
-     * @param clearTaskForReembed 从主屏全屏返回桌面自动回嵌时置 `true`，附加 `FLAG_ACTIVITY_CLEAR_TOP | FLAG_ACTIVITY_CLEAR_TASK`
-     *   （并在 `UID 2000` 就绪时协同 `am start --display <displayId>`），防止 Android 10 因已有主屏 `singleTask` 任务栈拒绝跨屏迁移而把全屏地图反拉回前台。
+     * 优先走 **路径 A（`UID 2000` `am start --display <displayId>`）** 根治 Android 10 跨屏 `Permission Denial`；
+     * 无 `UID 2000` 时走 **路径 B**，遭遇 `SecurityException` 时智能引导 Shizuku 授权或优雅降级为全屏启动。
      */
     @JvmOverloads
     fun openAppInPip(pkg: String, clearTaskForReembed: Boolean = false): JSONObject {
@@ -347,6 +454,38 @@ class PipDisplayHost internal constructor(
         pipSessionRequested = true
         val displayId = ensureVirtualDisplayOnDemand()
         if (sdkInt >= Build.VERSION_CODES.O && displayId != null && displayId > 0) {
+            val resolvedComp = launchIntent.component ?: runCatching {
+                pm?.resolveActivity(launchIntent, 0)?.activityInfo?.let { ai ->
+                    if (!ai.packageName.isNullOrBlank() && !ai.name.isNullOrBlank()) {
+                        ComponentName(ai.packageName, ai.name)
+                    } else null
+                }
+            }.getOrNull()
+
+            // ==================== 路径 A：UID 2000 特权直投（首选，彻底消灭 launchDisplayId Permission Denial） ====================
+            val uid2000Cmd = buildSafeUid2000MainLaunchCommand(
+                displayId = displayId,
+                pkg = cleanPkg,
+                component = resolvedComp,
+                clearTaskForReembed = clearTaskForReembed
+            )
+            if (uid2000Cmd != null) {
+                val (launchedViaUid2000, channelUsed) = tryDirectLaunchViaUid2000(uid2000Cmd)
+                if (launchedViaUid2000) {
+                    if (clearTaskForReembed && resolvedComp != null) {
+                        uid2000DisplayStarterForTest?.invoke(resolvedComp, displayId)
+                    }
+                    markPipProjectionActive(cleanPkg)
+                    return out
+                        .put("ok", true)
+                        .put("displayId", displayId)
+                        .put("uid2000Direct", true)
+                        .put("channel", channelUsed)
+                        .put("clearTaskReembed", clearTaskForReembed)
+                }
+            }
+
+            // ==================== 路径 B：普通 startActivity 尝试 + SecurityException 智能自愈与优雅全屏降级 ====================
             return try {
                 if (clearTaskForReembed) {
                     launchIntent.addFlags(
@@ -362,32 +501,32 @@ class PipDisplayHost internal constructor(
                     )
                 }
                 val opts = ActivityOptions.makeBasic().setLaunchDisplayId(displayId)
-                context.startActivity(launchIntent, opts.toBundle())
-                if (clearTaskForReembed) {
-                    launchIntent.component?.let { comp ->
-                        triggerUid2000DisplayMoveAssistAsync(comp, displayId)
-                    }
+                startActivityWithOptions(launchIntent, opts.toBundle())
+                if (clearTaskForReembed && resolvedComp != null) {
+                    triggerUid2000DisplayMoveAssistAsync(resolvedComp, displayId)
                 }
-                activePackage = cleanPkg
-                expandedToFullscreen = false
-                fullscreenPackage = ""
-                pendingLaunchPackage = ""
-                pendingClearTaskReembed = false
-                pendingNavigateRequest = null
-                updateMapDisplayingState(true)
+                markPipProjectionActive(cleanPkg)
                 out.put("ok", true).put("displayId", displayId).put("clearTaskReembed", clearTaskForReembed)
             } catch (t: Throwable) {
-                if (!displayingMap) {
-                    pipSessionRequested = false
-                    pendingLaunchPackage = ""
-                    pendingClearTaskReembed = false
-                    releaseVirtualDisplay()
+                if (isCrossDisplayPermissionDenial(t)) {
+                    handlePermissionDenialSelfHealOrFullscreenFallback(
+                        cleanPkg = cleanPkg,
+                        fallbackIntent = MapPackageCatalog.resolveLaunchIntent(pm, cleanPkg) ?: launchIntent,
+                        pendingNav = null,
+                        out = out
+                    )
+                } else {
+                    if (!displayingMap) {
+                        pipSessionRequested = false
+                        pendingLaunchPackage = ""
+                        pendingClearTaskReembed = false
+                        releaseVirtualDisplay()
+                    }
+                    out.put("ok", false).put("error", "跨屏启动受限: ${t.message}")
                 }
-                out.put("ok", false).put("error", "跨屏启动受限: ${t.message}")
             }
         }
         if (activeMode == PipRenderMode.VIRTUAL_DISPLAY_EMBEDDED && sdkInt >= Build.VERSION_CODES.O) {
-            // SurfaceView 尚未完成 surfaceCreated（如 onResume 先于下一帧 surfaceCreated 回调）：保存挂起请求等待 Surface 重建自动投射
             activePackage = cleanPkg
             pendingLaunchPackage = cleanPkg
             pendingClearTaskReembed = pendingClearTaskReembed || clearTaskForReembed
@@ -400,34 +539,159 @@ class PipDisplayHost internal constructor(
         return out.put("ok", false).put("pending", true).put("error", "画中画虚拟屏尚未就绪")
     }
 
+    private fun markPipProjectionActive(cleanPkg: String) {
+        activePackage = cleanPkg
+        expandedToFullscreen = false
+        fullscreenPackage = ""
+        pendingLaunchPackage = ""
+        pendingClearTaskReembed = false
+        pendingNavigateRequest = null
+        pendingLaunchAfterPrivilegePkg = ""
+        pendingNavigateAfterPrivilege = null
+        updateMapDisplayingState(true)
+    }
+
+    private fun startActivityWithOptions(intent: Intent, options: Bundle?) {
+        val starter = displayActivityStarterForTest
+        if (starter != null) {
+            starter.invoke(intent, options)
+        } else if (options != null) {
+            context.startActivity(intent, options)
+        } else {
+            context.startActivity(intent)
+        }
+    }
+
+    private fun isCrossDisplayPermissionDenial(t: Throwable): Boolean {
+        if (t is SecurityException) return true
+        val msg = t.message.orEmpty()
+        return msg.contains("Permission Denial", ignoreCase = true) ||
+            msg.contains("SecurityException", ignoreCase = true) ||
+            msg.contains("launchDisplayId", ignoreCase = true)
+    }
+
+    /**
+     * 在受控独立工作线程上限时 `2500ms` 尝试通过 `UID 2000`（`Shizuku` 或已授信 `LocalADB`）执行跨屏 `am start --display`。
+     */
+    private fun tryDirectLaunchViaUid2000(cmd: String): Pair<Boolean, String> {
+        if (!Uid2000PrivilegeEngine.isUid2000Ready(allowBlockingAdbProbe = false) &&
+            !ShizukuPrivilegeClient.isAuthorized()
+        ) {
+            return false to "App"
+        }
+        return try {
+            val future = uid2000LaunchExecutor.submit(Callable {
+                val channel = Uid2000PrivilegeEngine.activePrivilegeChannel(allowBlockingAdbProbe = false)
+                val res = Uid2000PrivilegeEngine.execPrivilegedCommand(
+                    cmd = cmd,
+                    timeoutMs = UID2000_DIRECT_LAUNCH_TIMEOUT_MS,
+                    allowAdbEnroll = false
+                )
+                val output = res.optString("output", "")
+                val hasAmError = output.contains("Error:", ignoreCase = true) ||
+                    output.contains("SecurityException", ignoreCase = true) ||
+                    output.contains("Permission Denial", ignoreCase = true) ||
+                    output.contains("Activity not started", ignoreCase = true)
+                val ok = res.optBoolean("ok", false) && !hasAmError
+                ok to res.optString("channel", channel).ifBlank { channel }
+            })
+            future.get((UID2000_DIRECT_LAUNCH_TIMEOUT_MS + 350).toLong(), TimeUnit.MILLISECONDS)
+        } catch (_: Throwable) {
+            false to "App"
+        }
+    }
+
+    /**
+     * 遭遇 `launchDisplayId` `Permission Denial` 时的两级智能自愈兜底：
+     * 1. 若 `Shizuku.pingBinder() == true` 且尚未授权：记录待投射包名并自动弹出 Shizuku 原生授权框，待用户点允许后自动走路径 A 嵌入画中画；
+     * 2. 否则：释放空虚拟屏并自动降级为标准无 `displayId` 全屏启动所选地图，返回 `{"ok":true,"fallbackFullscreen":true}` + 友好提示。
+     */
+    private fun handlePermissionDenialSelfHealOrFullscreenFallback(
+        cleanPkg: String,
+        fallbackIntent: Intent,
+        pendingNav: PendingNavigateRequest?,
+        out: JSONObject
+    ): JSONObject {
+        if (!displayingMap) {
+            pipSessionRequested = false
+            pendingLaunchPackage = ""
+            pendingClearTaskReembed = false
+            pendingNavigateRequest = null
+            releaseVirtualDisplay()
+        }
+
+        if (ShizukuPrivilegeClient.isBinderAlive() && !ShizukuPrivilegeClient.isAuthorized()) {
+            pendingLaunchAfterPrivilegePkg = cleanPkg
+            pendingNavigateAfterPrivilege = pendingNav
+            if (ShizukuPrivilegeClient.requestAuthorization()) {
+                val msg = "请在弹出的 Shizuku 授权框点击「允许」，授权后自动将地图嵌入画中画"
+                toastNotifier?.invoke(msg)
+                return out
+                    .put("ok", false)
+                    .put("awaitingShizukuAuth", true)
+                    .put("pkg", cleanPkg)
+                    .put("error", msg)
+            }
+            pendingLaunchAfterPrivilegePkg = ""
+            pendingNavigateAfterPrivilege = null
+        }
+
+        return try {
+            val cleanFullIntent = Intent(fallbackIntent).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivityWithOptions(cleanFullIntent, null)
+            val pm = context.packageManager
+            val mapName = MapPackageCatalog.resolveInstalledAppLabelOrNull(pm, cleanPkg)
+                ?.takeIf { it.isNotBlank() }
+                ?: if (MapPackageCatalog.classifyInstalledPackage(pm, cleanPkg) == MapPackageCatalog.MAP_TYPE_BAIDU) {
+                    "百度地图"
+                } else {
+                    "高德地图"
+                }
+            val tip = "未开启 Shizuku/ADB 画中画特权，已全屏启动$mapName"
+            toastNotifier?.invoke(tip)
+            out.put("ok", true)
+                .put("fallbackFullscreen", true)
+                .put("pkg", cleanPkg)
+                .put("message", tip)
+        } catch (fallbackErr: Throwable) {
+            out.put("ok", false)
+                .put("error", "跨屏与全屏降级启动均受限: ${fallbackErr.message}")
+        }
+    }
+
     private fun triggerUid2000DisplayMoveAssistAsync(comp: ComponentName, displayId: Int) {
         val hook = uid2000DisplayStarterForTest
         if (hook != null) {
             hook.invoke(comp, displayId)
             return
         }
-        reembedAssistExecutor.execute {
+        val cmd = buildSafeUid2000MainLaunchCommand(
+            displayId = displayId,
+            pkg = comp.packageName,
+            component = comp,
+            clearTaskForReembed = true
+        ) ?: return
+        uid2000LaunchExecutor.execute {
             runCatching {
-                if (!RustCoreBridge.probeLocalAdb()) return@execute
-                val auth = JSONObject(RustCoreBridge.verifyLocalAdbAuth())
-                if (!auth.optBoolean("ok", false) || !auth.optBoolean("verified", false)) return@execute
-                val cmd = "am start --display $displayId --activity-clear-top --activity-clear-task -n ${comp.flattenToShortString()}"
-                RustCoreBridge.execLocalAdb(cmd, timeoutMs = 3_000, allowEnroll = false)
+                if (!Uid2000PrivilegeEngine.isUid2000Ready(allowBlockingAdbProbe = true)) return@execute
+                Uid2000PrivilegeEngine.execPrivilegedCommand(cmd, timeoutMs = 3_000, allowAdbEnroll = false)
             }
         }
     }
 
     /**
      * 在画中画地图中按需分配虚拟屏并发起指定目的地路线规划（对应 `CarOSNative.pipNavigate`）。
-     *
-     * 多级兼容防崩溃兜底（专治第三方重打包共存版剥离 `androidauto://` Scheme 过滤器）：
-     * 1. 优先用 `PackageManager.resolveActivity` 探测 `androidauto://` 与 `amapuri://` 匹配入口；
-     * 2. 若改包共存版移除了全部 URI Scheme 过滤器，自动调用 [openAppInPip] 拉起地图画中画，并延迟 `600ms`
-     *    定向发送高德车机标准路线规划广播 `AUTONAVI_STANDARD_BROADCAST_RECV` (`KEY_TYPE = 10038`)，彻底杜绝 `ActivityNotFoundException`。
      */
     fun navigateTo(dest: String, lat: Double, lng: Double, mapType: String): JSONObject {
-        val isAmap = mapType.trim().equals(MapPackageCatalog.MAP_TYPE_AMAP, ignoreCase = true)
-        val pkg = resolvePreferredPackageForType(mapType)
+        val reqAmap = !mapType.trim().equals(MapPackageCatalog.MAP_TYPE_BAIDU, ignoreCase = true)
+        val pkg = resolvePreferredPackageForType(if (reqAmap) MapPackageCatalog.MAP_TYPE_AMAP else MapPackageCatalog.MAP_TYPE_BAIDU)
+        val pm = context.packageManager
+        val actualFamily = MapPackageCatalog.classifyInstalledPackage(pm, pkg)
+            ?: if (reqAmap) MapPackageCatalog.MAP_TYPE_AMAP else MapPackageCatalog.MAP_TYPE_BAIDU
+        val isAmap = actualFamily == MapPackageCatalog.MAP_TYPE_AMAP
+
         val amapAutoUri =
             "androidauto://navi?sourceApplication=DiCore&poiname=${Uri.encode(dest)}&lat=$lat&lon=$lng&dev=0&style=2"
         val amapMobileUri =
@@ -445,11 +709,10 @@ class PipDisplayHost internal constructor(
             .put("destination", dest)
             .put("uri", primaryUri)
             .put("pkg", pkg)
-            .put("mapType", if (isAmap) MapPackageCatalog.MAP_TYPE_AMAP else MapPackageCatalog.MAP_TYPE_BAIDU)
+            .put("mapType", actualFamily)
             .put("lat", lat)
             .put("lng", lng)
 
-        val pm = context.packageManager
         var resolvedSchemeIntent: Intent? = null
         var matchedUriStr = primaryUri
         if (pm != null) {
@@ -476,9 +739,8 @@ class PipDisplayHost internal constructor(
             pipSessionRequested = true
             val displayId = ensureVirtualDisplayOnDemand()
             if (displayId == null || displayId <= 0) {
-                // Surface 尚未就绪时严禁误走无 displayId 的全屏 startActivity 跳出桌面，挂起等待 surfaceCreated 自动投射
                 activePackage = pkg
-                pendingNavigateRequest = PendingNavigateRequest(dest, lat, lng, mapType)
+                pendingNavigateRequest = PendingNavigateRequest(dest, lat, lng, actualFamily)
                 return out
                     .put("displayId", -1)
                     .put("ok", false)
@@ -491,20 +753,41 @@ class PipDisplayHost internal constructor(
             out.put("displayId", displayId)
 
             if (resolvedSchemeIntent != null) {
+                // 路径 A：UID 2000 特权直投导航 URI
+                val uid2000UriCmd = buildSafeUid2000UriNavigateCommand(displayId, pkg, matchedUriStr)
+                if (uid2000UriCmd != null) {
+                    val (launchedViaUid2000, channelUsed) = tryDirectLaunchViaUid2000(uid2000UriCmd)
+                    if (launchedViaUid2000) {
+                        markPipProjectionActive(pkg)
+                        return out
+                            .put("ok", true)
+                            .put("method", "uri")
+                            .put("uid2000Direct", true)
+                            .put("channel", channelUsed)
+                    }
+                }
+
+                // 路径 B：普通 startActivity + SecurityException 智能自愈或全屏降级
                 return try {
                     val opts = ActivityOptions.makeBasic().setLaunchDisplayId(displayId)
-                    context.startActivity(resolvedSchemeIntent, opts.toBundle())
-                    activePackage = pkg
-                    expandedToFullscreen = false
-                    fullscreenPackage = ""
-                    updateMapDisplayingState(true)
+                    startActivityWithOptions(resolvedSchemeIntent, opts.toBundle())
+                    markPipProjectionActive(pkg)
                     out.put("ok", true).put("method", "uri")
                 } catch (t: Throwable) {
-                    if (!displayingMap) {
-                        pipSessionRequested = false
-                        releaseVirtualDisplay()
+                    if (isCrossDisplayPermissionDenial(t)) {
+                        handlePermissionDenialSelfHealOrFullscreenFallback(
+                            cleanPkg = pkg,
+                            fallbackIntent = resolvedSchemeIntent,
+                            pendingNav = PendingNavigateRequest(dest, lat, lng, actualFamily),
+                            out = out
+                        )
+                    } else {
+                        if (!displayingMap) {
+                            pipSessionRequested = false
+                            releaseVirtualDisplay()
+                        }
+                        out.put("ok", false).put("error", t.message ?: "发起导航失败")
                     }
-                    out.put("ok", false).put("error", t.message ?: "发起导航失败")
                 }
             }
 
@@ -512,6 +795,17 @@ class PipDisplayHost internal constructor(
             if (isAmap) {
                 val pipRes = openAppInPip(pkg)
                 out.put("displayId", pipRes.optInt("displayId", -1))
+                if (pipRes.optBoolean("fallbackFullscreen", false)) {
+                    out.put("fallbackFullscreen", true)
+                }
+                if (pipRes.optBoolean("awaitingShizukuAuth", false)) {
+                    pendingLaunchAfterPrivilegePkg = ""
+                    pendingNavigateAfterPrivilege = PendingNavigateRequest(dest, lat, lng, actualFamily)
+                    return out
+                        .put("ok", false)
+                        .put("awaitingShizukuAuth", true)
+                        .put("error", pipRes.optString("error"))
+                }
                 val routeBroadcast = Intent(MapDayNightSyncHelper.ACTION_AUTONAVI_STANDARD_BROADCAST).apply {
                     setPackage(pkg)
                     putExtra("KEY_TYPE", KEY_TYPE_AUTONAVI_ROUTE_PLAN)
@@ -541,7 +835,7 @@ class PipDisplayHost internal constructor(
         out.put("displayId", -1)
         val fallbackIntent = resolvedSchemeIntent ?: targetLaunchIntent!!
         return try {
-            context.startActivity(fallbackIntent)
+            startActivityWithOptions(fallbackIntent, null)
             out.put("ok", true).put("method", "fullscreen_fallback")
         } catch (t: Throwable) {
             out.put("ok", false).put("error", t.message ?: "发起导航失败")
@@ -550,15 +844,20 @@ class PipDisplayHost internal constructor(
 
     /**
      * 将当前活跃画中画地图以 `Display.DEFAULT_DISPLAY` 全屏拉起至主屏，并置 `expandedToFullscreen = true`（对应右上角「全屏 ↗」）。
-     *
-     * 关键修复：在发起 `DEFAULT_DISPLAY` `startActivity` **之前**先保存目标包名并调用 [releaseVirtualDisplay] 释放虚拟屏，
-     * 使 Android 10 彻底解绑虚拟屏上的 `singleTask` 地图栈，确保 100% 切至主屏全屏而不留在旧虚拟屏上。
      */
     fun expandActiveMapFullscreen(): JSONObject {
         val fallbackMapType = runCatching {
-            JSONObject(RustCoreBridge.getConfig()).optString("nav_map", MapPackageCatalog.MAP_TYPE_BAIDU)
-        }.getOrDefault(MapPackageCatalog.MAP_TYPE_BAIDU)
+            JSONObject(RustCoreBridge.getConfig()).optString("nav_map", MapPackageCatalog.MAP_TYPE_AMAP)
+        }.getOrDefault(MapPackageCatalog.MAP_TYPE_AMAP)
         val targetPkg = activePackage.ifBlank { resolvePreferredPackageForType(fallbackMapType) }
+        return expandPackageFullscreen(targetPkg)
+    }
+
+    /**
+     * 将指定地图包先解绑释放虚拟屏，再以 `Display.DEFAULT_DISPLAY` 全屏拉起至车机主屏幕。
+     */
+    fun expandPackageFullscreen(rawPkg: String): JSONObject {
+        val targetPkg = rawPkg.trim()
         val out = JSONObject().put("pkg", targetPkg)
         val launchIntent = MapPackageCatalog.resolveLaunchIntent(context.packageManager, targetPkg)
             ?: return out.put("ok", false).put("error", "未安装可全屏拉起的地图应用: $targetPkg")
@@ -578,9 +877,9 @@ class PipDisplayHost internal constructor(
             )
             if (sdkInt >= Build.VERSION_CODES.O) {
                 val opts = ActivityOptions.makeBasic().setLaunchDisplayId(Display.DEFAULT_DISPLAY)
-                context.startActivity(launchIntent, opts.toBundle())
+                startActivityWithOptions(launchIntent, opts.toBundle())
             } else {
-                context.startActivity(launchIntent)
+                startActivityWithOptions(launchIntent, null)
             }
             activePackage = targetPkg
             expandedToFullscreen = true
@@ -596,7 +895,6 @@ class PipDisplayHost internal constructor(
 
     /**
      * 当用户从全屏地图回到桌面 `MainActivity.onResume()` 时，若此前处于全屏展开态则自动平滑投回 `DiCoreCarOS_NavPIP` 虚拟屏。
-     * 先清零 `expandedToFullscreen` 防止任何重复触发，并以 `clearTaskForReembed = true` 重建虚拟屏栈防止全屏反跳。
      */
     fun reembedFromFullscreenIfNeeded(): Boolean {
         if (!expandedToFullscreen) return false
@@ -616,6 +914,8 @@ class PipDisplayHost internal constructor(
         pendingLaunchPackage = ""
         pendingClearTaskReembed = false
         pendingNavigateRequest = null
+        pendingLaunchAfterPrivilegePkg = ""
+        pendingNavigateAfterPrivilege = null
         releaseVirtualDisplay()
         return JSONObject()
             .put("ok", true)
@@ -633,7 +933,7 @@ class PipDisplayHost internal constructor(
         val launchIntent = MapPackageCatalog.resolveLaunchIntent(pm, preferred) ?: return false
         return try {
             launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            context.startActivity(launchIntent)
+            startActivityWithOptions(launchIntent, null)
             true
         } catch (_: Throwable) {
             false

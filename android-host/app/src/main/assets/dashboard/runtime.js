@@ -832,26 +832,217 @@
 
   function syncPipActionRectFor(callerTok) {
     const tok = String(callerTok || '');
-    if (!tok || !native || typeof native.setPipActionRectFor !== 'function') return;
+    if (!tok || !native) return;
     const hole = document.getElementById('pip-hole');
-    const btn = document.getElementById('pip-expand-fullscreen');
-    if (!hole || !btn || !hole.classList.contains('pip-active')) {
-      native.setPipActionRectFor(tok, 0, 0, 0, 0);
-      return;
+    const pipActive = !!(hole && hole.classList.contains('pip-active'));
+    if (typeof native.setPipActionRectFor === 'function') {
+      const btn = document.getElementById('pip-expand-fullscreen');
+      if (!pipActive || !btn) {
+        native.setPipActionRectFor(tok, 0, 0, 0, 0);
+      } else {
+        const br = btn.getBoundingClientRect();
+        native.setPipActionRectFor(tok, br.left, br.top, br.right, br.bottom);
+      }
     }
-    const br = btn.getBoundingClientRect();
-    native.setPipActionRectFor(tok, br.left, br.top, br.right, br.bottom);
+    if (typeof native.setPipSecondaryActionRectFor === 'function') {
+      const pickBtn = document.getElementById('pip-map-picker-btn');
+      if (!pipActive || !pickBtn || pickBtn.style.display === 'none') {
+        native.setPipSecondaryActionRectFor(tok, 0, 0, 0, 0);
+      } else {
+        const pr = pickBtn.getBoundingClientRect();
+        native.setPipSecondaryActionRectFor(tok, pr.left, pr.top, pr.right, pr.bottom);
+      }
+    }
   }
 
   function syncPipActionRectInternal() {
     syncPipActionRectFor(dashboardToken);
   }
 
+  function refreshPipMapPickerButtonVisibility() {
+    const pickBtn = document.getElementById('pip-map-picker-btn');
+    if (!pickBtn || !dashboardToken) return;
+    const navApps = categoryAppsFor(dashboardToken, 'nav');
+    const hasMaps = Array_isArray(navApps) && !(Object_hasOwn(navApps, 'denied') && navApps.denied === true) && navApps.length >= 1;
+    pickBtn.style.display = hasMaps ? 'inline-flex' : 'none';
+    syncPipActionRectInternal();
+  }
+
+  function bindAndLaunchMapPackage(callerTok, item, fullscreenOnly, onAfterBind) {
+    if (!callerTok || !item || !item.pkg || !native) return;
+    const fam = resolveMapFamily(item.pkg, item.mapType, item.name) || 'amap';
+    setScopedKv(callerTok, 'apps.default.nav', item.pkg);
+    if (typeof native.setConfigFor === 'function') {
+      native.setConfigFor(callerTok, 'nav_map', fam);
+    }
+    if (fullscreenOnly) {
+      const ok = typeof native.launchAppFullscreenFor === 'function'
+        ? !!native.launchAppFullscreenFor(callerTok, item.pkg)
+        : false;
+      showToast(ok ? ('已绑定并全屏打开：' + item.name) : ('无法全屏启动：' + item.name));
+    } else if (typeof native.pipOpenAppFor === 'function') {
+      const res = safeJsonParse(native.pipOpenAppFor(callerTok, item.pkg), defineFrozenRecord({ ok: false }));
+      if (res && res.awaitingShizukuAuth) {
+        showToast(res.error || '请在 Shizuku 授权框点击允许');
+      } else if (res && res.fallbackFullscreen) {
+        showToast(res.message || ('未开启特权，已全屏启动：' + item.name));
+      } else if (isResultOk(res) || (res && res.pending)) {
+        showToast('已绑定并在画中画启动：' + item.name);
+      } else {
+        showToast((res && res.error) || ('启动地图失败：' + item.name));
+      }
+    }
+    if (typeof onAfterBind === 'function') onAfterBind(fam, item.pkg);
+  }
+
+  function closePipMapPickerModal() {
+    const existing = document.getElementById('dicore-pip-map-picker-modal');
+    if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
+    if (dashboardPickerModalOpen) {
+      dashboardPickerModalOpen = false;
+      syncMapPassThroughFromModals();
+    }
+  }
+
+  function openPipMapPickerModal() {
+    if (!dashboardToken || !native) return;
+    appsCache = null;
+    appsCacheAt = 0;
+    const rawMaps = categoryAppsFor(dashboardToken, 'nav');
+    if (!Array_isArray(rawMaps) || (Object_hasOwn(rawMaps, 'denied') && rawMaps.denied === true) || rawMaps.length === 0) {
+      showToast('当前车机未检测到已安装的高德或百度导航地图');
+      return;
+    }
+    closePipMapPickerModal();
+    dashboardPickerModalOpen = true;
+    syncMapPassThroughFromModals();
+
+    const sortedMaps = Array_slice(rawMaps).sort((a, b) => {
+      const fa = resolveMapFamily(a.pkg, a.mapType, a.name) === 'amap' ? 0 : 1;
+      const fb = resolveMapFamily(b.pkg, b.mapType, b.name) === 'amap' ? 0 : 1;
+      if (fa !== fb) return fa - fb;
+      return computeMapPackageRank(a.pkg, a.name) - computeMapPackageRank(b.pkg, b.name);
+    });
+    const currentPkg = preferredAppFor(dashboardToken, 'nav');
+
+    const mask = document.createElement('div');
+    mask.id = 'dicore-pip-map-picker-modal';
+    mask.style.cssText = 'position:fixed;inset:0;top:0;left:0;right:0;bottom:0;z-index:130;display:flex;align-items:center;justify-content:center;padding:18px;background:rgba(6,10,18,.68);backdrop-filter:blur(8px);pointer-events:auto';
+    mask.onclick = (ev) => {
+      if (ev && ev.target === mask) closePipMapPickerModal();
+    };
+
+    const panel = document.createElement('div');
+    panel.style.cssText = 'width:min(640px,94vw);max-height:84vh;display:flex;flex-direction:column;background:rgba(17,25,40,.96);color:#f8fafc;border:1px solid rgba(255,255,255,.18);border-radius:20px;padding:18px 20px;box-shadow:0 20px 52px rgba(0,0,0,.55)';
+
+    const head = document.createElement('div');
+    head.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px';
+    const titleBox = document.createElement('div');
+    const hTitle = document.createElement('div');
+    hTitle.style.cssText = 'font-size:18px;font-weight:750;color:#f8fafc';
+    hTitle.textContent = '🗺️ 选择高德 / 导航地图版本';
+    const hSub = document.createElement('div');
+    hSub.style.cssText = 'font-size:12.5px;color:#94a3b8;margin-top:2px';
+    hSub.textContent = '已深度扫描车机共 ' + sortedMaps.length + ' 个地图版本，点选即设为默认并直投画中画';
+    titleBox.appendChild(hTitle);
+    titleBox.appendChild(hSub);
+
+    const closeBtn = document.createElement('button');
+    closeBtn.id = 'pip-map-picker-close';
+    closeBtn.type = 'button';
+    closeBtn.style.cssText = 'height:38px;padding:0 16px;border-radius:12px;border:1px solid rgba(255,255,255,.22);background:#1e293b;color:#f8fafc;font:600 14px sans-serif;cursor:pointer';
+    closeBtn.textContent = '关闭';
+    closeBtn.onclick = () => closePipMapPickerModal();
+    head.appendChild(titleBox);
+    head.appendChild(closeBtn);
+    panel.appendChild(head);
+
+    const listBox = document.createElement('div');
+    listBox.style.cssText = 'display:flex;flex-direction:column;gap:10px;overflow-y:auto;padding-right:2px';
+    for (let i = 0; i < sortedMaps.length; i++) {
+      const item = sortedMaps[i];
+      const isCurrent = item.pkg === currentPkg;
+      const row = document.createElement('div');
+      row.setAttribute('data-picker-map-pkg', item.pkg);
+      row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 14px;border-radius:15px;background:' + (isCurrent ? 'rgba(16,185,129,.16)' : 'rgba(30,41,59,.78)') + ';border:1.5px solid ' + (isCurrent ? '#10b981' : 'rgba(255,255,255,.12)');
+
+      const infoWrap = document.createElement('div');
+      infoWrap.style.cssText = 'display:flex;align-items:center;gap:11px;min-width:0;flex:1;cursor:pointer';
+      if (item.icon && String_startsWith(item.icon, 'data:image/')) {
+        const ic = document.createElement('img');
+        ic.src = item.icon;
+        ic.alt = '';
+        ic.style.cssText = 'width:40px;height:40px;border-radius:10px;flex-shrink:0';
+        infoWrap.appendChild(ic);
+      }
+      const textCol = document.createElement('div');
+      textCol.style.cssText = 'min-width:0;flex:1';
+      const nameLine = document.createElement('div');
+      nameLine.style.cssText = 'display:flex;align-items:center;gap:7px;flex-wrap:wrap;font-size:15.5px;font-weight:700;color:#f8fafc';
+      const nmSpan = document.createElement('span');
+      nmSpan.textContent = item.name;
+      nameLine.appendChild(nmSpan);
+      if (item.versionName) {
+        const verTag = document.createElement('span');
+        verTag.style.cssText = 'padding:1px 7px;border-radius:999px;font-size:11.5px;font-weight:600;background:rgba(56,189,248,.18);color:#7dd3fc';
+        verTag.textContent = String_startsWith(item.versionName, 'v') ? item.versionName : ('v' + item.versionName);
+        nameLine.appendChild(verTag);
+      }
+      if (isCurrent) {
+        const curBadge = document.createElement('span');
+        curBadge.style.cssText = 'padding:2px 8px;border-radius:999px;font-size:11.5px;font-weight:700;background:#10b981;color:#042f2e';
+        curBadge.textContent = '当前已绑定';
+        nameLine.appendChild(curBadge);
+      }
+      const pkgLine = document.createElement('div');
+      pkgLine.style.cssText = 'font:12px ui-monospace,monospace;color:#94a3b8;margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
+      pkgLine.textContent = item.pkg + (item.isSystemApp ? ' · 系统预装' : ' · 用户安装');
+      textCol.appendChild(nameLine);
+      textCol.appendChild(pkgLine);
+      infoWrap.appendChild(textCol);
+      infoWrap.onclick = () => {
+        closePipMapPickerModal();
+        bindAndLaunchMapPackage(dashboardToken, item, false);
+      };
+
+      const actCol = document.createElement('div');
+      actCol.style.cssText = 'display:flex;align-items:center;gap:8px;flex-shrink:0';
+      const pipBtn = document.createElement('button');
+      pipBtn.type = 'button';
+      pipBtn.setAttribute('data-picker-pip', item.pkg);
+      pipBtn.style.cssText = 'height:38px;padding:0 14px;border-radius:11px;border:none;background:#10b981;color:#042f2e;font:700 13.5px sans-serif;cursor:pointer';
+      pipBtn.textContent = '画中画启动';
+      pipBtn.onclick = () => {
+        closePipMapPickerModal();
+        bindAndLaunchMapPackage(dashboardToken, item, false);
+      };
+      const fullBtn = document.createElement('button');
+      fullBtn.type = 'button';
+      fullBtn.setAttribute('data-picker-full', item.pkg);
+      fullBtn.style.cssText = 'height:38px;padding:0 12px;border-radius:11px;border:1px solid rgba(255,255,255,.22);background:#1e293b;color:#e2e8f0;font:600 13px sans-serif;cursor:pointer';
+      fullBtn.textContent = '全屏打开';
+      fullBtn.onclick = () => {
+        closePipMapPickerModal();
+        bindAndLaunchMapPackage(dashboardToken, item, true);
+      };
+      actCol.appendChild(pipBtn);
+      actCol.appendChild(fullBtn);
+
+      row.appendChild(infoWrap);
+      row.appendChild(actCol);
+      listBox.appendChild(row);
+    }
+
+    panel.appendChild(listBox);
+    mask.appendChild(panel);
+    document.body.appendChild(mask);
+  }
+
   function ensurePipFullscreenOverlayButton() {
     const hole = document.getElementById('pip-hole');
     if (!hole || document.getElementById('pip-expand-fullscreen')) return;
     const styleEl = document.createElement('style');
-    styleEl.textContent = '#pip-expand-fullscreen{position:absolute;top:11px;right:12px;z-index:18;display:none;align-items:center;gap:4px;height:32px;padding:0 13px;border-radius:18px;border:1px solid rgba(255,255,255,.32);background:rgba(12,20,34,.74);color:#f8fafc;font:600 12.5px sans-serif;backdrop-filter:blur(6px);cursor:pointer;box-shadow:0 3px 10px rgba(0,0,0,.28)}#pip-expand-fullscreen:active{transform:scale(.95);background:var(--accent)}#pip-hole.pip-active #pip-expand-fullscreen{display:inline-flex}';
+    styleEl.textContent = '#pip-expand-fullscreen{position:absolute;top:11px;right:12px;z-index:18;display:none;align-items:center;gap:4px;height:32px;padding:0 13px;border-radius:18px;border:1px solid rgba(255,255,255,.32);background:rgba(12,20,34,.74);color:#f8fafc;font:600 12.5px sans-serif;backdrop-filter:blur(6px);cursor:pointer;box-shadow:0 3px 10px rgba(0,0,0,.28)}#pip-expand-fullscreen:active{transform:scale(.95);background:var(--accent)}#pip-hole.pip-active #pip-expand-fullscreen{display:inline-flex}#pip-map-picker-btn{position:absolute;left:12px;bottom:11px;z-index:19;display:none;align-items:center;gap:5px;height:34px;padding:0 14px;border-radius:18px;border:1px solid rgba(255,255,255,.34);background:rgba(12,20,34,.78);color:#f8fafc;font:600 13px sans-serif;backdrop-filter:blur(6px);cursor:pointer;box-shadow:0 4px 12px rgba(0,0,0,.32)}#pip-map-picker-btn:active{transform:scale(.95);background:var(--accent)}';
     document.head.appendChild(styleEl);
     const btn = document.createElement('button');
     btn.id = 'pip-expand-fullscreen';
@@ -866,8 +1057,18 @@
         showToast((res && res.error) || '当前无法全屏打开地图');
       }
     };
+    const pickBtn = document.createElement('button');
+    pickBtn.id = 'pip-map-picker-btn';
+    pickBtn.type = 'button';
+    pickBtn.setAttribute('aria-label', '选择高德或百度导航地图版本');
+    pickBtn.textContent = '🗺️ 选择高德/地图';
+    pickBtn.onclick = (ev) => {
+      if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+      openPipMapPickerModal();
+    };
     hole.appendChild(btn);
-    syncPipActionRectInternal();
+    hole.appendChild(pickBtn);
+    refreshPipMapPickerButtonVisibility();
   }
 
   function syncMapHoleFor(callerTok) {
@@ -966,7 +1167,12 @@
     }
   });
   onInternal('system.appearance',syncSystemTheme);
-  onInternal('host.resumed',syncSystemTheme);
+  onInternal('host.resumed', () => {
+    syncSystemTheme();
+    appsCache = null;
+    appsCacheAt = 0;
+    refreshPipMapPickerButtonVisibility();
+  });
   function setScopedKv(contextToken, k, v) {
     const keyStr = String(k || '');
     const valStr = v == null ? '' : String(v);
@@ -1055,8 +1261,10 @@
     setTimeout_fn(syncMapHoleInternal, 80);
   }
 
+  let dashboardPickerModalOpen = false;
+
   function syncMapPassThroughFromModals() {
-    let hasActiveModal = false;
+    let hasActiveModal = dashboardPickerModalOpen;
     Map_forEach(modalOwners, (depth) => {
       if (depth > 0) hasActiveModal = true;
     });
@@ -1090,29 +1298,37 @@
     const exp = String_trim(String_toLowerCase(String(explicitType || '')));
     if (exp === 'amap' || exp === 'baidu') return exp;
     const low = String_trim(String_toLowerCase(String(rawPkg || '')));
-    if (low === 'cc.dicore.caros') return '';
+    if (low === 'cc.dicore.caros' || low === 'com.xiaodi.caros') return '';
     if (low) {
       if (low === 'com.autonavi.minimap' ||
           String_startsWith(low, 'com.autonavi.') ||
           String_startsWith(low, 'com.amap.') ||
           String_indexOf(low, 'amapauto') >= 0 ||
+          String_indexOf(low, 'autonavi') >= 0 ||
           String_startsWith(low, 'com.byd.autonavi')) {
         return 'amap';
       }
-      if (String_startsWith(low, 'com.baidu.navi') ||
+      if (low === 'com.baidu.mapauto' ||
+          String_startsWith(low, 'com.baidu.navi') ||
+          String_startsWith(low, 'com.baidu.mapauto') ||
           String_startsWith(low, 'com.baidu.baidumap') ||
-          String_indexOf(low, 'baidunavi') >= 0) {
+          String_indexOf(low, 'baidunavi') >= 0 ||
+          String_indexOf(low, 'baidumap') >= 0) {
         return 'baidu';
       }
     }
     const nm = String_trim(String(appName || ''));
     if (nm) {
-      if (String_indexOf(nm, '高德') >= 0 && RegExp_test(/地图|导航|车机|共存/, nm)) {
+      const lowNm = String_toLowerCase(nm);
+      if (String_indexOf(nm, '高德') >= 0 ||
+          String_indexOf(lowNm, 'amap') >= 0 ||
+          String_indexOf(lowNm, 'autonavi') >= 0) {
         return 'amap';
       }
       if (String_indexOf(nm, '百度地图') >= 0 ||
           String_indexOf(nm, '百度导航') >= 0 ||
-          (String_indexOf(nm, '百度') >= 0 && String_indexOf(nm, '车机') >= 0 && RegExp_test(/地图|导航/, nm))) {
+          String_indexOf(lowNm, 'baidumap') >= 0 ||
+          (String_indexOf(nm, '百度') >= 0 && String_indexOf(nm, '车机') >= 0)) {
         return 'baidu';
       }
     }
@@ -1205,7 +1421,9 @@
           pkg: pkgStr,
           name: nameStr,
           label: String(a.label || nameStr),
-          icon: String(a.icon || '')
+          icon: String(a.icon || ''),
+          versionName: Object_hasOwn(a, 'versionName') ? String(a.versionName || '') : '',
+          isSystemApp: Object_hasOwn(a, 'isSystemApp') ? !!a.isSystemApp : false
         };
         if (fam) rec.mapType = fam;
         Array_push(out, defineFrozenRecord(rec));
@@ -1226,7 +1444,14 @@
         !fam && RegExp_test(categoryRules[kind], (a.name || '')+' '+a.pkg);
     }), a => {
       const fam = resolveMapFamily(a.pkg, a.mapType, a.name);
-      const rec = { pkg: a.pkg, name: a.name || a.pkg, label: a.name || a.pkg, icon: a.icon || '' };
+      const rec = {
+        pkg: a.pkg,
+        name: a.name || a.pkg,
+        label: a.name || a.pkg,
+        icon: a.icon || '',
+        versionName: a.versionName || '',
+        isSystemApp: !!a.isSystemApp
+      };
       if (fam) rec.mapType = fam;
       return defineFrozenRecord(rec);
     });
@@ -2515,10 +2740,141 @@
     }
   }
 
+  function mountDetectedMapsInBasicCard(root, contextToken) {
+    if (!root || !contextToken || !native) return;
+    if (root.querySelector('#dicore-detected-maps-panel')) return;
+    const amapChip = root.querySelector('[data-map="amap"]');
+    const navRow = amapChip && amapChip.closest('.set-row');
+    if (!navRow || !navRow.parentNode) return;
+
+    if ((Date.now() - appsCacheAt) > 4000) {
+      appsCache = null;
+      appsCacheAt = 0;
+    }
+    const rawMaps = categoryAppsFor(contextToken, 'nav');
+    const mapList = (Array_isArray(rawMaps) && !(Object_hasOwn(rawMaps, 'denied') && rawMaps.denied === true))
+      ? Array_slice(rawMaps).sort((a, b) => {
+          const fa = resolveMapFamily(a.pkg, a.mapType, a.name) === 'amap' ? 0 : 1;
+          const fb = resolveMapFamily(b.pkg, b.mapType, b.name) === 'amap' ? 0 : 1;
+          if (fa !== fb) return fa - fb;
+          return computeMapPackageRank(a.pkg, a.name) - computeMapPackageRank(b.pkg, b.name);
+        })
+      : [];
+
+    const wrap = document.createElement('div');
+    wrap.id = 'dicore-detected-maps-panel';
+    wrap.style.cssText = 'margin:6px 0 10px;padding:10px 12px;border-radius:13px;background:var(--s-soft);border:1px solid var(--s-edge)';
+
+    const renderList = () => {
+      while (wrap.firstChild) wrap.removeChild(wrap.firstChild);
+      const curPkg = preferredAppFor(contextToken, 'nav');
+      const head = document.createElement('div');
+      head.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px';
+      const headTitle = document.createElement('span');
+      headTitle.style.cssText = 'font-size:12.5px;font-weight:700;color:var(--s-ink)';
+      headTitle.textContent = '已检测到的导航地图（点选绑定并启动 · 共 ' + mapList.length + ' 款）';
+      head.appendChild(headTitle);
+      wrap.appendChild(head);
+
+      if (mapList.length === 0) {
+        const emptyTip = document.createElement('div');
+        emptyTip.className = 'sub-tip';
+        emptyTip.textContent = '暂未检测到已安装的高德或百度导航地图，可通过上方「手机扫码快传/备份」直传安装高德共存版。';
+        wrap.appendChild(emptyTip);
+        return;
+      }
+
+      const listCol = document.createElement('div');
+      listCol.style.cssText = 'display:flex;flex-direction:column;gap:7px';
+      for (let i = 0; i < mapList.length; i++) {
+        const item = mapList[i];
+        const isBound = item.pkg === curPkg;
+        const cardRow = document.createElement('div');
+        cardRow.setAttribute('data-detected-map-pkg', item.pkg);
+        cardRow.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border-radius:11px;background:' + (isBound ? 'var(--s-tint)' : 'var(--s-card)') + ';border:1px solid ' + (isBound ? 'var(--s-accent)' : 'var(--s-edge)');
+
+        const leftInfo = document.createElement('div');
+        leftInfo.style.cssText = 'display:flex;align-items:center;gap:9px;min-width:0;flex:1;cursor:pointer';
+        if (item.icon && String_startsWith(item.icon, 'data:image/')) {
+          const ic = document.createElement('img');
+          ic.src = item.icon;
+          ic.alt = '';
+          ic.style.cssText = 'width:32px;height:32px;border-radius:8px;flex-shrink:0';
+          leftInfo.appendChild(ic);
+        }
+        const meta = document.createElement('div');
+        meta.style.cssText = 'min-width:0;flex:1';
+        const topLine = document.createElement('div');
+        topLine.style.cssText = 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:13px;font-weight:700;color:var(--s-text)';
+        const nm = document.createElement('span');
+        nm.textContent = item.name;
+        topLine.appendChild(nm);
+        if (item.versionName) {
+          const vBadge = document.createElement('small');
+          vBadge.style.cssText = 'padding:1px 6px;border-radius:999px;font-size:11px;font-weight:600;background:var(--s-field);color:var(--s-ink)';
+          vBadge.textContent = String_startsWith(item.versionName, 'v') ? item.versionName : ('v' + item.versionName);
+          topLine.appendChild(vBadge);
+        }
+        if (isBound) {
+          const boundTag = document.createElement('small');
+          boundTag.style.cssText = 'padding:1px 7px;border-radius:999px;font-size:11px;font-weight:700;background:var(--s-fill);color:var(--s-on)';
+          boundTag.textContent = '当前已绑定';
+          topLine.appendChild(boundTag);
+        }
+        const subLine = document.createElement('div');
+        subLine.style.cssText = 'font:11.5px ui-monospace,monospace;color:var(--s-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
+        subLine.textContent = item.pkg;
+        meta.appendChild(topLine);
+        meta.appendChild(subLine);
+        leftInfo.appendChild(meta);
+
+        const refreshBasicChips = (fam) => {
+          const allChips = root.querySelectorAll('[data-map]');
+          for (let c = 0; c < allChips.length; c++) {
+            const node = allChips[c];
+            node.classList.toggle('active', node.getAttribute('data-map') === fam);
+          }
+          renderList();
+        };
+
+        leftInfo.onclick = () => bindAndLaunchMapPackage(contextToken, item, false, refreshBasicChips);
+
+        const btns = document.createElement('div');
+        btns.style.cssText = 'display:flex;align-items:center;gap:6px;flex-shrink:0';
+        const pipLaunchBtn = document.createElement('button');
+        pipLaunchBtn.type = 'button';
+        pipLaunchBtn.className = 'act-btn primary';
+        pipLaunchBtn.setAttribute('data-bind-pip-pkg', item.pkg);
+        pipLaunchBtn.style.cssText = 'height:31px;min-height:31px;padding:0 11px;font-size:12px';
+        pipLaunchBtn.textContent = '画中画启动';
+        pipLaunchBtn.onclick = () => bindAndLaunchMapPackage(contextToken, item, false, refreshBasicChips);
+
+        const fullOpenBtn = document.createElement('button');
+        fullOpenBtn.type = 'button';
+        fullOpenBtn.className = 'act-btn';
+        fullOpenBtn.setAttribute('data-bind-full-pkg', item.pkg);
+        fullOpenBtn.style.cssText = 'height:31px;min-height:31px;padding:0 10px;font-size:12px';
+        fullOpenBtn.textContent = '全屏打开';
+        fullOpenBtn.onclick = () => bindAndLaunchMapPackage(contextToken, item, true, refreshBasicChips);
+
+        btns.appendChild(pipLaunchBtn);
+        btns.appendChild(fullOpenBtn);
+        cardRow.appendChild(leftInfo);
+        cardRow.appendChild(btns);
+        listCol.appendChild(cardRow);
+      }
+      wrap.appendChild(listCol);
+    };
+
+    renderList();
+    navRow.insertAdjacentElement('afterend', wrap);
+  }
+
   function mountMapSettings(root, contextToken) {
     if (!native || !root || !contextToken) return;
     const sync = () => {
       mountHealthWizardInBasicCard(root, contextToken);
+      mountDetectedMapsInBasicCard(root, contextToken);
       mountMusicAutoResumeSetting(root, contextToken);
       mountCapsuleAndRotationSettings(root, contextToken);
       mountCabinLinkageAndLanSettings(root, contextToken);
@@ -2535,7 +2891,7 @@
           button.id = 'b-map-link';
           button.className = 'act-btn';
           button.textContent = '连接与授权';
-          button.onclick = () => native.configureMapLinkFor(contextToken, getDashboardConfig().nav_map || 'baidu');
+          button.onclick = () => native.configureMapLinkFor(contextToken, getDashboardConfig().nav_map || 'amap');
           row.appendChild(title);
           row.appendChild(button);
           anchor.insertAdjacentElement('afterend', row);
@@ -2547,6 +2903,7 @@
     sync();
     return () => {
       observer.disconnect();
+      closePipMapPickerModal();
       const lanModal = document.getElementById('dicore-lan-modal');
       if (lanModal && lanModal.parentNode) lanModal.parentNode.removeChild(lanModal);
     };
@@ -2744,7 +3101,7 @@
     if (getDashboardKv('nav.auto_pip', 'true') === 'true') {
       const openMap = (retry) => {
         if (getDashboardKv('nav.auto_pip', 'true') !== 'true') return;
-        const cfgMapType = getDashboardConfig().nav_map === 'amap' ? 'amap' : 'baidu';
+        const cfgMapType = getDashboardConfig().nav_map === 'baidu' ? 'baidu' : 'amap';
         const r = safeJsonParse(
           native && typeof native.pipOpenFor === 'function'
             ? native.pipOpenFor(dashboardToken, cfgMapType)

@@ -73,7 +73,7 @@ impl Default for PersistedCoreData {
             phone_keycode: 0,
             home_address: String::new(),
             company_address: String::new(),
-            nav_map: "baidu".to_string(),
+            nav_map: "amap".to_string(),
             theme_mode: "light".to_string(),
             phone_persona: DEFAULT_PHONE_PERSONA.to_string(),
         }
