@@ -101,6 +101,13 @@ class PipDisplayHost internal constructor(
     var expandedToFullscreen: Boolean = false
         private set
 
+    private data class PendingNavigateRequest(
+        val dest: String,
+        val lat: Double,
+        val lng: Double,
+        val mapType: String
+    )
+
     private var managedDisplay: ManagedVirtualDisplay? = null
     private val surfaceView: SurfaceView = SurfaceView(context)
     private var availableSurface: Surface? = null
@@ -110,6 +117,9 @@ class PipDisplayHost internal constructor(
     private var displayingMap: Boolean = false
     private var activePackage: String = ""
     private var fullscreenPackage: String = ""
+    private var pendingLaunchPackage: String = ""
+    private var pendingClearTaskReembed: Boolean = false
+    private var pendingNavigateRequest: PendingNavigateRequest? = null
 
     /** 累计成功创建的 `VirtualDisplay` 次数（供 L3 性能生命周期单测断言按需创建）。 */
     internal var virtualDisplayCreateCount: Int = 0
@@ -174,11 +184,27 @@ class PipDisplayHost internal constructor(
 
     override fun surfaceCreated(holder: SurfaceHolder) {
         availableSurface = holder.surface
-        surfaceWidthPx = width.coerceAtLeast(800)
-        surfaceHeightPx = height.coerceAtLeast(480)
+        surfaceWidthPx = (if (width > 0) width else surfaceWidthPx).coerceAtLeast(800)
+        surfaceHeightPx = (if (height > 0) height else surfaceHeightPx).coerceAtLeast(480)
         // 仅当已有挂起或活跃的画中画导航会话请求时才按需创建虚拟屏，冷启动空闲态保持 0 VirtualDisplay
         if (pipSessionRequested) {
             bindVirtualDisplaySafe(availableSurface, surfaceWidthPx, surfaceHeightPx)
+            val readyDisplayId = managedDisplay?.displayId ?: -1
+            if (readyDisplayId > 0) {
+                val navReq = pendingNavigateRequest
+                if (navReq != null) {
+                    pendingNavigateRequest = null
+                    pendingLaunchPackage = ""
+                    pendingClearTaskReembed = false
+                    navigateTo(navReq.dest, navReq.lat, navReq.lng, navReq.mapType)
+                } else if (pendingLaunchPackage.isNotBlank()) {
+                    val pkgToLaunch = pendingLaunchPackage
+                    val clearTask = pendingClearTaskReembed
+                    pendingLaunchPackage = ""
+                    pendingClearTaskReembed = false
+                    openAppInPip(pkgToLaunch, clearTaskForReembed = clearTask)
+                }
+            }
         }
     }
 
@@ -193,6 +219,14 @@ class PipDisplayHost internal constructor(
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
+        if (pipSessionRequested &&
+            activePackage.isNotBlank() &&
+            pendingNavigateRequest == null &&
+            pendingLaunchPackage.isBlank()
+        ) {
+            // 常规退后台（切汽水音乐、挂 R 挡弹 360 等）触发 Surface 销毁时保存当前地图包，待回桌面 surfaceCreated 自动续投至新 displayId
+            pendingLaunchPackage = activePackage
+        }
         availableSurface = null
         releaseVirtualDisplay()
     }
@@ -337,15 +371,31 @@ class PipDisplayHost internal constructor(
                 activePackage = cleanPkg
                 expandedToFullscreen = false
                 fullscreenPackage = ""
+                pendingLaunchPackage = ""
+                pendingClearTaskReembed = false
+                pendingNavigateRequest = null
                 updateMapDisplayingState(true)
                 out.put("ok", true).put("displayId", displayId).put("clearTaskReembed", clearTaskForReembed)
             } catch (t: Throwable) {
                 if (!displayingMap) {
                     pipSessionRequested = false
+                    pendingLaunchPackage = ""
+                    pendingClearTaskReembed = false
                     releaseVirtualDisplay()
                 }
                 out.put("ok", false).put("error", "跨屏启动受限: ${t.message}")
             }
+        }
+        if (activeMode == PipRenderMode.VIRTUAL_DISPLAY_EMBEDDED && sdkInt >= Build.VERSION_CODES.O) {
+            // SurfaceView 尚未完成 surfaceCreated（如 onResume 先于下一帧 surfaceCreated 回调）：保存挂起请求等待 Surface 重建自动投射
+            activePackage = cleanPkg
+            pendingLaunchPackage = cleanPkg
+            pendingClearTaskReembed = pendingClearTaskReembed || clearTaskForReembed
+            return out
+                .put("ok", false)
+                .put("pending", true)
+                .put("clearTaskReembed", pendingClearTaskReembed)
+                .put("error", "画中画虚拟屏尚未就绪")
         }
         return out.put("ok", false).put("pending", true).put("error", "画中画虚拟屏尚未就绪")
     }
@@ -417,56 +467,69 @@ class PipDisplayHost internal constructor(
         }
         out.put("uri", matchedUriStr)
 
-        if (resolvedSchemeIntent != null) {
+        val targetLaunchIntent = MapPackageCatalog.resolveLaunchIntent(pm, pkg)
+        if (resolvedSchemeIntent == null && targetLaunchIntent == null) {
+            return out.put("displayId", -1).put("ok", false).put("error", "未安装目标导航地图应用: $pkg")
+        }
+
+        if (activeMode == PipRenderMode.VIRTUAL_DISPLAY_EMBEDDED && sdkInt >= Build.VERSION_CODES.O) {
             pipSessionRequested = true
-            val displayId = ensureVirtualDisplayOnDemand() ?: -1
+            val displayId = ensureVirtualDisplayOnDemand()
+            if (displayId == null || displayId <= 0) {
+                // Surface 尚未就绪时严禁误走无 displayId 的全屏 startActivity 跳出桌面，挂起等待 surfaceCreated 自动投射
+                activePackage = pkg
+                pendingNavigateRequest = PendingNavigateRequest(dest, lat, lng, mapType)
+                return out
+                    .put("displayId", -1)
+                    .put("ok", false)
+                    .put("pending", true)
+                    .put("error", "画中画虚拟屏尚未就绪")
+            }
+            pendingNavigateRequest = null
+            pendingLaunchPackage = ""
+            pendingClearTaskReembed = false
             out.put("displayId", displayId)
-            return try {
-                if (sdkInt >= Build.VERSION_CODES.O && displayId > 0) {
+
+            if (resolvedSchemeIntent != null) {
+                return try {
                     val opts = ActivityOptions.makeBasic().setLaunchDisplayId(displayId)
                     context.startActivity(resolvedSchemeIntent, opts.toBundle())
                     activePackage = pkg
                     expandedToFullscreen = false
                     fullscreenPackage = ""
                     updateMapDisplayingState(true)
-                } else {
-                    context.startActivity(resolvedSchemeIntent)
+                    out.put("ok", true).put("method", "uri")
+                } catch (t: Throwable) {
+                    if (!displayingMap) {
+                        pipSessionRequested = false
+                        releaseVirtualDisplay()
+                    }
+                    out.put("ok", false).put("error", t.message ?: "发起导航失败")
                 }
-                out.put("ok", true).put("method", "uri")
-            } catch (t: Throwable) {
-                if (!displayingMap) {
-                    pipSessionRequested = false
-                    releaseVirtualDisplay()
+            }
+
+            // 高德共存版未注册 URI Scheme 过滤器时：先拉起画中画，延迟 600ms 发送高德车机标准路线规划广播 KEY_TYPE=10038
+            if (isAmap) {
+                val pipRes = openAppInPip(pkg)
+                out.put("displayId", pipRes.optInt("displayId", -1))
+                val routeBroadcast = Intent(MapDayNightSyncHelper.ACTION_AUTONAVI_STANDARD_BROADCAST).apply {
+                    setPackage(pkg)
+                    putExtra("KEY_TYPE", KEY_TYPE_AUTONAVI_ROUTE_PLAN)
+                    putExtra("EXTRA_DLAT", lat)
+                    putExtra("EXTRA_DLON", lng)
+                    putExtra("EXTRA_DNAME", dest)
+                    putExtra("EXTRA_DEV", 0)
+                    putExtra("EXTRA_M", 0)
                 }
-                out.put("ok", false).put("error", t.message ?: "发起导航失败")
+                mainHandler.postDelayed(
+                    { runCatching { context.sendBroadcast(routeBroadcast) } },
+                    ROUTE_BROADCAST_DELAY_MS
+                )
+                return out
+                    .put("ok", pipRes.optBoolean("ok", false))
+                    .put("method", "autonavi_broadcast_10038")
             }
-        }
 
-        // 高德共存版未注册 URI Scheme 过滤器时：先拉起画中画，延迟 600ms 发送高德车机标准路线规划广播 KEY_TYPE=10038
-        if (isAmap && MapPackageCatalog.resolveLaunchIntent(pm, pkg) != null) {
-            val pipRes = openAppInPip(pkg)
-            val displayId = pipRes.optInt("displayId", -1)
-            out.put("displayId", displayId)
-            val routeBroadcast = Intent(MapDayNightSyncHelper.ACTION_AUTONAVI_STANDARD_BROADCAST).apply {
-                setPackage(pkg)
-                putExtra("KEY_TYPE", KEY_TYPE_AUTONAVI_ROUTE_PLAN)
-                putExtra("EXTRA_DLAT", lat)
-                putExtra("EXTRA_DLON", lng)
-                putExtra("EXTRA_DNAME", dest)
-                putExtra("EXTRA_DEV", 0)
-                putExtra("EXTRA_M", 0)
-            }
-            mainHandler.postDelayed(
-                { runCatching { context.sendBroadcast(routeBroadcast) } },
-                ROUTE_BROADCAST_DELAY_MS
-            )
-            return out
-                .put("ok", pipRes.optBoolean("ok", false))
-                .put("method", "autonavi_broadcast_10038")
-        }
-
-        // 百度地图无 Scheme Activity 兜底
-        if (!isAmap && MapPackageCatalog.resolveLaunchIntent(pm, pkg) != null) {
             val pipRes = openAppInPip(pkg)
             return out
                 .put("displayId", pipRes.optInt("displayId", -1))
@@ -474,7 +537,15 @@ class PipDisplayHost internal constructor(
                 .put("method", "pip_launch_fallback")
         }
 
-        return out.put("displayId", -1).put("ok", false).put("error", "未安装目标导航地图应用: $pkg")
+        // DiLink 2.0 (< Android 8.0) 或不支持 VirtualDisplay 时的全屏降级分支
+        out.put("displayId", -1)
+        val fallbackIntent = resolvedSchemeIntent ?: targetLaunchIntent!!
+        return try {
+            context.startActivity(fallbackIntent)
+            out.put("ok", true).put("method", "fullscreen_fallback")
+        } catch (t: Throwable) {
+            out.put("ok", false).put("error", t.message ?: "发起导航失败")
+        }
     }
 
     /**
@@ -492,8 +563,11 @@ class PipDisplayHost internal constructor(
         val launchIntent = MapPackageCatalog.resolveLaunchIntent(context.packageManager, targetPkg)
             ?: return out.put("ok", false).put("error", "未安装可全屏拉起的地图应用: $targetPkg")
 
-        // 先释放虚拟屏解绑虚拟显示屏上的 singleTask 任务栈，再向主屏幕发起全屏启动
+        // 先清空挂起队列并释放虚拟屏解绑虚拟显示屏上的 singleTask 任务栈，再向主屏幕发起全屏启动
         pipSessionRequested = false
+        pendingLaunchPackage = ""
+        pendingClearTaskReembed = false
+        pendingNavigateRequest = null
         releaseVirtualDisplay()
 
         return try {
@@ -539,6 +613,9 @@ class PipDisplayHost internal constructor(
         activePackage = ""
         expandedToFullscreen = false
         fullscreenPackage = ""
+        pendingLaunchPackage = ""
+        pendingClearTaskReembed = false
+        pendingNavigateRequest = null
         releaseVirtualDisplay()
         return JSONObject()
             .put("ok", true)

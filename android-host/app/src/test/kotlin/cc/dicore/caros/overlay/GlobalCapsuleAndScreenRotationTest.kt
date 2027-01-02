@@ -216,6 +216,39 @@ class GlobalCapsuleAndScreenRotationTest {
             accService.onAccessibilityEvent(returnHomeEvent)
             assertFalse("回到迪核 MainActivity 后应立即自动回正横屏", ScreenRotationCoordinator.isCurrentlyPortrait(app))
             assertEquals("landscape", ScreenRotationCoordinator.lastExecutedOrientation)
+
+            // 3. [P1-ROT1] 画中画虚拟屏内嵌投射竖屏应用 com.autonavi.minimap 且 MainActivity 处于前台时，严禁误翻转 15.6 寸旋转屏！
+            val minimapAct = ActivityInfo().apply {
+                packageName = "com.autonavi.minimap"
+                name = "com.autonavi.map.activity.NewMapActivity"
+                applicationInfo = ApplicationInfo().apply { packageName = "com.autonavi.minimap" }
+                screenOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                enabled = true
+                exported = true
+            }
+            shadowPm.installPackage(PackageInfo().apply {
+                packageName = "com.autonavi.minimap"
+                applicationInfo = minimapAct.applicationInfo
+                activities = arrayOf(minimapAct)
+            })
+            val mainCtrl = Robolectric.buildActivity(MainActivity::class.java).create().start().resume()
+            try {
+                assertTrue(MainActivity.isCurrentlyResumed())
+                mainCtrl.get().layer0PipHost.openAppInPip("com.autonavi.minimap")
+                assertTrue(MainActivity.isPackageEmbeddedInActivePip("com.autonavi.minimap"))
+                rotatedTargets.clear()
+
+                @Suppress("DEPRECATION")
+                val pipEmbeddedWindowEvent = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED).apply {
+                    packageName = "com.autonavi.minimap"
+                    className = "com.autonavi.map.activity.NewMapActivity"
+                }
+                accService.onAccessibilityEvent(pipEmbeddedWindowEvent)
+                assertFalse("画中画内嵌投射竖屏移动版高德时严禁将 15.6 寸主屏误翻转为竖屏", ScreenRotationCoordinator.isCurrentlyPortrait(app))
+                assertTrue("画中画内嵌虚拟屏窗口事件不得触发任何物理旋转指令", rotatedTargets.isEmpty())
+            } finally {
+                mainCtrl.pause().stop().destroy()
+            }
         } finally {
             accService.onDestroy()
         }

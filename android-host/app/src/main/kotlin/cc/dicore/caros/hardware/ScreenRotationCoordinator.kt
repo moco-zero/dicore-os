@@ -133,6 +133,15 @@ object ScreenRotationCoordinator {
             return
         }
 
+        // 防护 1：当迪核桌面本身仍处于全屏前台可见态（非分屏多窗）时，内嵌虚拟屏或后台子窗口切换严禁误翻转 15.6 寸旋转屏
+        if (MainActivity.isCurrentlyResumed() && !MainActivity.isResumedInMultiWindowMode()) {
+            return
+        }
+        // 防护 2：若该第三方包当前正内嵌投射于 DiCoreCarOS_NavPIP 画中画虚拟屏（未点全屏展开），严禁触发主屏竖屏翻转
+        if (MainActivity.isPackageEmbeddedInActivePip(pkg)) {
+            return
+        }
+
         if (isPortraitTargetActivity(context, pkg, rawClassName.trim())) {
             if (logicalPortraitState != true) {
                 autoRotatedByPortraitApp = true

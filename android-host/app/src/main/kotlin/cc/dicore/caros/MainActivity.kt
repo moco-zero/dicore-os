@@ -104,6 +104,16 @@ class MainActivity : Activity(), HostEventEmitter {
             multiWindowOverrideForTest = null
         }
 
+        /** 查询当前活跃桌面宿主的底层画中画虚拟屏是否正内嵌投射（或挂起投射）指定包名且未展开至主屏全屏。 */
+        fun isPackageEmbeddedInActivePip(rawPkg: String): Boolean {
+            val clean = rawPkg.trim()
+            if (clean.isEmpty()) return false
+            val act = activeRef?.get() ?: return false
+            if (!act.isPipHostInitialized()) return false
+            val pip = act.layer0PipHost
+            return !pip.expandedToFullscreen && pip.currentActiveMapPackage() == clean
+        }
+
         /** 获取当前前台活跃的 [MainActivity] 引用（供 `RoleManager.ROLE_HOME` 默认桌面授权弹窗发起 `startActivityForResult`）。 */
         fun getActiveActivity(): Activity? = activeRef?.get()
 
@@ -177,6 +187,11 @@ class MainActivity : Activity(), HostEventEmitter {
 
     @Volatile
     private var pendingNavHomeOnResume = false
+
+    private val pendingJsReconcileLock = Any()
+    private val pendingRpcResultsOnResume = ArrayDeque<String>()
+    private var pendingPluginsChangedPayload: String? = null
+    private var pendingReportsUpdatedOnResume: Boolean = false
 
     private var screenReceiverRegistered = false
 
@@ -372,6 +387,8 @@ class MainActivity : Activity(), HostEventEmitter {
         RustCoreBridge.setTelemetryActive(false)
     }
 
+    internal fun isPipHostInitialized(): Boolean = ::layer0PipHost.isInitialized
+
     /** 查询遥测调度循环当前是否处于活跃态（仅供 L3 单元测试验证后台保活与熄屏停采）。 */
     internal fun isTelemetryLoopRunningForTest(): Boolean = telemetryLoopActive
 
@@ -541,6 +558,7 @@ class MainActivity : Activity(), HostEventEmitter {
             layer0PipHost.reembedFromFullscreenIfNeeded()
         }
         applyImmersiveSystemUi()
+        reconcileDeferredBackgroundJsEventsOnResume()
         if (pendingNavHomeOnResume) {
             pendingNavHomeOnResume = false
             if (studioWindow.isVisibleWindow()) studioWindow.hideStudio()
@@ -707,15 +725,59 @@ class MainActivity : Activity(), HostEventEmitter {
 
     override fun dispatchEventToJs(type: String, payloadJson: String) {
         if (!currentlyResumed) {
-            if (type == "nav.home") {
-                pendingNavHomeOnResume = true
-            } else if (type == "car.telemetry" || type == "car.peripherals") {
-                pendingForegroundTelemetryFlush = true
+            when (type) {
+                "nav.home" -> pendingNavHomeOnResume = true
+                "car.telemetry", "car.peripherals" -> pendingForegroundTelemetryFlush = true
+                "rpc.result" -> synchronized(pendingJsReconcileLock) {
+                    if (pendingRpcResultsOnResume.size >= 32) {
+                        pendingRpcResultsOnResume.removeFirst()
+                    }
+                    pendingRpcResultsOnResume.addLast(payloadJson)
+                }
+                "plugins.changed" -> synchronized(pendingJsReconcileLock) {
+                    pendingPluginsChangedPayload = payloadJson
+                }
+                "reports.updated" -> synchronized(pendingJsReconcileLock) {
+                    pendingReportsUpdatedOnResume = true
+                }
             }
             // 后台非前台可见态严禁向 WebView 发起 evaluateJavascript，确保跨应用期间 WebView 0 开销
             return
         }
         layer1DashboardWeb.emitEventToJs(type, payloadJson)
+    }
+
+    /**
+     * 在回到前台 `onResume()`（`currentlyResumed == true`）后统一补发后台零 WebView 开销期间挂起的 RPC 回包、
+     * 快传插件/报表变更通知，并显式对账一次当前真实 `"pip.visibility"` 状态（彻底消除 `surfaceDestroyed` 后的镂空失步）。
+     */
+    private fun reconcileDeferredBackgroundJsEventsOnResume() {
+        val rpcBatch: List<String>
+        val pluginsPayload: String?
+        val reportsUpdated: Boolean
+        synchronized(pendingJsReconcileLock) {
+            rpcBatch = pendingRpcResultsOnResume.toList()
+            pendingRpcResultsOnResume.clear()
+            pluginsPayload = pendingPluginsChangedPayload
+            pendingPluginsChangedPayload = null
+            reportsUpdated = pendingReportsUpdatedOnResume
+            pendingReportsUpdatedOnResume = false
+        }
+        for (rpcJson in rpcBatch) {
+            dispatchEventToJs("rpc.result", rpcJson)
+        }
+        if (pluginsPayload != null) {
+            dispatchEventToJs("plugins.changed", pluginsPayload)
+        }
+        if (reportsUpdated) {
+            dispatchEventToJs("reports.updated", "{}")
+        }
+        if (::layer0PipHost.isInitialized) {
+            dispatchEventToJs(
+                "pip.visibility",
+                JSONObject().put("visible", layer0PipHost.isDisplayingMap()).toString()
+            )
+        }
     }
 
     override fun showToast(message: String) {

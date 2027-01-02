@@ -544,7 +544,16 @@ class BydDirectHomeTakeoverTest {
             activity.executeSingleTelemetryPollTick()
             Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
             assertEquals("离开 R 挡后后台必须恢复原音乐音量 12", 12, simulatedMusicVol)
-            assertEquals(jsEvalBeforeBackgroundPoll, activity.layer1DashboardWeb.jsEvaluateCallCount)
+
+            // 模拟后台 onStop 期间快传导入备份/安装插件及异步 RPC 完成返回：后台 jsEvaluateCallCount 仍严格 0 增长，回到 onResume 精确对账补发
+            activity.dispatchEventToJs("rpc.result", """{"reqId":"rpc_bg_1","ok":true}""")
+            activity.dispatchEventToJs("plugins.changed", """{"id":"lan-demo","action":"installed"}""")
+            activity.dispatchEventToJs("reports.updated", "{}")
+            assertEquals(
+                "后台挂起 rpc.result / plugins.changed / reports.updated 期间 WebView 必须保持 0 次 evaluateJavascript",
+                jsEvalBeforeBackgroundPoll,
+                activity.layer1DashboardWeb.jsEvaluateCallCount
+            )
 
             // 4. 车机熄火触发 ACTION_SCREEN_OFF (STR 休眠) -> 先触发 P 挡未关窗兜底语音告警与刷盘，随即彻底停止后台遥测归零功耗
             context.sendBroadcast(Intent(Intent.ACTION_SCREEN_OFF))
@@ -555,7 +564,7 @@ class BydDirectHomeTakeoverTest {
                 spokenAlerts.contains(cc.dicore.caros.hardware.CabinLinkageCoordinator.UNCLOSED_WINDOW_ALERT_MESSAGE)
             )
 
-            // 亮屏唤醒 ACTION_SCREEN_ON -> 按后台状态恢复 1500ms 保活；随后回到前台 onStart -> onResume 恢复 500ms 并立即补刷 WebView
+            // 亮屏唤醒 ACTION_SCREEN_ON -> 按后台状态恢复 1500ms 保活；随后回到前台 onStart -> onResume 恢复 500ms 并补发挂起事件 + pip.visibility 对账
             context.sendBroadcast(Intent(Intent.ACTION_SCREEN_ON))
             Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
             assertTrue(activity.isTelemetryLoopRunningForTest())
@@ -564,9 +573,11 @@ class BydDirectHomeTakeoverTest {
             actController.start().resume()
             Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
             assertEquals(500L, activity.currentTelemetryPollIntervalMs)
+            // 至少补发：rpc.result(1) + plugins.changed(1) + reports.updated(1) + pip.visibility(1) + car.telemetry/peripherals(2) + host.resumed(1) + music.state(1) >= 8 次
+            val reconciledJsCalls = activity.layer1DashboardWeb.jsEvaluateCallCount - jsEvalBeforeBackgroundPoll
             assertTrue(
-                "回到前台后必须立即将后台累积的最新全量状态同步至 WebView",
-                activity.layer1DashboardWeb.jsEvaluateCallCount > jsEvalBeforeBackgroundPoll
+                "回到前台 onResume 后必须完整对账补发挂起 RPC、插件/报表通知、pip.visibility 与全量遥测，实际补发=$reconciledJsCalls",
+                reconciledJsCalls >= 8
             )
         } finally {
             capsuleService.onDestroy()

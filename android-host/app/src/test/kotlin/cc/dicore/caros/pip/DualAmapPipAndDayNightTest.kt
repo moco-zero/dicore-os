@@ -376,6 +376,125 @@ class DualAmapPipAndDayNightTest {
         assertTrue(MapDayNightSyncHelper.onTelemetryUpdated(context, """{"lowBeam":true}""") >= 2)
     }
 
+    @Test
+    fun testP0Pip1SurfaceDestroyedBeforeOnResumeAndRecreatedNextFrameReembedAndNormalResume() {
+        val app = RuntimeEnvironment.getApplication()
+        val context: Context = app
+        val shadowPm = Shadows.shadowOf(context.packageManager)
+        val shadowApp = Shadows.shadowOf(app)
+        while (shadowApp.nextStartedActivity != null) { /* 清空启动队列 */ }
+
+        registerMapApp(
+            shadowPm = shadowPm,
+            pkg = "com.autonavi.amapauto8",
+            actName = "com.autonavi.auto.MainMapActivity",
+            label = "高德地图共存版",
+            isSystemApp = false,
+            hasLauncherCategory = true
+        )
+
+        var nextDisplayId = 21
+        val visibilityChanges = mutableListOf<Boolean>()
+        val pipHost = PipDisplayHost(
+            context = context,
+            sdkInt = 29,
+            virtualDisplayFactory = { _, _, _, _, _ ->
+                val assignedId = nextDisplayId++
+                object : ManagedVirtualDisplay {
+                    override val displayId: Int = assignedId
+                    override fun resize(widthPx: Int, heightPx: Int, densityDpi: Int) {}
+                    override fun release() {}
+                }
+            },
+            surfaceValidityChecker = { true }
+        ).apply {
+            onVisibilityChanged = { visible -> visibilityChanges.add(visible) }
+        }
+
+        fun makeStubHolder(surface: Surface): android.view.SurfaceHolder =
+            java.lang.reflect.Proxy.newProxyInstance(
+                android.view.SurfaceHolder::class.java.classLoader,
+                arrayOf(android.view.SurfaceHolder::class.java)
+            ) { _, method, _ ->
+                when (method.name) {
+                    "getSurface" -> surface
+                    "isCreating" -> false
+                    else -> null
+                }
+            } as android.view.SurfaceHolder
+
+        val surface1 = Surface(android.graphics.SurfaceTexture(1))
+        val holder1 = makeStubHolder(surface1)
+
+        // 0. 冷启动 Surface 尚未创建前调用 navigateTo：必须挂起 pending=true 而严禁无 displayId 全屏跳出桌面
+        RustCoreBridge.setKv("apps.default.nav", "com.autonavi.amapauto8")
+        val earlyNav = pipHost.navigateTo("大雁塔", 34.218, 108.964, "amap")
+        assertFalse(earlyNav.optBoolean("ok", true))
+        assertTrue("Surface 未创建时 navigateTo 必须挂起 pending=true", earlyNav.optBoolean("pending", false))
+        assertEquals("Surface 未创建前严禁误走全屏 startActivity 跳出桌面", null, shadowApp.nextStartedActivity)
+
+        // 下一帧 surfaceCreated 到来 -> 自动创建虚拟屏 (displayId=21) 并完成挂起导航投射
+        pipHost.surfaceCreated(holder1)
+        assertTrue(pipHost.isDisplayingMap())
+        assertEquals("com.autonavi.amapauto8", pipHost.currentActiveMapPackage())
+        assertNotNull("surfaceCreated 后必须自动将挂起导航投射至新虚拟屏", shadowApp.nextStartedActivity)
+
+        // ==================== 帧序测试 A：全屏展开 -> surfaceDestroyed -> onResume (availableSurface==null) -> surfaceCreated ====================
+        while (shadowApp.nextStartedActivity != null) { /* 清空启动队列 */ }
+        val expandRes = pipHost.expandActiveMapFullscreen()
+        assertTrue(expandRes.optBoolean("ok"))
+        assertTrue(pipHost.expandedToFullscreen)
+        assertNotNull(shadowApp.nextStartedActivity)
+
+        // MainActivity 退至 onStop，SurfaceView 必触发 surfaceDestroyed（置 availableSurface = null）
+        pipHost.surfaceDestroyed(holder1)
+        assertFalse(pipHost.hasActiveVirtualDisplay())
+        assertFalse(pipHost.isDisplayingMap())
+
+        // 用户从全屏地图返回桌面：Android 先同步执行 MainActivity.onResume -> reembedFromFullscreenIfNeeded（此时 availableSurface 仍为 null！）
+        var uid2000MovedDisplayId = -1
+        pipHost.uid2000DisplayStarterForTest = { _, dispId -> uid2000MovedDisplayId = dispId }
+        while (shadowApp.nextStartedActivity != null) { /* 清空全屏启动记录 */ }
+        assertFalse("Surface 尚未重建时 reembedFromFullscreenIfNeeded 返回 false 但必须挂起回嵌请求", pipHost.reembedFromFullscreenIfNeeded())
+        assertFalse(pipHost.expandedToFullscreen)
+        assertEquals(null, shadowApp.nextStartedActivity)
+
+        // 下一渲染帧回调 surfaceCreated(holder2) -> 必须在新 VirtualDisplay (displayId=22) 上以 CLEAR_TOP | CLEAR_TASK 完成回嵌！
+        val surface2 = Surface(android.graphics.SurfaceTexture(2))
+        val holder2 = makeStubHolder(surface2)
+        pipHost.surfaceCreated(holder2)
+
+        assertTrue("surfaceCreated 后全屏回嵌必须自动恢复 isDisplayingMap=true", pipHost.isDisplayingMap())
+        assertTrue(pipHost.hasActiveVirtualDisplay())
+        val reembeddedIntent = shadowApp.nextStartedActivity
+        assertNotNull("surfaceCreated 后必须向新虚拟屏发起地图回嵌 startActivity", reembeddedIntent)
+        assertEquals("com.autonavi.amapauto8", reembeddedIntent!!.component?.packageName)
+        assertTrue((reembeddedIntent.flags and Intent.FLAG_ACTIVITY_CLEAR_TOP) != 0)
+        assertTrue((reembeddedIntent.flags and Intent.FLAG_ACTIVITY_CLEAR_TASK) != 0)
+        assertEquals(22, uid2000MovedDisplayId)
+        assertEquals(true, visibilityChanges.lastOrNull())
+
+        // ==================== 帧序测试 B：常规画中画 -> 切汽水音乐触发 surfaceDestroyed -> 回桌面 surfaceCreated 自动续投 ====================
+        while (shadowApp.nextStartedActivity != null) { /* 清空启动队列 */ }
+        pipHost.surfaceDestroyed(holder2)
+        assertFalse("退后台 surfaceDestroyed 必须释放旧 VirtualDisplay 并置 displayingMap=false", pipHost.isDisplayingMap())
+        assertFalse(pipHost.hasActiveVirtualDisplay())
+
+        val surface3 = Surface(android.graphics.SurfaceTexture(3))
+        val holder3 = makeStubHolder(surface3)
+        pipHost.surfaceCreated(holder3)
+
+        assertTrue("从汽水音乐回桌面 surfaceCreated 重建新 displayId 后必须自动续投活跃地图", pipHost.isDisplayingMap())
+        val resumedPipIntent = shadowApp.nextStartedActivity
+        assertNotNull("回桌面重建新 VirtualDisplay 后必须将 activePackage 重新投射至新 displayId", resumedPipIntent)
+        assertEquals("com.autonavi.amapauto8", resumedPipIntent!!.component?.packageName)
+        assertEquals(true, visibilityChanges.lastOrNull())
+
+        surface1.release()
+        surface2.release()
+        surface3.release()
+    }
+
     @Suppress("DEPRECATION")
     private fun registerMapApp(
         shadowPm: org.robolectric.shadows.ShadowPackageManager,
