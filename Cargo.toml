@@ -17,7 +17,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.7-sim"
+version = "0.2.8-sim"
 edition = "2021"
 license = "Apache-2.0"
 authors = ["DiCore Contributors"]

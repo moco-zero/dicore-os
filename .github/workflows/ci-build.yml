@@ -1,11 +1,13 @@
 # ==============================================================================
 # DiCore（迪核桌面 / cc.dicore.caros）GitHub Actions 原生全链路 CI/CD 流水线
 # 覆盖四层质量保障体系：
-#   - 架构门禁：极简门面（lib.rs/mod.rs <= 60 行零业务堆砌）+ Rustfmt + Clippy 零 unwrap
-#   - L1 & L2 & L4（Rust 侧）：脏值过滤、虚拟时钟状态机、7 域权限网关、FFI Panic 隔离与完整驾驶剧本回放
-#   - 双架构交叉编译：cargo-ndk 编译 arm64-v8a (16KB 页对齐) 与 armeabi-v7a libdicore_jni.so
-#   - L3（Android 侧）：Robolectric + JUnit 双 Flavor 单元测试（空洞穿透、直装主页键无障碍接管、真车 auto 反射采样与 Studio 防闪白）
-#   - 持久化签名打包与双包 L4 静态硬审计：同时产出并校验 byd-direct（二进制 Manifest 零 HOME 类别）与 standard-launcher（含 HOME 类别）双签名 APK
+#   - 架构门禁：极简门面（lib.rs/mod.rs <= 60 行零业务堆砌）+ 零私钥入库 + Rustfmt + Clippy 零 unwrap
+#   - L1 & L2 & L4（Rust 侧）：脏值过滤、虚拟时钟状态机、7 域权限网关、OTA Ed25519 验签/P 挡联锁与驾驶剧本回放
+#   - 双架构交叉编译：编译前导出 DICORE_OTA_PUBKEY_HEX 固化至 libdicore_jni.so，产出 arm64-v8a (16KB 对齐) 与 armeabi-v7a
+#   - L3（Android 侧）：Robolectric + JUnit 双 Flavor 单元测试（空洞穿透、直装主页键接管、真车反射采样与主动 OTA 升级闭环）
+#   - 持久化签名打包、L4 静态硬审计与 dev 分支同源双连号 OTA 模拟包构建：
+#     基线产出 0.2.8-sim (208) 双包并通过 audit_apk.py 审计；dev/** 分支复用同一证书与同一 libdicore_jni.so
+#     额外组装 0.2.9-sim (209) 双包并调用 gen_ota_manifest.py 签发 dist/ota-next/latest.json 一并上传 Artifacts
 # ==============================================================================
 
 name: DiCore CI & Signed APK Build
@@ -39,8 +41,8 @@ jobs:
       - name: 检出 DiCore 源码仓库
         uses: actions/checkout@v4
 
-      # 2. 执行极简门面（Facade-Only）行数与架构纯净度静态门禁
-      - name: 架构门禁：审计 lib.rs / mod.rs 极简门面规范 (<= 60 行)
+      # 2. 执行极简门面（Facade-Only）行数、零 mod.rs 与零私钥文件静态门禁
+      - name: 架构门禁：审计 lib.rs / mod.rs 极简门面规范 (<= 60 行) 与零私钥门禁
         run: python3 scripts/check_facade_lines.py
 
       # 3. 安装稳定版 Rust 工具链及 Android 64/32 位 ARM 交叉编译目标
@@ -61,7 +63,29 @@ jobs:
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace --verbose
 
-      # 6. 安装预编译版 cargo-ndk 并定位 Runner 内置 Android NDK
+      # 6. 在 cargo-ndk 编译前准备 OTA Ed25519 公钥（优先读取 Secret，dev/** 未配 Secret 时在 RUNNER_TEMP 动态生成单次密钥对）
+      - name: 准备 OTA Ed25519 验签公钥并导出编译期 DICORE_OTA_PUBKEY_HEX
+        env:
+          DICORE_OTA_ED25519_PRIV_HEX: ${{ secrets.DICORE_OTA_ED25519_PRIV_HEX }}
+        run: |
+          python3 -c "import cryptography" 2>/dev/null || pip3 install --quiet cryptography
+          OTA_EPHEMERAL_SEED_FILE="${RUNNER_TEMP}/dicore-ota-ci-ephemeral.seed"
+          rm -f "${OTA_EPHEMERAL_SEED_FILE}"
+          if [ -n "${DICORE_OTA_ED25519_PRIV_HEX}" ]; then
+            echo "检测到仓库 Secret DICORE_OTA_ED25519_PRIV_HEX，内存中派生对应 32 字节 Ed25519 公钥..."
+            PUB_HEX="$(python3 scripts/gen_ota_manifest.py --derive-pubkey)"
+            echo "DICORE_OTA_PUBKEY_HEX=${PUB_HEX}" >> "${GITHUB_ENV}"
+            echo "已导出编译期 OTA Ed25519 公钥: ${PUB_HEX}"
+          elif [[ "${GITHUB_REF}" == refs/heads/dev/* ]]; then
+            echo "当前为 dev 开发分支且未配置 DICORE_OTA_ED25519_PRIV_HEX，在 RUNNER_TEMP 动态生成单次构建 Ed25519 密钥对（绝不入库、绝不上传私钥）..."
+            PUB_HEX="$(python3 scripts/gen_ota_manifest.py --keygen-priv-out "${OTA_EPHEMERAL_SEED_FILE}")"
+            echo "DICORE_OTA_PUBKEY_HEX=${PUB_HEX}" >> "${GITHUB_ENV}"
+            echo "已导出单次构建 OTA Ed25519 公钥: ${PUB_HEX}"
+          else
+            echo "未配置 DICORE_OTA_ED25519_PRIV_HEX 且非 dev 分支，回退使用 crates/dicore-ota 内置默认正式公钥"
+          fi
+
+      # 7. 安装预编译版 cargo-ndk 并交叉编译双架构 libdicore_jni.so（嵌入 DICORE_OTA_PUBKEY_HEX）
       - name: 安装 cargo-ndk 交叉编译工具
         uses: taiki-e/install-action@v2
         with:
@@ -77,6 +101,9 @@ jobs:
           NDK_PATH="$(ls -1d "${SDK_DIR}/ndk"/* | sort -V | tail -n 1)"
           echo "使用 Android NDK: ${NDK_PATH}"
           export ANDROID_NDK_HOME="${NDK_PATH}"
+          if [ -n "${DICORE_OTA_PUBKEY_HEX:-}" ]; then
+            echo "编译期注入 DICORE_OTA_PUBKEY_HEX=${DICORE_OTA_PUBKEY_HEX}"
+          fi
           cargo ndk \
             --platform 24 \
             -t arm64-v8a \
@@ -86,7 +113,7 @@ jobs:
           ls -lh android-host/app/src/main/jniLibs/arm64-v8a/libdicore_jni.so
           ls -lh android-host/app/src/main/jniLibs/armeabi-v7a/libdicore_jni.so
 
-      # 7. 配置 JDK 17 与 Gradle 构建缓存
+      # 8. 配置 JDK 17 与 Gradle 构建缓存
       - name: 配置 Temurin JDK 17 环境
         uses: actions/setup-java@v5
         with:
@@ -96,7 +123,7 @@ jobs:
       - name: 配置 Gradle 依赖与构建缓存
         uses: gradle/actions/setup-gradle@v4
 
-      # 8. 执行 L3 Android 宿主组件单元测试（触摸空洞穿透矩阵 & 非比亚迪反射安全降级）
+      # 9. 执行 L3 Android 宿主组件单元测试（空洞穿透、无障碍接管、真车反射采样与主动 OTA 升级全链路）
       - name: 执行 L3 Android 宿主无头组件单元测试 (Robolectric + JUnit)
         working-directory: android-host
         run: |
@@ -107,19 +134,24 @@ jobs:
           chmod +x ./gradlew
           ./gradlew testBydDirectDebugUnitTest testStandardLauncherDebugUnitTest --no-daemon --stacktrace
 
-      # 9. 双轨安全签名隔离：优先加载 GitHub Secret 持久化证书，未配置 Secret 时在 RUNNER_TEMP 生成单次临时证书（绝不入库）
-      - name: 双轨安全签名隔离并组装双 Flavor Release 签名 APK
-        working-directory: android-host
+      # 10. 双轨安全签名隔离、基线双包 L4 审计，以及 dev/** 分支同证书双连号模拟升级包 (0.2.9-sim) 与 latest.json 签发
+      - name: 组装基线签名双包、执行 L4 审计并在 dev 分支签发同源双连号 OTA 升级包
         env:
           SECRET_KEYSTORE_B64: ${{ secrets.DICORE_KEYSTORE_BASE64 }}
           SECRET_KEYSTORE_PASS: ${{ secrets.DICORE_KEYSTORE_PASSWORD }}
           SECRET_KEY_ALIAS: ${{ secrets.DICORE_KEY_ALIAS }}
           SECRET_KEY_PASS: ${{ secrets.DICORE_KEY_PASSWORD }}
+          DICORE_OTA_ED25519_PRIV_HEX: ${{ secrets.DICORE_OTA_ED25519_PRIV_HEX }}
         run: |
-          cleanup_keystore() {
-            rm -f "${RUNNER_TEMP}/dicore-release.p12" "${RUNNER_TEMP}/ci-ephemeral-release.p12"
+          OTA_EPHEMERAL_SEED_FILE="${RUNNER_TEMP}/dicore-ota-ci-ephemeral.seed"
+          cleanup_all_private_keys() {
+            rm -f \
+              "${RUNNER_TEMP}/dicore-release.p12" \
+              "${RUNNER_TEMP}/ci-ephemeral-release.p12" \
+              "${OTA_EPHEMERAL_SEED_FILE}"
           }
-          trap cleanup_keystore EXIT
+          trap cleanup_all_private_keys EXIT
+
           if [ -n "${SECRET_KEYSTORE_B64}" ]; then
             if [ -z "${SECRET_KEYSTORE_PASS}" ]; then
               echo "::error::已配置 DICORE_KEYSTORE_BASE64 但缺少 DICORE_KEYSTORE_PASSWORD Secret"
@@ -152,14 +184,64 @@ jobs:
             export DICORE_KEY_ALIAS="dicore_caros"
             export DICORE_KEY_PASSWORD="${EPHEMERAL_PASS}"
           fi
-          ./gradlew assembleRelease --no-daemon --stacktrace
 
-      # 10. 执行双包 L4 APK 产物静态审计（二进制 Manifest 零 HOME 硬断言、V1/V2/V3 签名、双 ABI 16KB 对齐、14 插件与 <= 8.5MB 红线）
-      - name: 执行双 Flavor L4 APK 二进制清单与静态合规审计
-        run: python3 scripts/audit_apk.py
+          # (A) 组装基线版本双 Flavor Release APK (0.2.8-sim / versionCode=208) 并执行七大硬门禁 L4 静态审计
+          (cd android-host && ./gradlew assembleRelease --no-daemon --stacktrace)
+          python3 scripts/audit_apk.py
 
-      # 11. 上传双版本签名 APK 与 SHA256 清单至 GitHub Actions Artifacts（使用通配符自动匹配当前构建版本）
-      - name: 上传双版本签名 APK 与审计报告至 Actions Artifacts
+          # (B) 在 dev/** 分支复用同一把 ${KEYSTORE_FILE} 证书与同一份 libdicore_jni.so 构建双连号升级目标包 (0.2.9-sim / 209)
+          if [[ "${GITHUB_REF}" == refs/heads/dev/* ]]; then
+            echo "=== dev 开发分支：使用同一签名证书与同一 libdicore_jni.so 构建 OTA 目标双包 (209 / 0.2.9-sim) ==="
+            (
+              cd android-host && \
+              ./gradlew assembleRelease \
+                -PdicoreVersionCodeOverride=209 \
+                -PdicoreVersionNameOverride=0.2.9-sim \
+                --no-daemon --stacktrace
+            )
+            mkdir -p dist/ota-next
+            rm -f dist/ota-next/*.apk dist/ota-next/latest.json
+
+            NEXT_BYD_SRC="$(ls -1 android-host/app/build/outputs/apk/bydDirect/release/*.apk | head -n 1)"
+            NEXT_STD_SRC="$(ls -1 android-host/app/build/outputs/apk/standardLauncher/release/*.apk | head -n 1)"
+            NEXT_BYD_DST="dist/ota-next/cc.dicore.caros-v0.2.9-sim-byd-direct.apk"
+            NEXT_STD_DST="dist/ota-next/cc.dicore.caros-v0.2.9-sim-standard-launcher.apk"
+            cp "${NEXT_BYD_SRC}" "${NEXT_BYD_DST}"
+            cp "${NEXT_STD_SRC}" "${NEXT_STD_DST}"
+
+            BASELINE_BYD_APK="$(ls -1 dist/cc.dicore.caros-*-byd-direct-release.apk | head -n 1)"
+            PRIV_ARG=()
+            if [ -z "${DICORE_OTA_ED25519_PRIV_HEX}" ] && [ -f "${OTA_EPHEMERAL_SEED_FILE}" ]; then
+              PRIV_ARG=(--privkey-hex-file "${OTA_EPHEMERAL_SEED_FILE}")
+            fi
+
+            python3 scripts/gen_ota_manifest.py \
+              "${PRIV_ARG[@]}" \
+              --expected-pubkey-hex "${DICORE_OTA_PUBKEY_HEX}" \
+              --baseline-apk "${BASELINE_BYD_APK}" \
+              --version-code 209 \
+              --version-name "0.2.9-sim" \
+              --min-compatible-code 200 \
+              --base-url "https://127.0.0.1:18443/apks" \
+              --byd-apk "${NEXT_BYD_DST}" \
+              --std-apk "${NEXT_STD_DST}" \
+              --output "dist/ota-next/latest.json"
+
+            ls -lh dist/ota-next/
+            cat dist/ota-next/latest.json
+          fi
+
+      # 11. 兜底清理任何 RUNNER_TEMP 临时密钥（即使前置步骤异常中断也确保 100% 销毁）
+      - name: 兜底清理临时签名证书与 Ed25519 私钥种子
+        if: always()
+        run: |
+          rm -f \
+            "${RUNNER_TEMP}/dicore-release.p12" \
+            "${RUNNER_TEMP}/ci-ephemeral-release.p12" \
+            "${RUNNER_TEMP}/dicore-ota-ci-ephemeral.seed"
+
+      # 12. 上传基线双版本签名 APK、审计报告及 dev 分支 ota-next 升级目标包与 latest.json 至 Actions Artifacts
+      - name: 上传双版本签名 APK、OTA 升级包清单与审计报告至 Actions Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: dicore-caros-release-apk
@@ -167,10 +249,11 @@ jobs:
             dist/cc.dicore.caros-*.apk
             dist/SHA256SUMS.txt
             dist/audit-report.md
+            dist/ota-next/**
           if-no-files-found: error
           retention-days: 30
 
-      # 12. 遇到 v* 版本标签时自动发布 GitHub Release
+      # 13. 遇到 v* 版本标签时自动发布正式 GitHub Release（dev 分支绝不触发）
       - name: 自动发布 GitHub Release (仅 v* Tag 触发)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2

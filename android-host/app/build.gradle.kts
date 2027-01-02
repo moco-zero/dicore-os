@@ -19,8 +19,18 @@ android {
         minSdk = 24
         // 对齐小迪原版 targetSdk=30，规避 DiLink 4.0 (Android 10) 高 targetSdk 隐藏 API 反射与后台拉起限制
         targetSdk = 30
-        versionCode = 207
-        versionName = "0.2.7-sim"
+        versionCode = 208
+        versionName = "0.2.8-sim"
+        // 支持 CI 在 dev 分支复用同一证书与同一 libdicore_jni.so 构建双连号 OTA 目标模拟包（如 209 / 0.2.9-sim），
+        // 同时保留上方默认字面量声明以确保 scripts/audit_apk.py 正则能准确解析基线版本。
+        (findProperty("dicoreVersionCodeOverride") as? String)
+            ?.trim()
+            ?.toIntOrNull()
+            ?.let { overrideCode -> versionCode = overrideCode }
+        (findProperty("dicoreVersionNameOverride") as? String)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { overrideName -> versionName = overrideName }
 
         // 仅打包车机主流 64 位与 32 位 ARM 双架构动态库，严控含 12 主题高清壁纸的通用 APK 体积 <= 8.5 MB
         ndk {

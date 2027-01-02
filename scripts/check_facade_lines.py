@@ -18,8 +18,8 @@ import sys
 # 门面文件最大允许行数
 MAX_FACADE_LINES = 60
 
-# 禁止入库的密钥库文件后缀集合
-FORBIDDEN_KEYSTORE_SUFFIXES = {".p12", ".jks", ".keystore"}
+# 禁止入库的密钥库与私钥文件后缀集合
+FORBIDDEN_KEYSTORE_SUFFIXES = {".p12", ".jks", ".keystore", ".key", ".pem"}
 
 # 禁止出现在仓库任何文件中的历史硬编码签名口令（分段拼接确保本审计脚本自身不含该字面量）
 FORBIDDEN_LEGACY_PASS = "dicore_os_" + "release_2027"
