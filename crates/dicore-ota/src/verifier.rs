@@ -10,9 +10,9 @@ use sha2::{Digest, Sha256};
 
 use crate::manifest::OtaManifest;
 
-/// 内置默认正式 OTA Ed25519 公钥（32 字节 / 64 位小写 hex；编译期未注入 `DICORE_OTA_PUBKEY_HEX` 时回退使用）。
+/// 内置默认正式版永久 OTA Ed25519 公钥（32 字节 / 64 位小写 hex；与离线永久密钥保险箱严格配对，编译期未注入 `DICORE_OTA_PUBKEY_HEX` 时生效）。
 pub const DEFAULT_OTA_PUBKEY_HEX: &str =
-    "4afdf949da391dc5b1905e492a7304c9c17ee792753af89076dbe36c7e992d33";
+    "1d50131b9dae441b1a627f5aa872763d74ecb739ced30acfa7f4fffc13df04e8";
 
 /// APK 标准 ZIP 文件魔数头（`PK\x03\x04`）。
 const APK_ZIP_MAGIC: [u8; 4] = [0x50, 0x4B, 0x03, 0x04];

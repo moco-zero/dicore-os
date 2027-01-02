@@ -21,9 +21,9 @@ import java.util.Locale
  */
 internal object JvmOtaFallback {
 
-    /** 与 Rust `dicore_ota::DEFAULT_OTA_PUBKEY_HEX` 完全一致的内置默认 32 字节 Ed25519 公钥。 */
+    /** 与 Rust `dicore_ota::DEFAULT_OTA_PUBKEY_HEX` 完全一致的正式版永久内置 32 字节 Ed25519 公钥。 */
     const val DEFAULT_OTA_PUBKEY_HEX =
-        "4afdf949da391dc5b1905e492a7304c9c17ee792753af89076dbe36c7e992d33"
+        "1d50131b9dae441b1a627f5aa872763d74ecb739ced30acfa7f4fffc13df04e8"
 
     private const val OTA_CANONICAL_PREFIX = "dicore-ota-v1"
     private const val OTA_SCHEMA_VERSION = 1
