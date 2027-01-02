@@ -669,7 +669,7 @@ class LanCompanionServer(
             BootFlagStore.syncFromKvWrite(
                 context,
                 "nav.intercept_oem_home",
-                kvObj.optString("nav.intercept_oem_home", "true")
+                kvObj.optString("nav.intercept_oem_home", "false")
             )
         }
         val importedKv = kvRes.optInt("importedCount", 0)
@@ -734,7 +734,7 @@ class LanCompanionServer(
                 ShizukuPrivilegeClient.isAuthorized()
             val mbStr = String.format(Locale.US, "%.2f", totalWritten / 1_048_576.0)
             val tipMsg = if (uid2000Ready) {
-                "已传输至车机 ($mbStr MB) · Shizuku/ADB 特权已就绪，可直接在下方点击「⚡ 特权免拦截静默安装」直升系统桌面"
+                "已传输至车机 ($mbStr MB) · Shizuku/ADB 特权已就绪，可直接在下方点击「⚡ 特权免拦截静默安装」（安装后不静默篡改默认桌面）"
             } else {
                 "已传输至车机 ($mbStr MB)，请在车机屏幕点击确认安装"
             }
@@ -852,7 +852,7 @@ class LanCompanionServer(
                         .setMessage(
                             "文件名：${apkFile.name}\n大小：$mbStr MB\n\n" +
                                 "检测到 Shizuku / ADB (UID 2000) 已就绪，推荐点击「⚡ 特权免拦截安装」直通系统服务" +
-                                "（100% 绕过车机“不支持安装桌面类应用”拦截，可将直装版无损升级为真系统级桌面）。"
+                                "（100% 绕过车机“不支持安装桌面类应用”拦截，安装后不静默锁死默认桌面，按主页键可由系统原生选择器自由切换）。"
                         )
                         .setNegativeButton("稍后") { dlg, _ -> dlg.dismiss() }
                         .setNeutralButton("普通安装器") { dlg, _ ->
@@ -907,10 +907,10 @@ class LanCompanionServer(
 
     /**
      * 通过 `UID 2000`（`Shizuku` 优先 -> `LocalADB 127.0.0.1:5555` 热备）将 APK 中转至 `/data/local/tmp/dicore_upload.apk`
-     * 并执行 `pm install -r -d` 直达 `PackageManagerService`：
+     * 并执行干净的 `pm install -r -d` 直达 `PackageManagerService`：
      * - **100% 绕过比亚迪自带 `PackageInstaller` 对含 `CATEGORY_HOME` 应用的“不支持安装桌面类应用”硬拦截**；
-     * - 当检测到待安装包正是 `cc.dicore.caros` 自身（如从 `byd-direct` 无损覆盖直升 `standard-launcher`）时，
-     *   自动派生脱离当前进程生命周期的 `nohup sh -c` 守护安装链，安装成功后自动锁定系统 `ROLE_HOME` 并重新拉起迪核桌面！
+     * - **严禁执行 `set-home-activity` 或 `add-role-holder` 静默篡改锁死默认桌面**：安装 `standard-launcher` 版后保持 `ROLE_HOME` 未锁死态，
+     *   车主按下车机 `Home` 主页键时由 Android 系统原生弹出「选择主屏幕应用（比亚迪桌面 / 迪核 CarOS）」选择器，对齐布丁 UI 与手机桌面体验。
      */
     internal fun installApkViaUid2000(apkFile: File): JSONObject {
         if (!apkFile.isFile) {
@@ -938,11 +938,6 @@ class LanCompanionServer(
                 "nohup sh -c 'sleep 0.4; pm install -r -d \"$PRIVILEGED_STAGE_APK_PATH\" >/data/local/tmp/dicore_upg.log 2>&1; " +
                 "rc=\$?; rm -f \"$PRIVILEGED_STAGE_APK_PATH\" >/dev/null 2>&1 || true; " +
                 "if [ \"\$rc\" -eq 0 ]; then " +
-                "cmd deviceidle whitelist +$selfPkg >/dev/null 2>&1 || true; " +
-                "appops set $selfPkg RUN_IN_BACKGROUND allow >/dev/null 2>&1 || true; " +
-                "appops set $selfPkg RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1 || true; " +
-                "cmd package set-home-activity $selfPkg/.MainActivity >/dev/null 2>&1 || true; " +
-                "cmd role add-role-holder android.app.role.HOME $selfPkg >/dev/null 2>&1 || true; " +
                 "am start -n $selfPkg/.MainActivity >/dev/null 2>&1 || true; " +
                 "fi' >/dev/null 2>&1 & echo SELF_UPGRADE_DISPATCHED"
 
@@ -961,7 +956,7 @@ class LanCompanionServer(
                     .put("error", res.optString("error", "中转 APK 至 /data/local/tmp 失败"))
             }
             val ch = res.optString("channel", "UID 2000")
-            val msg = "⚡ 已通过 $ch 启动免拦截覆盖升级（绕过比亚迪桌面类拦截），完成后将自动锁定真系统默认桌面并重启迪核"
+            val msg = "⚡ 已通过 $ch 启动免拦截覆盖安装（不静默锁死默认桌面），安装后按主页键可由系统原生选择主屏幕应用"
             emitter.showToast(msg)
             return JSONObject()
                 .put("ok", true)

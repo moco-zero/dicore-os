@@ -3,7 +3,10 @@
 /// DiCore 固定 Android 应用包名。
 pub const DICORE_PACKAGE_NAME: &str = "cc.dicore.caros";
 
-/// 生成针对 `cc.dicore.caros` 默认无障碍与媒体通知监听服务的一键自授权幂等 Shell 指令集。
+/// 生成针对 `cc.dicore.caros` 默认常规权限与媒体通知监听服务的一键自授权幂等 Shell 指令集。
+///
+/// 安全红线：连接 Shizuku 或本机无线 ADB 时，**严禁静默修改 `enabled_accessibility_services` / `accessibility_enabled` 强开无障碍服务**，
+/// 亦严禁执行 `set-home-activity` / `add-role-holder` 静默篡改锁定系统默认桌面。
 pub fn build_default_dicore_authorize_script() -> String {
     build_one_click_authorize_script(
         DICORE_PACKAGE_NAME,
@@ -12,13 +15,12 @@ pub fn build_default_dicore_authorize_script() -> String {
     )
 }
 
-/// 生成授予录音、定位、存储、悬浮窗、系统设置修改、无障碍服务与通知监听权限的幂等 Shell 脚本。
+/// 生成授予录音、定位、存储、悬浮窗、系统设置修改、媒体通知监听与后台保活白名单的幂等 Shell 脚本（严禁静默强开无障碍或锁定默认桌面）。
 pub fn build_one_click_authorize_script(
     pkg: &str,
-    accessibility_service_cls: &str,
+    _accessibility_service_cls: &str,
     notification_listener_cls: &str,
 ) -> String {
-    let acc_comp = format!("{pkg}/{accessibility_service_cls}");
     let nl_comp = format!("{pkg}/{notification_listener_cls}");
     format!(
         "rc=0; \
@@ -29,14 +31,6 @@ pub fn build_one_click_authorize_script(
          pm grant {pkg} android.permission.READ_EXTERNAL_STORAGE || rc=$?; \
          appops set {pkg} SYSTEM_ALERT_WINDOW allow || rc=$?; \
          appops set {pkg} WRITE_SETTINGS allow || rc=$?; \
-         cur_acc=$(settings get secure enabled_accessibility_services) || rc=$?; \
-         case \"$cur_acc\" in *\"{acc_comp}\"*) ;; *) \
-           if [ -z \"$cur_acc\" ] || [ \"$cur_acc\" = \"null\" ]; then \
-             settings put secure enabled_accessibility_services \"{acc_comp}\" || rc=$?; \
-           else \
-             settings put secure enabled_accessibility_services \"$cur_acc:{acc_comp}\" || rc=$?; \
-           fi ;; esac; \
-         settings put secure accessibility_enabled 1 || rc=$?; \
          cmd notification allow_listener \"{nl_comp}\" 2>/dev/null || true; \
          cur_nl=$(settings get secure enabled_notification_listeners) || rc=$?; \
          case \"$cur_nl\" in *\"{nl_comp}\"*) ;; *) \

@@ -21,13 +21,12 @@ import org.json.JSONObject
 import java.util.concurrent.Executors
 
 /**
- * 100% 对齐原版 `HostJsBridge.openSystemPage` 与 `ShellShizukuBridge.openSystemPage` 的 16+ 项系统与车机页面路由器。
+ * 16+ 项系统与车机页面路由器（v0.2.7-sim 回归布丁 UI / 手机桌面纯净体验）。
  *
- * v0.2.5 默认桌面激活流增强：
- * 1. 点击「设为默认桌面」（`default_home`）时统一置 `nav.intercept_oem_home = "true"`；
- * 2. 若本机无线 ADB `uid2000Ready == true`，优先调用 [privilegedAutoGrantRunner] 自动静默打通
- *    「无障碍 + `SYSTEM_ALERT_WINDOW` 悬浮窗 + `NotificationListener` 通知监听」（标准桌面版额外尝试 `cmd package set-home-activity`）；
- * 3. 若未开启无线 ADB，按「缺无障碍跳比亚迪辅助功能 → 无障碍已开但缺悬浮窗跳悬浮窗授权页提示防 5 秒延迟 → 全部就绪即时激活」阶梯引导。
+ * 安全边界：
+ * 1. 点击「设为默认桌面」（`default_home`）**仅调起系统原生默认桌面设置页**（`RoleManager.createRequestRoleIntent(RoleManager.ROLE_HOME)` /
+ *    `Settings.ACTION_HOME_SETTINGS` / 干净的 `CATEGORY_HOME` 选择器），绝不在后台执行 `set-home-activity` 或 `add-role-holder` 静默锁死；
+ * 2. 点击「返回原车桌面」（`oem_home` / `byd_home`）直接显式启动比亚迪原车桌面 Activity，记录用户停留态，绝不反跳。
  */
 object SystemPageRouter {
 
@@ -50,7 +49,7 @@ object SystemPageRouter {
     )
 
     /**
-     * 按页面代号路由打开系统设置、比亚迪原生车机设置、RoleManager 默认桌面弹窗或原车 OEM 桌面。
+     * 按页面代号路由打开系统设置、比亚迪原生车机设置、系统原生默认桌面设置页或原车 OEM 桌面。
      */
     fun openSystemPage(
         context: Context,
@@ -58,7 +57,6 @@ object SystemPageRouter {
         emitter: HostEventEmitter? = null,
         activeActivityProvider: () -> Activity? = { MainActivity.getActiveActivity() },
         isBydDirect: Boolean = BuildConfig.BYD_DIRECT_INSTALL,
-        privilegedAutoGrantRunner: ((isBydDirect: Boolean) -> Boolean)? = null,
         vehicleReadAccessHandler: (() -> Boolean)? = null
     ): Boolean {
         val page = rawPage.trim().lowercase()
@@ -68,18 +66,13 @@ object SystemPageRouter {
                     context = context,
                     emitter = emitter,
                     activity = activeActivityProvider(),
-                    isBydDirect = isBydDirect,
-                    privilegedAutoGrantRunner = privilegedAutoGrantRunner
+                    isBydDirect = isBydDirect
                 )
                 "reset_home" -> {
-                    if (isBydDirect) {
-                        handleBydDirectResetDefaultHome(context, emitter)
-                    } else {
-                        RustCoreBridge.setKv("nav.intercept_oem_home", "false")
-                        BootFlagStore.setInterceptOemHomeEnabled(context, false, explicit = true)
-                        dispatchHostResumedRefresh(emitter)
-                        launchSafeOrStart(context, Intent(Settings.ACTION_HOME_SETTINGS))
-                    }
+                    RustCoreBridge.setKv("nav.intercept_oem_home", "false")
+                    BootFlagStore.setInterceptOemHomeEnabled(context, false, explicit = true)
+                    dispatchHostResumedRefresh(emitter)
+                    openSystemHomeSettingsOrChooser(context)
                 }
                 "vehicle_read_access" -> {
                     if (vehicleReadAccessHandler != null) {
@@ -144,63 +137,17 @@ object SystemPageRouter {
         }
     }
 
+    /**
+     * 点击「设为默认桌面」：仅调起系统原生默认桌面设置页 / `RoleManager` 选择弹窗 / `CATEGORY_HOME` 选择器，
+     * 绝不静默执行 `cmd package set-home-activity` 或 `cmd role add-role-holder`，亦不静默开启无障碍劫持。
+     */
     private fun handleSetDefaultHome(
         context: Context,
         emitter: HostEventEmitter?,
         activity: Activity?,
-        isBydDirect: Boolean,
-        privilegedAutoGrantRunner: ((isBydDirect: Boolean) -> Boolean)?
+        isBydDirect: Boolean
     ): Boolean {
-        RustCoreBridge.setKv("nav.intercept_oem_home", "true")
-        BootFlagStore.setInterceptOemHomeEnabled(context, true, explicit = true)
-
-        // 1. 若 Shizuku 或本机无线 ADB UID 2000 已授信就绪，直接静默执行幂等自授权与后台免杀赋权（标准版一并锁定系统 ROLE_HOME）
-        val autoGranted = runCatching { privilegedAutoGrantRunner?.invoke(isBydDirect) == true }.getOrDefault(false)
-        if (autoGranted) {
-            val toastMsg = if (isBydDirect) {
-                "已通过特权通道自动开启无障碍、悬浮窗与后台保活，0 延迟默认桌面已激活"
-            } else {
-                "已通过特权通道锁定真系统级默认桌面 (ROLE_HOME) 并开启保活，0 延迟默认桌面已激活"
-            }
-            notifyToast(context, emitter, toastMsg)
-            dispatchHostResumedRefresh(emitter)
-            return true
-        }
-
-        val accEnabled = SystemMediaDelegate.isAccessibilityServiceEnabled(context)
-        val overlayOk = isOverlayPermissionGranted(context)
-
-        if (isBydDirect) {
-            if (!accEnabled) {
-                val opened = openAccessibilitySettings(context)
-                notifyToast(context, emitter, "直装版：请开启「迪核无障碍服务」以接管原车主页键")
-                dispatchHostResumedRefresh(emitter)
-                return opened || true
-            }
-            if (!overlayOk) {
-                val opened = openOverlayPermissionPage(context)
-                notifyToast(context, emitter, "已开启车机主页键无障碍秒级接管；开启悬浮窗可消除按主页键 5 秒切换延迟")
-                dispatchHostResumedRefresh(emitter)
-                return opened || true
-            }
-            notifyToast(context, emitter, "已开启车机主页键无障碍秒级接管")
-            dispatchHostResumedRefresh(emitter)
-            return true
-        }
-
-        // standardLauncher 分支：优先检查无障碍与悬浮窗保障 DiLink 4.0 锁死 ROLE_HOME 时亦能 0 延迟接管，再调系统默认桌面选择器
-        if (!accEnabled) {
-            openDefaultHomeRoleOrSettings(context, activity)
-            dispatchHostResumedRefresh(emitter)
-            return true
-        }
-        if (!overlayOk) {
-            openOverlayPermissionPage(context)
-            notifyToast(context, emitter, "开启悬浮窗可消除按主页键 5 秒切换延迟")
-            dispatchHostResumedRefresh(emitter)
-            return true
-        }
-        val opened = openDefaultHomeRoleOrSettings(context, activity)
+        val opened = openDefaultHomeRoleOrSettings(context, activity, isBydDirect)
         dispatchHostResumedRefresh(emitter)
         return opened
     }
@@ -256,21 +203,6 @@ object SystemPageRouter {
         return openDeveloperSettings(context)
     }
 
-    private fun handleBydDirectResetDefaultHome(context: Context, emitter: HostEventEmitter?): Boolean {
-        RustCoreBridge.setKv("nav.intercept_oem_home", "false")
-        BootFlagStore.setInterceptOemHomeEnabled(context, false, explicit = true)
-        notifyToast(context, emitter, "已关闭原车主页键接管")
-        dispatchHostResumedRefresh(emitter)
-        return true
-    }
-
-    private fun isOverlayPermissionGranted(context: Context): Boolean =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            runCatching { Settings.canDrawOverlays(context) }.getOrDefault(false)
-        } else {
-            true
-        }
-
     private fun openAccessibilitySettings(context: Context): Boolean {
         return if (openBydAccessibilityDirect(context)) {
             true
@@ -301,9 +233,13 @@ object SystemPageRouter {
         }
     }
 
-    private fun openDefaultHomeRoleOrSettings(context: Context, activity: Activity?): Boolean {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && activity != null) {
-            val rm = activity.getSystemService(RoleManager::class.java)
+    private fun openDefaultHomeRoleOrSettings(
+        context: Context,
+        activity: Activity?,
+        isBydDirect: Boolean
+    ): Boolean {
+        if (!isBydDirect && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && activity != null) {
+            val rm = runCatching { activity.getSystemService(RoleManager::class.java) }.getOrNull()
             if (rm != null && rm.isRoleAvailable(RoleManager.ROLE_HOME) && !rm.isRoleHeld(RoleManager.ROLE_HOME)) {
                 activity.runOnUiThread {
                     try {
@@ -313,13 +249,25 @@ object SystemPageRouter {
                             REQUEST_CODE_ROLE_HOME
                         )
                     } catch (_: RuntimeException) {
-                        launchSafeOrStart(context, Intent(Settings.ACTION_HOME_SETTINGS))
+                        openSystemHomeSettingsOrChooser(context)
                     }
                 }
                 return true
             }
         }
-        return launchSafeOrStart(context, Intent(Settings.ACTION_HOME_SETTINGS))
+        return openSystemHomeSettingsOrChooser(context)
+    }
+
+    private fun openSystemHomeSettingsOrChooser(context: Context): Boolean {
+        val homeSettings = Intent(Settings.ACTION_HOME_SETTINGS)
+        if (launchSafeOrStart(context, homeSettings)) {
+            return true
+        }
+        val homePicker = Intent.createChooser(
+            Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME),
+            "选择主屏幕应用"
+        )
+        return launchSafeOrStart(context, homePicker)
     }
 
     /** 优先直达比亚迪 DiLink 定制设置中的“无障碍/辅助功能”Activity，未命中时回退 Android 标准设置页。 */
@@ -354,9 +302,9 @@ object SystemPageRouter {
         return false
     }
 
-    /** 返回比亚迪原车桌面（结合 [OemLauncherResolver] 动态识别全系桌面包名并显式排除 `cc.dicore.caros` 自身防回环）。 */
+    /** 返回比亚迪原车桌面（显式启动原车桌面 Activity，记录用户停留状态，绝不反跳）。 */
     private fun openOemOrBydLauncherExcludingSelf(context: Context, page: String): Boolean {
-        CarAccessibilityService.allowOemHomeTemporarily(12_000L)
+        BootFlagStore.setUserStayingOnOemHome(context, true)
         val selfPkg = context.packageName
         val pm = context.packageManager
         val candidates = OemLauncherResolver.resolveOrderedLauncherCandidates(
@@ -401,7 +349,7 @@ object SystemPageRouter {
             }
             if (launchPackageSafelyExcludingSelf(context, pkg)) return true
         }
-        return launchSafeOrStart(context, Intent(Settings.ACTION_HOME_SETTINGS))
+        return openSystemHomeSettingsOrChooser(context)
     }
 
     private fun launchPackageSafelyExcludingSelf(context: Context, pkg: String): Boolean {

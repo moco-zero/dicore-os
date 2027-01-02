@@ -1,8 +1,10 @@
 package cc.dicore.caros.service
 
+import android.app.role.RoleManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.SystemClock
 import java.util.Locale
 
@@ -44,6 +46,10 @@ object OemLauncherResolver {
     /** 可注入单调时钟（供 L3 单元测试验证 TTL 缓存刷新）。 */
     internal var clockMsProvider: () -> Long = { SystemClock.uptimeMillis() }
 
+    /** 可选系统默认 HOME 判定覆写（供双 Flavor L3 单元测试在 `bydDirect` 与 `standardLauncher` 下确定性模拟默认桌面归属）。 */
+    @Volatile
+    internal var selfDefaultHomeOverrideForTest: Boolean? = null
+
     /** 主动失效动态桌面包名缓存（供包变更广播或单元测试重置调用）。 */
     fun invalidateCache() {
         synchronized(cacheLock) {
@@ -55,6 +61,7 @@ object OemLauncherResolver {
     /** 重置解析器静态测试状态。 */
     internal fun resetForTest() {
         clockMsProvider = { SystemClock.uptimeMillis() }
+        selfDefaultHomeOverrideForTest = null
         invalidateCache()
     }
 
@@ -70,6 +77,34 @@ object OemLauncherResolver {
         return KNOWN_BYD_LAUNCHER_PREFIXES.any { prefix ->
             low == prefix || low.startsWith("$prefix.") || low.startsWith(prefix)
         }
+    }
+
+    /**
+     * 判断当前宿主包（`cc.dicore.caros`）是否已被用户在 Android 系统中正式设为默认 `HOME` 主屏幕应用。
+     */
+    fun isSelfCurrentDefaultHome(context: Context?): Boolean {
+        selfDefaultHomeOverrideForTest?.let { return it }
+        val ctx = context ?: return false
+        val selfPkg = ctx.packageName?.trim().orEmpty()
+        if (selfPkg.isEmpty()) return false
+        val pm = ctx.packageManager
+        if (pm != null) {
+            val probe = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+            val resolved = runCatching {
+                pm.resolveActivity(probe, PackageManager.MATCH_DEFAULT_ONLY)
+            }.getOrNull()
+            val curHomePkg = resolved?.activityInfo?.packageName?.trim().orEmpty()
+            if (curHomePkg == selfPkg) {
+                return true
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val rm = runCatching { ctx.getSystemService(RoleManager::class.java) }.getOrNull()
+            if (rm != null && runCatching { rm.isRoleHeld(RoleManager.ROLE_HOME) }.getOrDefault(false)) {
+                return true
+            }
+        }
+        return false
     }
 
     /**

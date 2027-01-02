@@ -207,6 +207,15 @@ class ShizukuPrivilegeDualEngineTest {
 
             assertTrue("授权回调必须自动触发一次 getOneClickAuthorizeScript 自授权脚本", executedShizukuCmds.isNotEmpty())
             assertTrue(executedShizukuCmds.first().contains("SYSTEM_ALERT_WINDOW"))
+            assertFalse(
+                "连接 Shizuku 时严禁静默修改 enabled_accessibility_services 或 accessibility_enabled 偷开无障碍",
+                executedShizukuCmds.any {
+                    it.contains("enabled_accessibility_services") ||
+                        it.contains("accessibility_enabled") ||
+                        it.contains("set-home-activity") ||
+                        it.contains("add-role-holder")
+                }
+            )
             assertTrue("必须通知待恢复的授权订阅者", grantCallbackNotified)
             assertTrue(
                 "授权通过后必须向活跃桌面广播 host.resumed 与最新 car.telemetry",

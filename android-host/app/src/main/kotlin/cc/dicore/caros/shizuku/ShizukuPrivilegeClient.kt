@@ -363,10 +363,29 @@ object ShizukuPrivilegeClient {
         return activeBackend().execRemoteShell(cmd, timeoutMs)
     }
 
-    /** 后台异步（测试模式下同步）执行一次幂等一键自授权脚本并广播 `host.resumed` + `car.telemetry` 刷新。 */
+    /** 校验连接特权通道时自动执行的自授权脚本：严禁静默强开无障碍服务或静默锁定系统默认桌面。 */
+    internal fun isSafeAutoRefreshScript(script: String): Boolean {
+        val low = script.lowercase()
+        return !low.contains("enabled_accessibility_services") &&
+            !low.contains("accessibility_enabled") &&
+            !low.contains("set-home-activity") &&
+            !low.contains("add-role-holder")
+    }
+
+    /** 后台异步（测试模式下同步）执行一次幂等一键自授权脚本（不含无障碍/默认桌面篡改）并广播 `host.resumed` + `car.telemetry` 刷新。 */
     fun triggerAsyncSelfAuthorizeRefresh(onDone: ((JSONObject) -> Unit)? = null) {
         val task = {
-            val res = execCommand(RustCoreBridge.getOneClickAuthorizeScript(), timeoutMs = 10_000)
+            val script = RustCoreBridge.getOneClickAuthorizeScript()
+            val res = if (isSafeAutoRefreshScript(script)) {
+                execCommand(script, timeoutMs = 10_000)
+            } else {
+                JSONObject()
+                    .put("ok", false)
+                    .put("mode", "shizuku")
+                    .put("channel", "Shizuku")
+                    .put("exitCode", -1)
+                    .put("error", "安全策略拦截：连接 Shizuku 时严禁静默强开无障碍或锁定默认桌面")
+            }
             onDone?.invoke(res)
             MainActivity.notifyPrivilegeStateChanged()
         }

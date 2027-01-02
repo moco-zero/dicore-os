@@ -610,7 +610,7 @@ class CabinLinkageAndLanCompanionTest {
             val expConn = (URL("$sessionUrl/api/backup-export").openConnection() as HttpURLConnection)
             val backupObj = JSONObject(expConn.inputStream.bufferedReader(Charsets.UTF_8).readText())
             expConn.disconnect()
-            assertEquals("0.2.6", backupObj.optString("versionName"))
+            assertEquals(cc.dicore.caros.BuildConfig.VERSION_NAME, backupObj.optString("versionName"))
 
             val fakeApkBytes = ByteArrayOutputStream().apply {
                 ZipOutputStream(this).use { zos ->
@@ -665,13 +665,13 @@ class CabinLinkageAndLanCompanionTest {
             assertTrue(instJson2.optBoolean("privileged"))
             assertTrue("检测到自身包名时必须走脱离当前进程的 nohup 自升级通道", instJson2.optBoolean("selfUpgrade"))
             assertTrue(
-                "自升级命令必须包含 nohup pm install -r -d + set-home-activity + ROLE_HOME 锁定 + am start 重启闭环",
+                "自升级命令仅允许执行干净的 nohup pm install -r -d 安装，严禁包含 set-home-activity 或 add-role-holder 静默锁死默认桌面",
                 executedUid2000Cmds.any {
                     it.contains("nohup sh -c") &&
                         it.contains("pm install -r -d") &&
-                        it.contains("cmd package set-home-activity cc.dicore.caros/.MainActivity") &&
-                        it.contains("cmd role add-role-holder android.app.role.HOME cc.dicore.caros") &&
-                        it.contains("am start -n cc.dicore.caros/.MainActivity")
+                        !it.contains("set-home-activity") &&
+                        !it.contains("add-role-holder") &&
+                        !it.contains("android.app.role.HOME")
                 }
             )
         } finally {

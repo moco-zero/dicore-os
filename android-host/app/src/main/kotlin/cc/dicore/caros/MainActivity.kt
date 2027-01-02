@@ -32,6 +32,7 @@ import cc.dicore.caros.overlay.GlobalBarService
 import cc.dicore.caros.pip.MapDayNightSyncHelper
 import cc.dicore.caros.pip.PipDisplayHost
 import cc.dicore.caros.service.BootFlagStore
+import cc.dicore.caros.service.BootReceiver
 import cc.dicore.caros.service.CarAccessibilityService
 import cc.dicore.caros.service.MediaNotificationService
 import cc.dicore.caros.service.SodaMusicController
@@ -488,8 +489,11 @@ class MainActivity : Activity(), HostEventEmitter {
         if (hostInForegroundWindow) {
             RustCoreBridge.setTelemetryActive(true)
             startBackgroundTelemetryLoop()
-        } else if (hasBackgroundTelemetryConsumers()) {
-            startLowFreqBackgroundKeepAliveTelemetry()
+        } else {
+            if (hasBackgroundTelemetryConsumers()) {
+                startLowFreqBackgroundKeepAliveTelemetry()
+            }
+            BootReceiver.handleStrScreenOn(applicationContext)
         }
     }
 
@@ -588,6 +592,7 @@ class MainActivity : Activity(), HostEventEmitter {
         GlobalBarService.syncWithHostVisibility(applicationContext, hostInForeground = true)
         ScreenRotationCoordinator.onHostResumed(this)
         restoreFastRealCarPollingOnWakeup()
+        BootFlagStore.setUserStayingOnOemHome(applicationContext, false)
         CarAccessibilityService.notifyHostResumed(packageName)
         if (::layer0PipHost.isInitialized) {
             layer0PipHost.reembedFromFullscreenIfNeeded()

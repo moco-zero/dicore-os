@@ -17,6 +17,7 @@ import cc.dicore.caros.hardware.BridgeOperatingMode
 import cc.dicore.caros.hardware.BydRawBridge
 import cc.dicore.caros.lan.LanCompanionServer
 import cc.dicore.caros.pip.PipDisplayHost
+import cc.dicore.caros.service.BootFlagStore
 import cc.dicore.caros.service.CarAccessibilityService
 import cc.dicore.caros.service.MediaNotificationService
 import cc.dicore.caros.service.SodaMusicController
@@ -127,14 +128,9 @@ class SystemMediaDelegate(
 
         val (sysDefaultHome, curHomePkg) = resolveCurrentDefaultLauncher(pkg)
         val isBydDirect = isBydDirectProvider()
-        val interceptEnabled = !RustCoreBridge.getKv("nav.intercept_oem_home", "true")
-            .equals("false", ignoreCase = true)
-        // bydDirect 直装模式下无需 CATEGORY_HOME，开启无障碍后一步即刻激活主页键接管（reset_home 显式写 false 后停用）
-        val isDefaultHome = if (isBydDirect) {
-            accEnabled && interceptEnabled
-        } else {
-            sysDefaultHome || (accEnabled && interceptEnabled)
-        }
+        val interceptEnabled = BootFlagStore.isInterceptOemHomeEnabled(context)
+        // 严格依据 Android 系统真实默认 HOME 判定 isDefaultLauncher，绝不将开启无障碍伪装或劫持为默认桌面
+        val isDefaultHome = sysDefaultHome
         val homeZeroDelayReady = accEnabled && overlayOk
         val adbGlobalFlag = runCatching {
             Settings.Global.getInt(context.contentResolver, Settings.Global.ADB_ENABLED, 0)
@@ -362,9 +358,6 @@ class SystemMediaDelegate(
             rawPage = page,
             emitter = emitter,
             isBydDirect = isBydDirectProvider(),
-            privilegedAutoGrantRunner = { isDirect ->
-                tryAutoAuthorizeDefaultHomeViaUid2000(isDirect)
-            },
             vehicleReadAccessHandler = {
                 handleVehicleReadAccess()
             }
@@ -453,27 +446,7 @@ class SystemMediaDelegate(
         }
     }
 
-    /**
-     * 当 `UID 2000`（`Shizuku` 或已授信本机无线 ADB）就绪时，点击「设为默认桌面」自动静默执行幂等自授权脚本，
-     * 一键打通无障碍、悬浮窗与媒体通知监听（标准桌面版额外尝试 `cmd package set-home-activity`）。
-     */
-    internal fun tryAutoAuthorizeDefaultHomeViaUid2000(isBydDirect: Boolean): Boolean {
-        val uid2000Ready = ShizukuPrivilegeClient.isAuthorized() || resolveAdbPrivilegeReadiness().second
-        if (!uid2000Ready) return false
-        val selfPkg = context.packageName
-        val baseScript = RustCoreBridge.getOneClickAuthorizeScript()
-        val fullCmd = if (!isBydDirect) {
-            "$baseScript; " +
-                "cmd package set-home-activity $selfPkg/.MainActivity >/dev/null 2>&1 || true; " +
-                "cmd role add-role-holder android.app.role.HOME $selfPkg >/dev/null 2>&1 || true"
-        } else {
-            baseScript
-        }
-        val res = execShellInternal(fullCmd, usePrivileged = true, timeoutMs = 8_000, allowEnroll = false)
-        return res.optBoolean("ok", false)
-    }
-
-    /** 执行一键特权自授权（交互态允许首次密钥注册 `allowEnroll = true`）并附带最新 `status` 回传前端。 */
+    /** 执行一键特权自授权（交互态允许首次密钥注册 `allowEnroll = true`，严禁静默强开无障碍或锁定默认桌面）并附带最新 `status` 回传前端。 */
     fun oneClickAuthorize(reqId: String) {
         val script = RustCoreBridge.getOneClickAuthorizeScript()
         val result = execShellInternal(script, usePrivileged = true, timeoutMs = 10_000, allowEnroll = true)

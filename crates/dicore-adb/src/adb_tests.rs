@@ -160,7 +160,16 @@ fn test_l1_authorize_and_wireless_adb_scripts_propagate_real_failure_code() {
     let script = build_default_dicore_authorize_script();
     assert!(script.contains(DICORE_PACKAGE_NAME));
     assert!(!script.contains("com.xiaodi.caros"));
-    assert!(script.contains("CarAccessibilityService"));
+    assert!(
+        !script.contains("CarAccessibilityService")
+            && !script.contains("enabled_accessibility_services")
+            && !script.contains("accessibility_enabled"),
+        "连接 Shizuku / LocalADB 时严禁静默偷开无障碍服务"
+    );
+    assert!(
+        !script.contains("set-home-activity") && !script.contains("add-role-holder"),
+        "自授权脚本严禁静默锁定默认桌面 ROLE_HOME"
+    );
     assert!(script.contains("MediaNotificationService"));
     assert!(
         script.contains("cmd deviceidle whitelist +cc.dicore.caros"),
