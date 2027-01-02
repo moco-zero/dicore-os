@@ -21,6 +21,7 @@ import cc.dicore.caros.ffi.TelemetryPollDelta
 import cc.dicore.caros.hardware.BridgeOperatingMode
 import cc.dicore.caros.hardware.BydRawBridge
 import cc.dicore.caros.hardware.RealCarPollCadenceController
+import cc.dicore.caros.pip.MapDayNightSyncHelper
 import cc.dicore.caros.pip.PipDisplayHost
 import cc.dicore.caros.service.CarAccessibilityService
 import cc.dicore.caros.service.MediaNotificationService
@@ -346,6 +347,9 @@ class MainActivity : Activity(), HostEventEmitter {
         currentlyResumed = true
         restoreFastRealCarPollingOnWakeup()
         CarAccessibilityService.notifyHostResumed(packageName)
+        if (::layer0PipHost.isInitialized) {
+            layer0PipHost.reembedFromFullscreenIfNeeded()
+        }
         applyImmersiveSystemUi()
         dispatchEventToJs("host.resumed", "{}")
         dispatchEventToJs("music.state", MediaNotificationService.latestMusicStateJson())
@@ -508,6 +512,11 @@ class MainActivity : Activity(), HostEventEmitter {
         }
     }
 
+    override fun updatePipActionButtonCss(leftCss: Float, topCss: Float, rightCss: Float, bottomCss: Float) {
+        val density = resources.displayMetrics.density
+        touchController.updatePipOverlayActionRectFromCss(leftCss, topCss, rightCss, bottomCss, density)
+    }
+
     override fun updateMapPassThrough(enabled: Boolean) {
         touchController.setBasePassThrough(enabled)
     }
@@ -587,6 +596,7 @@ class MainActivity : Activity(), HostEventEmitter {
     }
 
     private fun emitTelemetryDelta(delta: TelemetryPollDelta) {
+        MapDayNightSyncHelper.onTelemetryUpdated(applicationContext, delta.telemetryJson)
         dispatchEventToJs("car.telemetry", delta.telemetryJson)
         if (delta.peripheralChanged) {
             dispatchEventToJs("car.peripherals", delta.telemetryJson)

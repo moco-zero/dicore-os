@@ -8,7 +8,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.drawable.Drawable
 import android.util.Base64
-import cc.dicore.caros.pip.PipCompatibilityPolicy
+import cc.dicore.caros.pip.MapPackageCatalog
 import cc.dicore.caros.pip.PipDisplayHost
 import cc.dicore.caros.service.CarAccessibilityService
 import org.json.JSONArray
@@ -16,10 +16,10 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 
 /**
- * 车机已安装应用列表检索、`64x64` PNG Base64 图标有界缓存与应用安全拉起辅助器。
+ * 车机已安装应用列表检索、双高德/多地图家族智能区分标注、`64x64` PNG Base64 图标有界缓存与应用安全拉起辅助器。
  *
  * 100% 对齐原版 `core-virtual-navbar`（「全部应用」抽屉）与 `core-settings-studio`（「常用应用」）
- * 对 `{name, pkg, icon: "data:image/png;base64,..."}` 的数据结构契约。
+ * 对 `{name, pkg, icon: "data:image/png;base64,...", mapType?}` 的数据结构契约。
  */
 object AppCatalogHelper {
 
@@ -80,46 +80,68 @@ object AppCatalogHelper {
     }
 
     /**
-     * 枚举所有包含启动入口的已安装应用并附带 `64x64` PNG Base64 `icon` 字段（对应 `CarOSNative.listApps`）。
+     * 枚举所有包含启动入口（含无 `CATEGORY_LAUNCHER` 的比亚迪原车预装高德）的已安装应用，
+     * 附带 `64x64` PNG Base64 `icon` 与可选规范化 `mapType`（`"amap"` | `"baidu"`）字段。
      */
     fun listInstalledAppsJson(context: Context, keyword: String): String {
         val pm = context.packageManager ?: return "[]"
         val kw = keyword.trim().lowercase()
+        val installedMapPkgs = MapPackageCatalog.listInstalledMapPackages(pm)
         val seen = LinkedHashSet<String>()
         val result = JSONArray()
 
-        // 1. 优先扫描 PackageManager.getInstalledApplications（对齐原版 ShellShizukuBridge.listInstalledApps）
+        // 1. 优先扫描 PackageManager.getInstalledApplications（覆盖标准启动应用及无 LAUNCHER 的预装地图）
         val installedApps = runCatching { pm.getInstalledApplications(0) }.getOrNull().orEmpty()
         for (ai in installedApps) {
             val pkg = ai.packageName ?: continue
-            if (pm.getLaunchIntentForPackage(pkg) == null) continue
+            val mapType = MapPackageCatalog.classifyMapType(pkg)
+            val launchable = pm.getLaunchIntentForPackage(pkg) != null ||
+                (mapType != null && MapPackageCatalog.resolveLaunchIntent(pm, pkg) != null)
+            if (!launchable) continue
             if (!seen.add(pkg)) continue
-            appendAppEntryIfMatched(pm, ai, pkg, null, kw, result)
+            appendAppEntryIfMatched(pm, ai, pkg, mapType, installedMapPkgs, null, kw, result)
         }
 
-        // 2. 兼容补充通过 CATEGORY_LAUNCHER 注册的 Activity（覆盖定制 ROM 与 Robolectric ShadowPackageManager）
-        val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        val activities = runCatching { pm.queryIntentActivities(launcherIntent, 0) }.getOrNull().orEmpty()
-        for (ri in activities) {
-            val ai = ri.activityInfo?.applicationInfo
-            val pkg = ri.activityInfo?.packageName ?: ai?.packageName ?: continue
-            if (!seen.add(pkg)) continue
-            val labelOverride = runCatching { ri.loadLabel(pm)?.toString()?.trim() }.getOrNull()
-            val iconDrawable = runCatching { ri.loadIcon(pm) }.getOrNull()
-                ?: ai?.let { runCatching { pm.getApplicationIcon(it) }.getOrNull() }
-            val label = labelOverride.takeUnless { it.isNullOrEmpty() }
-                ?: ai?.let { runCatching { pm.getApplicationLabel(it).toString().trim() }.getOrNull() }
-                ?: pkg
-            if (kw.isNotEmpty() && !label.lowercase().contains(kw) && !pkg.lowercase().contains(kw)) {
-                continue
-            }
-            val iconData = getCachedIcon(pkg) ?: renderDrawableToBase64Png(pkg, iconDrawable)
-            result.put(
-                JSONObject()
-                    .put("name", label)
+        // 2. 扫描 CATEGORY_LAUNCHER 以及预装地图常用的 CAR_MODE / DEFAULT 入口（覆盖定制 ROM 与 Robolectric 测试桩）
+        val scanCategories = arrayOf(
+            Intent.CATEGORY_LAUNCHER,
+            Intent.CATEGORY_CAR_MODE,
+            Intent.CATEGORY_DEFAULT
+        )
+        for (cat in scanCategories) {
+            val probe = Intent(Intent.ACTION_MAIN).addCategory(cat)
+            val activities = runCatching { pm.queryIntentActivities(probe, 0) }.getOrNull().orEmpty()
+            for (ri in activities) {
+                val ai = ri.activityInfo?.applicationInfo
+                val pkg = ri.activityInfo?.packageName ?: ai?.packageName ?: continue
+                val mapType = MapPackageCatalog.classifyMapType(pkg)
+                // 非 LAUNCHER 类别仅兜底补充地图家族应用，避免将系统内部普通 DEFAULT Activity 误混入应用抽屉
+                if (cat != Intent.CATEGORY_LAUNCHER && mapType == null) continue
+                if (!seen.add(pkg)) continue
+                val labelOverride = runCatching { ri.loadLabel(pm)?.toString()?.trim() }.getOrNull()
+                val iconDrawable = runCatching { ri.loadIcon(pm) }.getOrNull()
+                    ?: ai?.let { runCatching { pm.getApplicationIcon(it) }.getOrNull() }
+                val rawLabel = labelOverride.takeUnless { it.isNullOrEmpty() }
+                    ?: ai?.let { runCatching { pm.getApplicationLabel(it).toString().trim() }.getOrNull() }
+                    ?: pkg
+                val displayLabel = if (mapType != null) {
+                    MapPackageCatalog.formatDistinguishedMapLabel(pm, pkg, rawLabel, installedMapPkgs)
+                } else {
+                    rawLabel
+                }
+                if (kw.isNotEmpty() && !displayLabel.lowercase().contains(kw) && !pkg.lowercase().contains(kw)) {
+                    continue
+                }
+                val iconData = getCachedIcon(pkg) ?: renderDrawableToBase64Png(pkg, iconDrawable)
+                val entry = JSONObject()
+                    .put("name", displayLabel)
                     .put("pkg", pkg)
                     .put("icon", iconData)
-            )
+                if (mapType != null) {
+                    entry.put("mapType", mapType)
+                }
+                result.put(entry)
+            }
         }
         return result.toString()
     }
@@ -128,50 +150,63 @@ object AppCatalogHelper {
         pm: PackageManager,
         ai: ApplicationInfo,
         pkg: String,
+        mapType: String?,
+        installedMapPkgs: Set<String>,
         fallbackDrawable: Drawable?,
         kw: String,
         out: JSONArray
     ) {
-        val label = runCatching { pm.getApplicationLabel(ai).toString().trim() }.getOrNull()
+        val rawLabel = runCatching { pm.getApplicationLabel(ai).toString().trim() }.getOrNull()
             .takeUnless { it.isNullOrEmpty() } ?: pkg
-        if (kw.isNotEmpty() && !label.lowercase().contains(kw) && !pkg.lowercase().contains(kw)) {
+        val displayLabel = if (mapType != null) {
+            MapPackageCatalog.formatDistinguishedMapLabel(pm, pkg, rawLabel, installedMapPkgs)
+        } else {
+            rawLabel
+        }
+        if (kw.isNotEmpty() && !displayLabel.lowercase().contains(kw) && !pkg.lowercase().contains(kw)) {
             return
         }
         val icon = getCachedIcon(pkg) ?: run {
             val drawable = runCatching { pm.getApplicationIcon(ai) }.getOrNull() ?: fallbackDrawable
             renderDrawableToBase64Png(pkg, drawable)
         }
-        out.put(
-            JSONObject()
-                .put("name", label)
-                .put("pkg", pkg)
-                .put("icon", icon)
-        )
+        val entry = JSONObject()
+            .put("name", displayLabel)
+            .put("pkg", pkg)
+            .put("icon", icon)
+        if (mapType != null) {
+            entry.put("mapType", mapType)
+        }
+        out.put(entry)
     }
 
     /**
-     * 按包名或应用名称安全启动目标应用（高德/百度优先投射入画中画虚拟屏，对应 `CarOSNative.launchApp`）。
+     * 按包名或应用名称安全启动目标应用（全系高德/百度地图优先投射入画中画虚拟屏，对应 `CarOSNative.launchApp`）。
      */
     fun launchApp(context: Context, pipHost: PipDisplayHost?, nameOrPkg: String): Boolean {
         val target = nameOrPkg.trim()
         if (target.isEmpty()) return false
 
-        if (target == PipCompatibilityPolicy.AMAP_AUTO_PACKAGE ||
-            target == PipCompatibilityPolicy.BAIDU_NAVI_PACKAGE
-        ) {
+        if (MapPackageCatalog.isMapPackage(target)) {
             if (pipHost != null && pipHost.openAppInPip(target).optBoolean("ok", false)) {
                 return true
             }
         }
 
         val pm = context.packageManager ?: return false
-        var intent = pm.getLaunchIntentForPackage(target)
+        var intent = MapPackageCatalog.resolveLaunchIntent(pm, target)
         if (intent == null) {
             val matches = JSONArray(listInstalledAppsJson(context, target))
             if (matches.length() > 0) {
                 val matchedPkg = matches.optJSONObject(0)?.optString("pkg", "").orEmpty()
                 if (matchedPkg.isNotEmpty()) {
-                    intent = pm.getLaunchIntentForPackage(matchedPkg)
+                    if (MapPackageCatalog.isMapPackage(matchedPkg) &&
+                        pipHost != null &&
+                        pipHost.openAppInPip(matchedPkg).optBoolean("ok", false)
+                    ) {
+                        return true
+                    }
+                    intent = MapPackageCatalog.resolveLaunchIntent(pm, matchedPkg)
                 }
             }
         }

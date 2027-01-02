@@ -32,6 +32,9 @@ interface HostEventEmitter {
     /** 接收前端 `#pip-hole` CSS 逻辑像素并同步定位底层 Layer 0 `PipDisplayHost` 物理像素矩形。 */
     fun updateMapHoleCss(leftCss: Float, topCss: Float, rightCss: Float, bottomCss: Float)
 
+    /** 接收画中画悬浮操作按钮（如右上角「全屏 ↗」）CSS 逻辑像素，确保点击按钮时不穿透至底层地图（默认空实现兼容单测替身）。 */
+    fun updatePipActionButtonCss(leftCss: Float, topCss: Float, rightCss: Float, bottomCss: Float) {}
+
     /** 更新顶层透明 WebView 地图镂空触摸穿透锁（模态弹窗开启时置为 `false` 锁死穿透）。 */
     fun updateMapPassThrough(enabled: Boolean)
 

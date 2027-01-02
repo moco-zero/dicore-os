@@ -39,13 +39,22 @@ object PipCompatibilityPolicy {
     }
 
     /**
-     * 按优先级选择已安装的导航地图包名（优先高德车机版，其次百度车机版）。
+     * 按优先级选择已安装的导航地图包名（优先自装高德共存版 > 标准/原车高德 > 百度车机版）。
      */
     fun selectPreferredMapPackage(installedPackages: Set<String>): String? {
-        return when {
-            installedPackages.contains(AMAP_AUTO_PACKAGE) -> AMAP_AUTO_PACKAGE
-            installedPackages.contains(BAIDU_NAVI_PACKAGE) -> BAIDU_NAVI_PACKAGE
-            else -> null
+        val amapCandidates = installedPackages.filter {
+            MapPackageCatalog.classifyMapType(it) == MapPackageCatalog.MAP_TYPE_AMAP
         }
+        if (amapCandidates.isNotEmpty()) {
+            return amapCandidates.minWithOrNull(
+                compareBy<String> { MapPackageCatalog.computeMapPriorityRank(null, it) }.thenBy { it }
+            )
+        }
+        val baiduCandidates = installedPackages.filter {
+            MapPackageCatalog.classifyMapType(it) == MapPackageCatalog.MAP_TYPE_BAIDU
+        }
+        return baiduCandidates.minWithOrNull(
+            compareBy<String> { MapPackageCatalog.computeMapPriorityRank(null, it) }.thenBy { it }
+        )
     }
 }

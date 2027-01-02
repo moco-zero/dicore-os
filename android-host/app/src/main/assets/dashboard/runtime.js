@@ -822,12 +822,53 @@
   onInternal('pip.visibility', state => {
     const hole = document.getElementById('pip-hole');
     if (hole) hole.classList.toggle('pip-active', !!(state && state.visible));
+    syncPipActionRectInternal();
   });
   onInternal('plugins.perm_changed', ev => {
     if (ev && Object_hasOwn(ev, 'id') && ev.id) {
       refreshPluginBydReadGrant(String(ev.id));
     }
   });
+
+  function syncPipActionRectFor(callerTok) {
+    const tok = String(callerTok || '');
+    if (!tok || !native || typeof native.setPipActionRectFor !== 'function') return;
+    const hole = document.getElementById('pip-hole');
+    const btn = document.getElementById('pip-expand-fullscreen');
+    if (!hole || !btn || !hole.classList.contains('pip-active')) {
+      native.setPipActionRectFor(tok, 0, 0, 0, 0);
+      return;
+    }
+    const br = btn.getBoundingClientRect();
+    native.setPipActionRectFor(tok, br.left, br.top, br.right, br.bottom);
+  }
+
+  function syncPipActionRectInternal() {
+    syncPipActionRectFor(dashboardToken);
+  }
+
+  function ensurePipFullscreenOverlayButton() {
+    const hole = document.getElementById('pip-hole');
+    if (!hole || document.getElementById('pip-expand-fullscreen')) return;
+    const styleEl = document.createElement('style');
+    styleEl.textContent = '#pip-expand-fullscreen{position:absolute;top:11px;right:12px;z-index:18;display:none;align-items:center;gap:4px;height:32px;padding:0 13px;border-radius:18px;border:1px solid rgba(255,255,255,.32);background:rgba(12,20,34,.74);color:#f8fafc;font:600 12.5px sans-serif;backdrop-filter:blur(6px);cursor:pointer;box-shadow:0 3px 10px rgba(0,0,0,.28)}#pip-expand-fullscreen:active{transform:scale(.95);background:var(--accent)}#pip-hole.pip-active #pip-expand-fullscreen{display:inline-flex}';
+    document.head.appendChild(styleEl);
+    const btn = document.createElement('button');
+    btn.id = 'pip-expand-fullscreen';
+    btn.type = 'button';
+    btn.setAttribute('aria-label', '全屏打开当前画中画地图');
+    btn.textContent = '全屏 ↗';
+    btn.onclick = (ev) => {
+      if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+      if (!dashboardToken || !native || typeof native.pipExpandFullscreenFor !== 'function') return;
+      const res = safeJsonParse(native.pipExpandFullscreenFor(dashboardToken), defineFrozenRecord({ ok: false }));
+      if (!isResultOk(res)) {
+        showToast((res && res.error) || '当前无法全屏打开地图');
+      }
+    };
+    hole.appendChild(btn);
+    syncPipActionRectInternal();
+  }
 
   function syncMapHoleFor(callerTok) {
     const tok = String(callerTok || '');
@@ -836,6 +877,7 @@
     if (!hole) return false;
     const r = hole.getBoundingClientRect();
     if (!native.setMapHoleRectFor(tok, r.left, r.top, r.right, r.bottom)) return false;
+    syncPipActionRectFor(tok);
     const wall = document.getElementById('dashboard-wallpaper');
     if (!wall) return true;
     // 逆向描摹地图镂空区内轮廓并保留当前主题圆角半径。
@@ -1044,11 +1086,65 @@
     return true;
   }
 
-  const mapApps = defineFrozenRecord({'com.baidu.BaiduMap':'baidu','com.baidu.naviauto':'baidu','com.autonavi.amapauto':'amap'});
+  function resolveMapFamily(rawPkg, explicitType) {
+    const exp = String_trim(String_toLowerCase(String(explicitType || '')));
+    if (exp === 'amap' || exp === 'baidu') return exp;
+    const low = String_trim(String_toLowerCase(String(rawPkg || '')));
+    if (!low) return '';
+    if (low === 'com.autonavi.minimap' || String_startsWith(low, 'com.autonavi.amapauto') || String_startsWith(low, 'com.byd.autonavi')) {
+      return 'amap';
+    }
+    if (String_startsWith(low, 'com.baidu.naviauto') || String_startsWith(low, 'com.baidu.baidumap')) {
+      return 'baidu';
+    }
+    return '';
+  }
+
+  function computeMapPackageRank(rawPkg, rawName) {
+    const low = String_trim(String_toLowerCase(String(rawPkg || '')));
+    const nm = String(rawName || '');
+    const fam = resolveMapFamily(low, '');
+    if (fam === 'baidu') {
+      if (low === 'com.baidu.naviauto') return 0;
+      if (String_startsWith(low, 'com.baidu.naviauto')) return 1;
+      return 2;
+    }
+    if (fam === 'amap') {
+      if (low === 'com.autonavi.minimap') return 3;
+      if (String_startsWith(low, 'com.byd.autonavi') || RegExp_test(/\.byd$/i, low) || String_indexOf(nm, '原车自带') >= 0) {
+        return 2;
+      }
+      if (String_startsWith(low, 'com.autonavi.amapauto') && low !== 'com.autonavi.amapauto') {
+        return 0;
+      }
+      return 1;
+    }
+    return 99;
+  }
+
+  function selectBestMapPackageFromList(validList, savedPkg) {
+    if (!Array_isArray(validList) || validList.length === 0) return '';
+    if (savedPkg && Array_some(validList, a => a && a.pkg === savedPkg)) {
+      return savedPkg;
+    }
+    let bestPkg = '';
+    let bestRank = 999;
+    for (let i = 0; i < validList.length; i++) {
+      const item = validList[i];
+      if (!item || !item.pkg) continue;
+      const rank = computeMapPackageRank(item.pkg, item.name);
+      if (rank < bestRank) {
+        bestRank = rank;
+        bestPkg = item.pkg;
+      }
+    }
+    return bestPkg || (validList[0] && validList[0].pkg) || '';
+  }
+
   let appsCache = null;
   let appsCacheAt = 0;
   const categoryRules = defineFrozenRecord({
-    music: /音乐|汽水|酷狗|酷我|网易云|spotify|(?:^|\.)(?:music|qqmusic|kugou|kuwo|cloudmusic)(?:\.|$)/i,
+    music: /音乐|汽水|酷狗|酷我|网易云|spotify|(?:^|\.)(?:music|qqmusic|kugou|kuwo|cloudmusic|luna|soda)(?:\.|$)/i,
     weather: /天气|气象|weather/i,
     radio: /电台|收音机|广播|喜马拉雅|蜻蜓FM|radio|ximalaya|qingting/i
   });
@@ -1082,12 +1178,16 @@
     for (let i = 0; i < matched.length; i++) {
       const a = matched[i];
       if (a && typeof a === 'object') {
-        Array_push(out, defineFrozenRecord({
-          pkg: String(a.pkg || ''),
-          name: String(a.name || a.pkg || ''),
-          label: String(a.label || a.name || a.pkg || ''),
+        const pkgStr = String(a.pkg || '');
+        const fam = resolveMapFamily(pkgStr, Object_hasOwn(a, 'mapType') ? a.mapType : '');
+        const rec = {
+          pkg: pkgStr,
+          name: String(a.name || pkgStr),
+          label: String(a.label || a.name || pkgStr),
           icon: String(a.icon || '')
-        }));
+        };
+        if (fam) rec.mapType = fam;
+        Array_push(out, defineFrozenRecord(rec));
       }
     }
     defineOwnDataProp(out, 'then', undefined, false, false, false);
@@ -1099,25 +1199,38 @@
     if (Object_hasOwn(apps, 'denied') && apps.denied === true) return apps;
     const filtered = Array_map(Array_filter(apps, a => {
       if (!a || !a.pkg) return false;
-      if (kind === 'nav') return !!mapApps[a.pkg];
+      const fam = resolveMapFamily(a.pkg, a.mapType);
+      if (kind === 'nav') return !!fam;
       return Object_hasOwn(categoryRules, kind) &&
-        !mapApps[a.pkg] && RegExp_test(categoryRules[kind], (a.name || '')+' '+a.pkg);
-    }), a => defineFrozenRecord({pkg:a.pkg,name:a.name||a.pkg,label:a.name||a.pkg,icon:a.icon||''}));
+        !fam && RegExp_test(categoryRules[kind], (a.name || '')+' '+a.pkg);
+    }), a => {
+      const fam = resolveMapFamily(a.pkg, a.mapType);
+      const rec = { pkg: a.pkg, name: a.name || a.pkg, label: a.name || a.pkg, icon: a.icon || '' };
+      if (fam) rec.mapType = fam;
+      return defineFrozenRecord(rec);
+    });
     defineOwnDataProp(filtered, 'then', undefined, false, false, false);
     return Object_freeze(filtered);
   }
   function chooseAppFor(contextToken, kind, pkg) {
-    if (!contextToken || !Array_some(categoryAppsFor(contextToken, kind), a => a.pkg === pkg)) return false;
+    const candidates = categoryAppsFor(contextToken, kind);
+    const chosen = Array_find(candidates, a => a && a.pkg === pkg);
+    if (!contextToken || !chosen) return false;
     const kvRes = setScopedKv(contextToken, 'apps.default.' + kind, pkg);
     if (!isResultOk(kvRes)) return false;
     if (kind === 'nav') {
+      const fam = resolveMapFamily(pkg, chosen.mapType) || 'baidu';
       const cfgRes = safeJsonParse(
         native && typeof native.setConfigFor === 'function'
-          ? native.setConfigFor(contextToken, 'nav_map', mapApps[pkg])
+          ? native.setConfigFor(contextToken, 'nav_map', fam)
           : '{"ok":false,"denied":true}',
         defineFrozenRecord({ ok: false, denied: true })
       );
       if (!isResultOk(cfgRes)) return false;
+      // 在「常用应用 → 导航」切换不同高德或百度包时，立即重绑画中画虚拟屏投射所选包名
+      if (native && typeof native.pipOpenAppFor === 'function') {
+        native.pipOpenAppFor(contextToken, pkg);
+      }
     }
     return true;
   }
@@ -1128,26 +1241,37 @@
     const saved = native && typeof native.getKvFor === 'function'
       ? native.getKvFor(String(contextToken), 'apps.default.'+kind, '')
       : '';
+    if (kind !== 'nav') {
+      if (Array_some(list, a => a.pkg === saved)) return saved;
+      return (list[0] || createNullRecord()).pkg || '';
+    }
     const cfg = safeJsonParse(
       native && typeof native.getConfigFor === 'function'
         ? native.getConfigFor(String(contextToken))
         : '{}',
       createNullRecord()
     );
-    const type = kind==='nav' ? (cfg.nav_map || 'baidu') : '';
-    const valid = Array_filter(list, a=>!type || mapApps[a.pkg]===type);
-    if (Array_some(valid, a=>a.pkg===saved)) return saved;
-    if (type==='baidu' && Array_some(valid, a=>a.pkg==='com.baidu.naviauto')) return 'com.baidu.naviauto';
-    return (valid[0]||list[0]||createNullRecord()).pkg || '';
+    const type = cfg.nav_map === 'amap' ? 'amap' : 'baidu';
+    const valid = Array_filter(list, a => resolveMapFamily(a.pkg, a.mapType) === type);
+    if (valid.length > 0) {
+      return selectBestMapPackageFromList(valid, saved);
+    }
+    if (saved && Array_some(list, a => a.pkg === saved)) return saved;
+    return selectBestMapPackageFromList(list, '');
   }
   function openCategoryFor(contextToken, kind) {
     if (!contextToken) return false;
     const pkg = preferredAppFor(contextToken, kind);
     if (!pkg) return false;
     if (kind === 'nav') {
+      if (native && typeof native.pipOpenAppFor === 'function' && hasHostDomain(contextToken, 'sys.control')) {
+        const appRes = safeJsonParse(native.pipOpenAppFor(contextToken, pkg), defineFrozenRecord({ ok: false }));
+        if (isResultOk(appRes)) return true;
+      }
+      const fam = resolveMapFamily(pkg, '') || 'baidu';
       const r = safeJsonParse(
         native && typeof native.pipOpenFor === 'function'
-          ? native.pipOpenFor(contextToken, mapApps[pkg] || 'baidu')
+          ? native.pipOpenFor(contextToken, fam)
           : '{"ok":false}',
         defineFrozenRecord({ ok: false })
       );
@@ -1277,6 +1401,7 @@
       openApp: unboundDeniedSync,
       navigate: unboundDeniedSync,
       stop: unboundDeniedSync,
+      expandFullscreen: unboundDeniedSync,
       location: unboundDeniedAsync,
       searchPoi: unboundDeniedAsync
     }),
@@ -1507,6 +1632,28 @@
         if (isResultOk(res)) {
           if (keyStr === 'wake_word') emitInternal('voice.name', defineFrozenRecord({ name: v }));
           if (keyStr === 'theme_mode') { applyThemeFromConfig(); emitInternal('theme.changed', CarOS.theme.current()); }
+          if (keyStr === 'nav_map') {
+            const targetFam = valStr === 'amap' ? 'amap' : 'baidu';
+            const navList = categoryAppsFor(contextToken, 'nav');
+            if (Array_isArray(navList) && !(Object_hasOwn(navList, 'denied') && navList.denied === true)) {
+              const matching = Array_filter(navList, a => a && resolveMapFamily(a.pkg, a.mapType) === targetFam);
+              const curSaved = native && typeof native.getKvFor === 'function'
+                ? native.getKvFor(contextToken, 'apps.default.nav', '')
+                : '';
+              const nextPkg = selectBestMapPackageFromList(matching, curSaved);
+              if (nextPkg && nextPkg !== curSaved) {
+                setScopedKv(contextToken, 'apps.default.nav', nextPkg);
+              }
+            }
+            const holeEl = document.getElementById('pip-hole');
+            const pipActiveNow = !!(holeEl && holeEl.classList.contains('pip-active'));
+            const autoPipOn = (native && typeof native.getKvFor === 'function'
+              ? native.getKvFor(contextToken, 'nav.auto_pip', 'true')
+              : 'true') === 'true';
+            if ((pipActiveNow || autoPipOn) && native && typeof native.pipOpenFor === 'function') {
+              native.pipOpenFor(contextToken, targetFam);
+            }
+          }
         }
         return res;
       },
@@ -1526,6 +1673,7 @@
       openApp: (pkg) => safeJsonParse(native && typeof native.pipOpenAppFor === 'function' ? native.pipOpenAppFor(contextToken, String(pkg || '')) : '{"ok":false}', defineFrozenRecord({ ok: false })),
       navigate: (dest, lat, lng, mapType) => safeJsonParse(native && typeof native.pipNavigateFor === 'function' ? native.pipNavigateFor(contextToken, dest || '', Number(lat || 0), Number(lng || 0), mapType || 'baidu') : '{"ok":false}', defineFrozenRecord({ ok: false })),
       stop: (mapType) => safeJsonParse(native && typeof native.pipStopFor === 'function' ? native.pipStopFor(contextToken, mapType || 'baidu') : '{"ok":false,"needOemFallback":true}', defineFrozenRecord({ ok: false, needOemFallback: true })),
+      expandFullscreen: () => safeJsonParse(native && typeof native.pipExpandFullscreenFor === 'function' ? native.pipExpandFullscreenFor(contextToken) : '{"ok":false,"denied":true}', defineFrozenRecord({ ok: false, denied: true })),
       location: () => makeRpcFor(pluginId, (id) => {
         if (!native || typeof native.pipLocationForAsync !== 'function') throw new Error('当前宿主不支持实时定位接口');
         native.pipLocationForAsync(id, contextToken);
@@ -2241,23 +2389,23 @@
     applyVirtualNavBarFromKv();
     applyThemeFromConfig();
     console.log('[CarOSBoot] theme ready');
-    // 由宿主引导层统一接管导航画中画冷启动，不依赖语音插件启停状态。
+    // 由宿主引导层统一接管导航画中画冷启动，严格遵循用户选定的 nav_map（绝不因装了其他地图而反向篡改 nav_map）。
+    ensurePipFullscreenOverlayButton();
     window.__carosPipAutoBooted = true;
     bootAllPlugins();
     if (getDashboardKv('nav.auto_pip', 'true') === 'true') {
       const openMap = (retry) => {
-        if(getDashboardKv('nav.auto_pip','true')!=='true') return;
-        const preferred=preferredAppFor(dashboardToken, 'nav');
-        if(!preferred)return;
-        const type=mapApps[preferred];
-        if(type!==getDashboardConfig().nav_map)setDashboardUiConfig('nav_map',type);
+        if (getDashboardKv('nav.auto_pip', 'true') !== 'true') return;
+        const cfgMapType = getDashboardConfig().nav_map === 'amap' ? 'amap' : 'baidu';
         const r = safeJsonParse(
           native && typeof native.pipOpenFor === 'function'
-            ? native.pipOpenFor(dashboardToken, type || 'baidu')
+            ? native.pipOpenFor(dashboardToken, cfgMapType)
             : '{"ok":false}',
           defineFrozenRecord({ ok: false })
         );
-        if(!retry && r && !isResultOk(r) && RegExp_test(/尚未就绪/, String(r.error||'')))setTimeout_fn(()=>openMap(true),2500);
+        if (!retry && r && !isResultOk(r) && RegExp_test(/尚未就绪/, String(r.error || ''))) {
+          setTimeout_fn(() => openMap(true), 2500);
+        }
       };
       setTimeout_fn(openMap, 3000);
     }

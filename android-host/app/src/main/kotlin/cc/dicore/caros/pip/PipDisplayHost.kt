@@ -9,11 +9,13 @@ import android.hardware.display.VirtualDisplay
 import android.net.Uri
 import android.os.Build
 import android.util.DisplayMetrics
+import android.view.Display
 import android.view.Gravity
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.widget.FrameLayout
+import cc.dicore.caros.ffi.RustCoreBridge
 import cc.dicore.caros.ui.HoleRect
 import org.json.JSONObject
 
@@ -44,11 +46,11 @@ private class SystemManagedVirtualDisplay(
 /**
  * Layer 0 底层导航虚拟屏画中画宿主容器（1:1 动态对齐前端 `#pip-hole` 物理像素矩形，按需懒创建/释放虚拟屏）。
  *
- * 性能优化与生命周期规范（P2-4 专项治理）：
- * 1. **彻底消除常驻 60fps 虚拟屏开销**：冷启动与 `surfaceCreated` 仅记录就绪 `Surface`，**绝不提前创建 `DiCoreCarOS_NavPIP`**；
- * 2. **按需分配**：仅当调用 [openMapByType] / [openAppInPip] / [navigateTo] 且确认目标地图应用已安装时，才按需创建 `VirtualDisplay`；
- * 3. **即时释放**：调用 [stopNavigation]（`CarOSNative.pipStop`）、跨屏拉起失败或 `surfaceDestroyed` / `onDestroy` 时立即 `release()` 归还 `SurfaceFlinger` 合成资源；
- * 4. Android 7.x（DiLink 2.0）或受限 ROM 下自动平滑降级，绝不引发崩溃。
+ * v0.2.5 双高德直投与全屏/回嵌增强：
+ * 1. [openMapByType] 与 [navigateTo] 优先读取用户选定的 `apps.default.nav`，当包名已安装且归属对应地图家族时直接投射该包；
+ *    若未保存或家族不匹配，则按「自装高德共存版 > 标准高德车机版 > 原车预装高德 > 移动版高德」自动优选并回写 `apps.default.nav`；
+ * 2. 统一通过 [MapPackageCatalog.resolveLaunchIntent] 兼容无 `CATEGORY_LAUNCHER` 的比亚迪 OEM 预装高德，并对 `minimap` 移动版兼容 `amapuri://` 路线协议；
+ * 3. 支持 [expandActiveMapFullscreen] 一键将当前画中画地图投至主屏幕（`Display.DEFAULT_DISPLAY`）全屏交互，回到桌面 `onResume` 时由 [reembedFromFullscreenIfNeeded] 自动回嵌画中画。
  */
 class PipDisplayHost internal constructor(
     context: Context,
@@ -78,6 +80,10 @@ class PipDisplayHost internal constructor(
     /** 画中画可见性状态变更回调（驱动前端 `#pip-hole.pip-active` 切换透明背景与壁纸圆角挖洞）。 */
     var onVisibilityChanged: ((Boolean) -> Unit)? = null
 
+    /** 当前画中画地图是否已被用户通过「全屏 ↗」临时切换至主显示屏全屏态。 */
+    var expandedToFullscreen: Boolean = false
+        private set
+
     private var managedDisplay: ManagedVirtualDisplay? = null
     private val surfaceView: SurfaceView = SurfaceView(context)
     private var availableSurface: Surface? = null
@@ -86,6 +92,7 @@ class PipDisplayHost internal constructor(
     private var pipSessionRequested: Boolean = false
     private var displayingMap: Boolean = false
     private var activePackage: String = ""
+    private var fullscreenPackage: String = ""
 
     /** 累计成功创建的 `VirtualDisplay` 次数（供 L3 性能生命周期单测断言按需创建）。 */
     internal var virtualDisplayCreateCount: Int = 0
@@ -111,6 +118,9 @@ class PipDisplayHost internal constructor(
 
     /** 查询当前底层虚拟屏是否正在展示嵌入式导航地图。 */
     fun isDisplayingMap(): Boolean = displayingMap
+
+    /** 查询当前活跃投射中的地图包名。 */
+    fun currentActiveMapPackage(): String = activePackage
 
     /** 供宿主或单测显式更新地图展示态并同步广播 `pip.visibility` 事件。 */
     fun updateMapDisplayingState(visible: Boolean) {
@@ -231,25 +241,50 @@ class PipDisplayHost internal constructor(
         return managedDisplay?.displayId?.takeIf { it > 0 }
     }
 
-    /** 按地图类型（`"baidu"` | `"amap"`）在底层画中画虚拟屏启动导航（对应 `CarOSNative.pipOpen`）。 */
-    fun openMapByType(mapType: String): JSONObject {
-        val pkg = if (mapType.trim().equals("amap", ignoreCase = true)) {
+    /**
+     * 解析指定地图类型（`"amap"` | `"baidu"`）应当投射的目标包名：
+     * 1. 若用户已在 `apps.default.nav` 保存了已安装且属于该类型的包名（如自装高德共存版或原车高德），直接命中该包名；
+     * 2. 若未保存或与 `mapType` 家族不匹配，则按高德共存版优先级自动优选已安装包并同步回写 `apps.default.nav`。
+     */
+    internal fun resolvePreferredPackageForType(mapType: String): String {
+        val isAmap = mapType.trim().equals(MapPackageCatalog.MAP_TYPE_AMAP, ignoreCase = true)
+        val normType = if (isAmap) MapPackageCatalog.MAP_TYPE_AMAP else MapPackageCatalog.MAP_TYPE_BAIDU
+        val pm = context.packageManager
+        val savedNav = RustCoreBridge.getKv("apps.default.nav", "").trim()
+        if (savedNav.isNotEmpty() &&
+            MapPackageCatalog.classifyMapType(savedNav) == normType &&
+            MapPackageCatalog.isPackageInstalledAndLaunchable(pm, savedNav)
+        ) {
+            return savedNav
+        }
+        val bestInstalled = MapPackageCatalog.selectBestInstalledPackageForType(pm, normType)
+        if (!bestInstalled.isNullOrBlank()) {
+            RustCoreBridge.setKv("apps.default.nav", bestInstalled)
+            return bestInstalled
+        }
+        return if (isAmap) {
             PipCompatibilityPolicy.AMAP_AUTO_PACKAGE
         } else {
             PipCompatibilityPolicy.BAIDU_NAVI_PACKAGE
         }
+    }
+
+    /** 按地图类型（`"baidu"` | `"amap"`）在底层画中画虚拟屏启动导航（对应 `CarOSNative.pipOpen`）。 */
+    fun openMapByType(mapType: String): JSONObject {
+        val pkg = resolvePreferredPackageForType(mapType)
         return openAppInPip(pkg)
     }
 
     /** 在画中画虚拟屏按需创建并启动指定包名应用（对应 `CarOSNative.pipOpenApp`）。 */
     fun openAppInPip(pkg: String): JSONObject {
-        val out = JSONObject().put("pkg", pkg)
-        if (pkg.isBlank() || pkg == context.packageName) {
+        val cleanPkg = pkg.trim()
+        val out = JSONObject().put("pkg", cleanPkg)
+        if (cleanPkg.isBlank() || cleanPkg == context.packageName) {
             return out.put("ok", false).put("error", "不支持将宿主自身投射入画中画")
         }
         val pm = context.packageManager
-        val launchIntent = pm?.getLaunchIntentForPackage(pkg)
-            ?: return out.put("ok", false).put("error", "未安装目标地图或应用: $pkg")
+        val launchIntent = MapPackageCatalog.resolveLaunchIntent(pm, cleanPkg)
+            ?: return out.put("ok", false).put("error", "未安装目标地图或应用: $cleanPkg")
 
         pipSessionRequested = true
         val displayId = ensureVirtualDisplayOnDemand()
@@ -262,7 +297,9 @@ class PipDisplayHost internal constructor(
                 )
                 val opts = ActivityOptions.makeBasic().setLaunchDisplayId(displayId)
                 context.startActivity(launchIntent, opts.toBundle())
-                activePackage = pkg
+                activePackage = cleanPkg
+                expandedToFullscreen = false
+                fullscreenPackage = ""
                 updateMapDisplayingState(true)
                 out.put("ok", true).put("displayId", displayId)
             } catch (t: Throwable) {
@@ -278,18 +315,21 @@ class PipDisplayHost internal constructor(
 
     /** 在画中画地图中按需分配虚拟屏并发起指定目的地路线规划（对应 `CarOSNative.pipNavigate`）。 */
     fun navigateTo(dest: String, lat: Double, lng: Double, mapType: String): JSONObject {
-        val isAmap = mapType.trim().equals("amap", ignoreCase = true)
-        val pkg = if (isAmap) PipCompatibilityPolicy.AMAP_AUTO_PACKAGE else PipCompatibilityPolicy.BAIDU_NAVI_PACKAGE
-        val uriStr = if (isAmap) {
-            "androidauto://navi?sourceApplication=DiCore&poiname=${Uri.encode(dest)}&lat=$lat&lon=$lng&dev=0&style=2"
-        } else {
-            "baidunavi://navi?dest_name=${Uri.encode(dest)}&coord_type=gcj02&location=$lat,$lng"
+        val isAmap = mapType.trim().equals(MapPackageCatalog.MAP_TYPE_AMAP, ignoreCase = true)
+        val pkg = resolvePreferredPackageForType(mapType)
+        val uriStr = when {
+            isAmap && MapPackageCatalog.isMobileAmapPackage(pkg) ->
+                "amapuri://route/plan/?sourceApplication=DiCore&dname=${Uri.encode(dest)}&dlat=$lat&dlon=$lng&dev=0&t=0"
+            isAmap ->
+                "androidauto://navi?sourceApplication=DiCore&poiname=${Uri.encode(dest)}&lat=$lat&lon=$lng&dev=0&style=2"
+            else ->
+                "baidunavi://navi?dest_name=${Uri.encode(dest)}&coord_type=gcj02&location=$lat,$lng"
         }
         val out = JSONObject()
             .put("destination", dest)
             .put("uri", uriStr)
             .put("pkg", pkg)
-            .put("mapType", if (isAmap) "amap" else "baidu")
+            .put("mapType", if (isAmap) MapPackageCatalog.MAP_TYPE_AMAP else MapPackageCatalog.MAP_TYPE_BAIDU)
             .put("lat", lat)
             .put("lng", lng)
 
@@ -298,7 +338,10 @@ class PipDisplayHost internal constructor(
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         val pm = context.packageManager
-        val targetInstalled = pm != null && (pm.resolveActivity(intent, 0) != null || pm.getLaunchIntentForPackage(pkg) != null)
+        val targetInstalled = pm != null && (
+            pm.resolveActivity(intent, 0) != null ||
+                MapPackageCatalog.resolveLaunchIntent(pm, pkg) != null
+            )
         val displayId = if (targetInstalled) {
             pipSessionRequested = true
             ensureVirtualDisplayOnDemand() ?: -1
@@ -312,6 +355,8 @@ class PipDisplayHost internal constructor(
                 val opts = ActivityOptions.makeBasic().setLaunchDisplayId(displayId)
                 context.startActivity(intent, opts.toBundle())
                 activePackage = pkg
+                expandedToFullscreen = false
+                fullscreenPackage = ""
                 updateMapDisplayingState(true)
             } else {
                 context.startActivity(intent)
@@ -326,10 +371,58 @@ class PipDisplayHost internal constructor(
         }
     }
 
+    /**
+     * 将当前活跃画中画地图以 `Display.DEFAULT_DISPLAY` 全屏拉起至主屏，并置 `expandedToFullscreen = true`（对应右上角「全屏 ↗」）。
+     */
+    fun expandActiveMapFullscreen(): JSONObject {
+        val fallbackMapType = runCatching {
+            JSONObject(RustCoreBridge.getConfig()).optString("nav_map", MapPackageCatalog.MAP_TYPE_BAIDU)
+        }.getOrDefault(MapPackageCatalog.MAP_TYPE_BAIDU)
+        val targetPkg = activePackage.ifBlank { resolvePreferredPackageForType(fallbackMapType) }
+        val out = JSONObject().put("pkg", targetPkg)
+        val launchIntent = MapPackageCatalog.resolveLaunchIntent(context.packageManager, targetPkg)
+            ?: return out.put("ok", false).put("error", "未安装可全屏拉起的地图应用: $targetPkg")
+
+        return try {
+            launchIntent.addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP
+            )
+            if (sdkInt >= Build.VERSION_CODES.O) {
+                val opts = ActivityOptions.makeBasic().setLaunchDisplayId(Display.DEFAULT_DISPLAY)
+                context.startActivity(launchIntent, opts.toBundle())
+            } else {
+                context.startActivity(launchIntent)
+            }
+            expandedToFullscreen = true
+            fullscreenPackage = targetPkg
+            out.put("ok", true)
+                .put("displayId", Display.DEFAULT_DISPLAY)
+                .put("expanded", true)
+        } catch (t: Throwable) {
+            out.put("ok", false).put("error", t.message ?: "全屏拉起地图失败")
+        }
+    }
+
+    /**
+     * 当用户从全屏地图回到桌面 `MainActivity.onResume()` 时，若此前处于全屏展开态则自动平滑投回 `DiCoreCarOS_NavPIP` 虚拟屏。
+     */
+    fun reembedFromFullscreenIfNeeded(): Boolean {
+        if (!expandedToFullscreen) return false
+        expandedToFullscreen = false
+        val pkg = fullscreenPackage.ifBlank { activePackage }
+        fullscreenPackage = ""
+        if (pkg.isBlank()) return false
+        return openAppInPip(pkg).optBoolean("ok", false)
+    }
+
     /** 结束画中画导航并立即销毁释放 `DiCoreCarOS_NavPIP` 虚拟屏（对应 `CarOSNative.pipStop`）。 */
     fun stopNavigation(mapType: String): JSONObject {
         pipSessionRequested = false
         activePackage = ""
+        expandedToFullscreen = false
+        fullscreenPackage = ""
         releaseVirtualDisplay()
         return JSONObject()
             .put("ok", true)
@@ -341,19 +434,17 @@ class PipDisplayHost internal constructor(
     /** 低版本 DiLink 2.0 兼容全屏拉起地图。 */
     fun launchNavigationFullscreenSafe(): Boolean {
         val pm = context.packageManager ?: return false
-        for (pkg in listOf(PipCompatibilityPolicy.AMAP_AUTO_PACKAGE, PipCompatibilityPolicy.BAIDU_NAVI_PACKAGE)) {
-            val launchIntent = pm.getLaunchIntentForPackage(pkg)
-            if (launchIntent != null) {
-                return try {
-                    launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    context.startActivity(launchIntent)
-                    true
-                } catch (_: Throwable) {
-                    false
-                }
-            }
+        val preferred = MapPackageCatalog.selectBestInstalledPackageForType(pm, MapPackageCatalog.MAP_TYPE_AMAP)
+            ?: MapPackageCatalog.selectBestInstalledPackageForType(pm, MapPackageCatalog.MAP_TYPE_BAIDU)
+            ?: return false
+        val launchIntent = MapPackageCatalog.resolveLaunchIntent(pm, preferred) ?: return false
+        return try {
+            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(launchIntent)
+            true
+        } catch (_: Throwable) {
+            false
         }
-        return false
     }
 
     /** 释放底层 `VirtualDisplay` 资源并同步通知前端隐藏镂空态。 */

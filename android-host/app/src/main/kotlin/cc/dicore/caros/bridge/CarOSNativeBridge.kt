@@ -5,6 +5,7 @@ import android.content.res.Configuration
 import android.webkit.JavascriptInterface
 import cc.dicore.caros.ffi.RustCoreBridge
 import cc.dicore.caros.hardware.BydRawBridge
+import cc.dicore.caros.pip.MapDayNightSyncHelper
 import cc.dicore.caros.pip.PipDisplayHost
 import org.json.JSONArray
 import org.json.JSONObject
@@ -267,6 +268,24 @@ class CarOSNativeBridge(
     }
 
     @JavascriptInterface
+    fun setPipActionRect(leftCss: Float, topCss: Float, rightCss: Float, bottomCss: Float) {
+        setPipActionRectFor("", leftCss, topCss, rightCss, bottomCss)
+    }
+
+    @JavascriptInterface
+    fun setPipActionRectFor(
+        callerToken: String?,
+        leftCss: Float,
+        topCss: Float,
+        rightCss: Float,
+        bottomCss: Float
+    ): Boolean {
+        if (!BridgeAccessGuard.verifyDashboardOrSysControl(contextRegistry, callerToken)) return false
+        emitter.updatePipActionButtonCss(leftCss, topCss, rightCss, bottomCss)
+        return true
+    }
+
+    @JavascriptInterface
     fun setImmersiveNavHidden(hidden: Boolean) {
         setImmersiveNavHiddenFor("", hidden)
     }
@@ -344,8 +363,15 @@ class CarOSNativeBridge(
         setConfigFor("", key, value)
 
     @JavascriptInterface
-    fun setConfigFor(callerToken: String?, key: String?, value: String?): String =
-        BridgeAccessGuard.executeSetConfigFor(contextRegistry, callerToken, key, value)
+    fun setConfigFor(callerToken: String?, key: String?, value: String?): String {
+        val res = BridgeAccessGuard.executeSetConfigFor(contextRegistry, callerToken, key, value)
+        if (key?.trim() == "theme_mode" &&
+            runCatching { JSONObject(res).optBoolean("ok", false) }.getOrDefault(false)
+        ) {
+            MapDayNightSyncHelper.syncFromThemeMode(context, value.orEmpty())
+        }
+        return res
+    }
 
     @JavascriptInterface
     fun getKv(key: String?, defVal: String?): String =
@@ -1028,6 +1054,16 @@ class CarOSNativeBridge(
         BridgeAccessGuard.checkSysControlOrDeniedJson(contextRegistry, callerToken)
             ?.let { return it }
         return (pipHostProvider()?.stopNavigation(mapType.orEmpty()) ?: JSONObject().put("ok", false)).toString()
+    }
+
+    @JavascriptInterface
+    fun pipExpandFullscreen(): String = pipExpandFullscreenFor("")
+
+    @JavascriptInterface
+    fun pipExpandFullscreenFor(callerToken: String?): String {
+        BridgeAccessGuard.checkSysControlOrDeniedJson(contextRegistry, callerToken, allowDashboard = true)
+            ?.let { return it }
+        return (pipHostProvider()?.expandActiveMapFullscreen() ?: JSONObject().put("ok", false)).toString()
     }
 
     @JavascriptInterface
