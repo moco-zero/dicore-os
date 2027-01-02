@@ -70,10 +70,13 @@ internal object LanCompanionHtmlPage {
 
   <div class="card">
     <h2>③ 手机直传插件 (.zip) 或车机应用 (.apk)</h2>
-    <div class="lead" style="margin-bottom:8px">支持直传迪核扩展插件包（≤ 4 MB，安装后默认安全停用）或高德车机共存版等 APK（≤ 250 MB，流式传输完成后在车机端确认安装）。</div>
+    <div class="lead" style="margin-bottom:8px">支持直传迪核扩展插件包（≤ 4 MB，默认安全停用）、高德车机共存版 APK，或连好 Shizuku 后直传 <b>standard-launcher</b> 标准桌面版 APK 免拦截一键直升真系统级桌面（≤ 250 MB）。</div>
     <div class="row">
       <button type="button" class="sec" id="btnZip">上传 .zip 插件包</button>
       <button type="button" id="btnApk">上传 .apk 安装包</button>
+    </div>
+    <div class="row" id="rowPrivilegeInstallApk" style="display:none">
+      <button type="button" id="btnPrivilegeInstallApk">⚡ UID 2000 特权免拦截静默安装（绕过桌面类限制）</button>
     </div>
     <div class="row" id="rowRetriggerApk" style="display:none">
       <button type="button" class="sec" id="btnRetriggerApk">📲 在车机端重新唤起安装弹窗</button>
@@ -145,6 +148,7 @@ internal object LanCompanionHtmlPage {
         const j = await r.json();
         if (j.ok && apiPath === '/api/upload-apk') {
           document.getElementById('rowRetriggerApk').style.display = 'flex';
+          document.getElementById('rowPrivilegeInstallApk').style.display = j.uid2000Ready ? 'flex' : 'none';
         }
         show('stUpload', j.ok ? ('✅ ' + (j.message || '上传成功')) : ('❌ ' + (j.error || '上传失败')), !j.ok);
       } catch (e) { show('stUpload', '❌ 传输中断：' + e.message, true); }
@@ -153,6 +157,17 @@ internal object LanCompanionHtmlPage {
   }
   bindBinaryUpload('btnZip', 'fileZip', '/api/upload-plugin', 4);
   bindBinaryUpload('btnApk', 'fileApk', '/api/upload-apk', 250);
+  document.getElementById('btnPrivilegeInstallApk').onclick = async function() {
+    const btn = document.getElementById('btnPrivilegeInstallApk');
+    btn.disabled = true;
+    show('stUpload', '⚡ 正在通过车机 Shizuku / ADB (UID 2000) 执行免拦截静默安装，请稍候…', false);
+    try {
+      const r = await fetch(base + '/api/install-apk-privileged', { method: 'POST' });
+      const j = await r.json();
+      show('stUpload', j.ok ? ('✅ ' + (j.message || '免拦截静默安装完成')) : ('❌ ' + (j.error || '特权安装失败，请在车机屏幕使用普通安装器')), !j.ok);
+    } catch (e) { show('stUpload', '❌ 网络异常（若正在覆盖升级迪核桌面属正常重启现象）：' + e.message, true); }
+    btn.disabled = false;
+  };
   document.getElementById('btnRetriggerApk').onclick = async function() {
     show('stUpload', '正在通知车机重新弹出安装确认…', false);
     try {

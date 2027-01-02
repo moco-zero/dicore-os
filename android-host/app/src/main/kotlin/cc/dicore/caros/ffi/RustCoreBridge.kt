@@ -571,6 +571,9 @@ object RustCoreBridge {
         "rc=0; pm grant cc.dicore.caros android.permission.RECORD_AUDIO || rc=\$?; " +
             "appops set cc.dicore.caros SYSTEM_ALERT_WINDOW allow || rc=\$?; " +
             "settings put secure accessibility_enabled 1 || rc=\$?; " +
+            "cmd deviceidle whitelist +cc.dicore.caros >/dev/null 2>&1 || true; " +
+            "appops set cc.dicore.caros RUN_IN_BACKGROUND allow >/dev/null 2>&1 || true; " +
+            "appops set cc.dicore.caros RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1 || true; " +
             "if [ \"\$rc\" -eq 0 ]; then echo AUTH_DONE; else echo \"AUTH_FAILED:\$rc\" >&2; exit \"\$rc\"; fi"
     }
 

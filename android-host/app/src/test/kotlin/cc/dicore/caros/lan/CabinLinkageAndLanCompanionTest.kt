@@ -2,6 +2,7 @@ package cc.dicore.caros.lan
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.StrictMode
 import android.provider.OpenableColumns
@@ -11,6 +12,8 @@ import cc.dicore.caros.bridge.HostEventEmitter
 import cc.dicore.caros.ffi.RustCoreBridge
 import cc.dicore.caros.hardware.BydRawBridge
 import cc.dicore.caros.hardware.CabinLinkageCoordinator
+import cc.dicore.caros.shizuku.ShizukuPrivilegeClient
+import cc.dicore.caros.shizuku.Uid2000PrivilegeEngine
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
@@ -65,12 +68,16 @@ class CabinLinkageAndLanCompanionTest {
     @Before
     fun setUp() {
         val ctx = RuntimeEnvironment.getApplication()
+        ShizukuPrivilegeClient.resetForTest()
+        Uid2000PrivilegeEngine.resetForTest()
         RustCoreBridge.initKernel(useMockSource = true, filesDir = ctx.filesDir.absolutePath)
     }
 
     @After
     fun tearDown() {
         val ctx = RuntimeEnvironment.getApplication()
+        ShizukuPrivilegeClient.resetForTest()
+        Uid2000PrivilegeEngine.resetForTest()
         runCatching { File(ctx.filesDir, "plugins/lan-demo-card").deleteRecursively() }
     }
 
@@ -555,6 +562,120 @@ class CabinLinkageAndLanCompanionTest {
         } finally {
             server.stopSession()
             actController.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    fun testV026LanCompanionUid2000PrivilegedPmInstallAndSelfUpgradeToStandardLauncher() {
+        val context: Context = RuntimeEnvironment.getApplication()
+        val emitter = CapturingEmitter()
+        val executedUid2000Cmds = mutableListOf<String>()
+
+        ShizukuPrivilegeClient.syncWorkerForTest = true
+        ShizukuPrivilegeClient.overrideBackendForTest(object : ShizukuPrivilegeClient.Backend {
+            override fun isManagerInstalled(context: Context): Boolean = true
+            override fun pingBinder(): Boolean = true
+            override fun checkSelfPermission(): Int = PackageManager.PERMISSION_GRANTED
+            override fun requestPermission(requestCode: Int) {}
+            override fun execRemoteShell(cmd: String, timeoutMs: Int): JSONObject {
+                executedUid2000Cmds.add(cmd)
+                val out = if (cmd.contains("SELF_UPGRADE_DISPATCHED")) "SELF_UPGRADE_DISPATCHED" else "Success"
+                return JSONObject()
+                    .put("ok", true)
+                    .put("exitCode", 0)
+                    .put("output", out)
+                    .put("channel", "Shizuku")
+            }
+        })
+
+        val server = LanCompanionServer(
+            context = context,
+            emitter = emitter,
+            bindHostOverrideForTest = "127.0.0.1",
+            apkConfirmHookForTest = { /* 免起弹窗直接测 HTTP 特权静默安装 API */ }
+        )
+
+        try {
+            val started = server.startSession()
+            assertTrue(started.optBoolean("ok"))
+            val sessionUrl = started.getString("url")
+
+            // 1. 校验 H5 页包含 UID 2000 特权免拦截静默安装按钮，且备份版本号已升至 0.2.6
+            val h5Conn = (URL(sessionUrl).openConnection() as HttpURLConnection)
+            val h5Html = h5Conn.inputStream.bufferedReader(Charsets.UTF_8).readText()
+            h5Conn.disconnect()
+            assertTrue(h5Html.contains("btnPrivilegeInstallApk"))
+            assertTrue(h5Html.contains("UID 2000 特权免拦截静默安装"))
+
+            val expConn = (URL("$sessionUrl/api/backup-export").openConnection() as HttpURLConnection)
+            val backupObj = JSONObject(expConn.inputStream.bufferedReader(Charsets.UTF_8).readText())
+            expConn.disconnect()
+            assertEquals("0.2.6", backupObj.optString("versionName"))
+
+            val fakeApkBytes = ByteArrayOutputStream().apply {
+                ZipOutputStream(this).use { zos ->
+                    zos.putNextEntry(ZipEntry("AndroidManifest.xml"))
+                    zos.write("fake-apk-binary".toByteArray(Charsets.UTF_8))
+                    zos.closeEntry()
+                }
+            }.toByteArray()
+
+            // 2. 第三方 APK（如高德共存版）上传 + UID 2000 pm install -r -d 免拦截静默安装
+            server.archivePackageResolverForTest = { "com.autonavi.amapauto8" }
+            val (upCode1, upBody1) = httpPostBytes(
+                "$sessionUrl/api/upload-apk",
+                "application/octet-stream",
+                fakeApkBytes,
+                mapOf("X-File-Name" to "amap_v81_coexist.apk")
+            )
+            assertEquals(200, upCode1)
+            val upJson1 = JSONObject(upBody1)
+            assertTrue(upJson1.optBoolean("ok"))
+            assertTrue("Shizuku 已授权时上传响应必须标记 uid2000Ready=true", upJson1.optBoolean("uid2000Ready"))
+
+            val (instCode1, instBody1) = httpPostBytes("$sessionUrl/api/install-apk-privileged", "application/json", ByteArray(0))
+            assertEquals(200, instCode1)
+            val instJson1 = JSONObject(instBody1)
+            assertTrue(instJson1.optBoolean("ok"))
+            assertTrue(instJson1.optBoolean("privileged"))
+            assertFalse(instJson1.optBoolean("selfUpgrade"))
+            assertEquals("Shizuku", instJson1.optString("channel"))
+            assertTrue(
+                "必须将 APK 中转至 /data/local/tmp/dicore_upload.apk 后执行 pm install -r -d",
+                executedUid2000Cmds.any {
+                    it.contains("/data/local/tmp/dicore_upload.apk") && it.contains("pm install -r -d")
+                }
+            )
+
+            // 3. 车主上传 cc.dicore.caros-v0.2.6-standard-launcher-release.apk 从直装版免拦截覆盖直升真系统级默认桌面
+            executedUid2000Cmds.clear()
+            server.archivePackageResolverForTest = { "cc.dicore.caros" }
+            val (upCode2, _) = httpPostBytes(
+                "$sessionUrl/api/upload-apk",
+                "application/octet-stream",
+                fakeApkBytes,
+                mapOf("X-File-Name" to "cc.dicore.caros-v0.2.6-standard-launcher-release.apk")
+            )
+            assertEquals(200, upCode2)
+
+            val (instCode2, instBody2) = httpPostBytes("$sessionUrl/api/install-apk-privileged", "application/json", ByteArray(0))
+            assertEquals(200, instCode2)
+            val instJson2 = JSONObject(instBody2)
+            assertTrue(instJson2.optBoolean("ok"))
+            assertTrue(instJson2.optBoolean("privileged"))
+            assertTrue("检测到自身包名时必须走脱离当前进程的 nohup 自升级通道", instJson2.optBoolean("selfUpgrade"))
+            assertTrue(
+                "自升级命令必须包含 nohup pm install -r -d + set-home-activity + ROLE_HOME 锁定 + am start 重启闭环",
+                executedUid2000Cmds.any {
+                    it.contains("nohup sh -c") &&
+                        it.contains("pm install -r -d") &&
+                        it.contains("cmd package set-home-activity cc.dicore.caros/.MainActivity") &&
+                        it.contains("cmd role add-role-holder android.app.role.HOME cc.dicore.caros") &&
+                        it.contains("am start -n cc.dicore.caros/.MainActivity")
+                }
+            )
+        } finally {
+            server.stopSession()
         }
     }
 

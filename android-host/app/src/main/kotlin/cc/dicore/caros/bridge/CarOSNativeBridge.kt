@@ -412,7 +412,7 @@ class CarOSNativeBridge(
 
     @JavascriptInterface
     fun setKvFor(callerToken: String?, key: String?, value: String?): String =
-        BridgeAccessGuard.executeSetKvFor(contextRegistry, emitter, callerToken, key, value)
+        BridgeAccessGuard.executeSetKvFor(context, contextRegistry, emitter, callerToken, key, value)
 
     @JavascriptInterface
     fun saveAiApiSettingsAsync(reqId: String?, payloadJson: String?) {

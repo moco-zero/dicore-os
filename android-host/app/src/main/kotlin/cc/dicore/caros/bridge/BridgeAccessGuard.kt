@@ -1,6 +1,8 @@
 package cc.dicore.caros.bridge
 
+import android.content.Context
 import cc.dicore.caros.ffi.RustCoreBridge
+import cc.dicore.caros.service.BootFlagStore
 import org.json.JSONObject
 
 /**
@@ -142,6 +144,7 @@ internal object BridgeAccessGuard {
      * 执行带分层命名空间隔离与 `sys.control` 鉴权的 `setKvFor` 写入。
      */
     fun executeSetKvFor(
+        context: Context,
         registry: PluginContextRegistry,
         emitter: HostEventEmitter,
         callerToken: String?,
@@ -186,7 +189,9 @@ internal object BridgeAccessGuard {
                 .toString()
         }
 
-        RustCoreBridge.setKv(key, rawValue.orEmpty())
+        val valStr = rawValue.orEmpty()
+        RustCoreBridge.setKv(key, valStr)
+        BootFlagStore.syncFromKvWrite(context, key, valStr)
         if (key == "ui.force_land") {
             emitter.performSystemNav("orientation")
         } else if (key == "overlay.global_capsule") {

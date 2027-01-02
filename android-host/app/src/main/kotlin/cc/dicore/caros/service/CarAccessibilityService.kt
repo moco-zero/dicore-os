@@ -1,7 +1,10 @@
 package cc.dicore.caros.service
 
 import android.accessibilityservice.AccessibilityService
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.os.Build
@@ -18,6 +21,9 @@ import cc.dicore.caros.BuildConfig
 import cc.dicore.caros.MainActivity
 import cc.dicore.caros.ffi.RustCoreBridge
 import cc.dicore.caros.hardware.ScreenRotationCoordinator
+import cc.dicore.caros.pip.PipDisplayHost
+import cc.dicore.caros.shizuku.ShizukuPrivilegeClient
+import cc.dicore.caros.shizuku.Uid2000PrivilegeEngine
 import org.json.JSONObject
 import java.io.File
 import java.util.Locale
@@ -119,6 +125,16 @@ class CarAccessibilityService : AccessibilityService() {
             return runCatching { svc.performGlobalAction(GLOBAL_ACTION_RECENTS) }.getOrDefault(false)
         }
 
+        /** 查询当前无障碍服务记录的最新顶层非瞬态窗口包名（供开机 `3s/8s` 防抢屏复检排除用户主动打开的第三方应用）。 */
+        fun currentForegroundWindowPackage(): String = lastWindowPkg
+
+        /** 供 [BootReceiver] 优先借助已连接的无障碍服务上下文执行开机唤醒（天然豁免 Android 10 `BAL` 限制）。 */
+        fun launchMainActivityForBoot(): Boolean {
+            val svc = activeServiceInstance ?: return false
+            svc.launchMainActivityFromService(fromHomeIntercept = false)
+            return true
+        }
+
         /** 优先借助已连接的无障碍服务上下文启动外部 Activity（天然豁免 Android 10 后台拉起限制）。 */
         fun launchActivitySafe(intent: Intent): Boolean {
             val svc = activeServiceInstance ?: return false
@@ -169,6 +185,8 @@ class CarAccessibilityService : AccessibilityService() {
             uid2000AssistFallbackForTest = null
             clockMsProvider = { SystemClock.uptimeMillis() }
             elapsedRealtimeProvider = { SystemClock.elapsedRealtime() }
+            BootReceiver.cancelPendingChecksForTest()
+            BootFlagStore.resetForTest(activeServiceInstance)
             OemLauncherResolver.resetForTest()
             MainActivity.resetResumedStateForTest()
         }
@@ -177,20 +195,69 @@ class CarAccessibilityService : AccessibilityService() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var downTimestampMs: Long = 0L
     private var antiFreezePulseView: View? = null
+    private var initialConnectBootHandled: Boolean = false
+    private var strScreenOnReceiverRegistered: Boolean = false
+
+    /**
+     * 监听比亚迪 DiLink 4.0 STR 浅休眠（熄火休眠内核不重启、`elapsedRealtime` 不归零）重新点火亮屏广播：
+     * 当开启了 `launcher.boot == true` 且亮屏瞬间顶层为原车 OEM 桌面（或尚未进入其他第三方应用且迪核不在前台）时，
+     * 0 延迟自动切回迪核桌面。
+     */
+    private val strScreenOnReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != Intent.ACTION_SCREEN_ON) return
+            handleStrScreenOnWakeup()
+        }
+    }
 
     public override fun onServiceConnected() {
         super.onServiceConnected()
         activeServiceInstance = this
-        // 解决非 HOME 应用在 DiLink 4.0 开机 BOOT_COMPLETED 广播延迟或受限问题：开机 3 分钟内自动拉起迪核桌面
-        if (elapsedRealtimeProvider() < BOOT_AUTO_LAUNCH_WINDOW_MS && isBootAutoLaunchEnabled()) {
-            launchMainActivityFromService(fromHomeIntercept = false)
+        registerStrScreenOnReceiverIfNeeded()
+        // 移除 elapsedRealtime() < 180s 假死限制（STR 休眠恢复或无障碍延迟重连时内核运行时间远超 180s）：
+        // 服务首次绑定连接时，只要开启了 launcher.boot 且宿主尚未在前台，即自动唤醒一次迪核桌面
+        if (!initialConnectBootHandled) {
+            initialConnectBootHandled = true
+            if (isBootAutoLaunchEnabled() && !MainActivity.isCurrentlyResumed()) {
+                launchMainActivityFromService(fromHomeIntercept = false)
+            }
         }
     }
 
     override fun onDestroy() {
+        unregisterStrScreenOnReceiverIfNeeded()
         removeAntiFreezeOverlayPulse()
         if (activeServiceInstance === this) activeServiceInstance = null
         super.onDestroy()
+    }
+
+    private fun registerStrScreenOnReceiverIfNeeded() {
+        if (strScreenOnReceiverRegistered) return
+        runCatching {
+            registerReceiver(strScreenOnReceiver, IntentFilter(Intent.ACTION_SCREEN_ON))
+            strScreenOnReceiverRegistered = true
+        }
+    }
+
+    private fun unregisterStrScreenOnReceiverIfNeeded() {
+        if (!strScreenOnReceiverRegistered) return
+        strScreenOnReceiverRegistered = false
+        runCatching { unregisterReceiver(strScreenOnReceiver) }
+    }
+
+    internal fun handleStrScreenOnWakeup() {
+        if (!isBootAutoLaunchEnabled()) return
+        if (isOemHomeTemporarilyAllowed()) return
+        if (MainActivity.isResumedInMultiWindowMode()) return
+
+        val topPkg = lastWindowPkg
+        val topIsOemHome = topPkg.isNotEmpty() && OemLauncherResolver.isOemLauncherPackage(this, topPkg)
+        val hostNotResumedAndNoThirdParty = topPkg.isEmpty() && !MainActivity.isCurrentlyResumed()
+        if (!topIsOemHome && !hostNotResumedAndNoThirdParty) return
+
+        lastHomeRedirectAtMs = clockMsProvider()
+        launchMainActivityFromService(fromHomeIntercept = true)
+        MainActivity.dispatchGlobalEvent("nav.home", "{}")
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -285,21 +352,10 @@ class CarAccessibilityService : AccessibilityService() {
     }
 
     private fun shouldInterceptOemHome(): Boolean =
-        !RustCoreBridge.getKv("nav.intercept_oem_home", "true").equals("false", ignoreCase = true)
+        BootFlagStore.isInterceptOemHomeEnabled(this)
 
-    private fun isBootAutoLaunchEnabled(): Boolean {
-        if (RustCoreBridge.getKv("launcher.boot", "false").equals("true", ignoreCase = true)) {
-            return true
-        }
-        // 冷启动时若 MainActivity 尚未挂载 filesDir，直接兜底检查持久化 kv_store.json
-        val kvFile = runCatching { File(filesDir, "kv_store.json") }.getOrNull() ?: return false
-        if (!kvFile.isFile) return false
-        return runCatching {
-            JSONObject(kvFile.readText(Charsets.UTF_8))
-                .optString("launcher.boot", "false")
-                .equals("true", ignoreCase = true)
-        }.getOrDefault(false)
-    }
+    private fun isBootAutoLaunchEnabled(): Boolean =
+        BootFlagStore.isBootAutoLaunchEnabled(this)
 
     private fun canDrawOverlayZeroDelay(): Boolean =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -390,19 +446,25 @@ class CarAccessibilityService : AccessibilityService() {
             return
         }
         val selfPkg = packageName
-        assistFallbackExecutor.execute {
+        if (!PipDisplayHost.isSafeShellPackageName(selfPkg)) return
+        val task = Runnable {
             runCatching {
-                if (!RustCoreBridge.probeLocalAdb()) return@execute
-                val auth = JSONObject(RustCoreBridge.verifyLocalAdbAuth())
-                if (!auth.optBoolean("ok", false) || !auth.optBoolean("verified", false)) return@execute
+                val ready = Uid2000PrivilegeEngine.isUid2000Ready(allowBlockingAdbProbe = true) ||
+                    ShizukuPrivilegeClient.isAuthorized()
+                if (!ready) return@runCatching
                 val extraArg = if (fromHomeIntercept) {
                     " --ez $EXTRA_FROM_HOME_INTERCEPT true"
                 } else {
                     ""
                 }
                 val cmd = "am start --activity-reorder-to-front --activity-single-top -n $selfPkg/.MainActivity$extraArg"
-                RustCoreBridge.execLocalAdb(cmd, timeoutMs = 3_000, allowEnroll = false)
+                Uid2000PrivilegeEngine.execPrivilegedCommand(cmd, timeoutMs = 3_000, allowAdbEnroll = false)
             }
+        }
+        if (ShizukuPrivilegeClient.syncWorkerForTest) {
+            task.run()
+        } else {
+            assistFallbackExecutor.execute(task)
         }
     }
 

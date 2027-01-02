@@ -2870,10 +2870,60 @@
     navRow.insertAdjacentElement('afterend', wrap);
   }
 
+  function mountLauncherModeStatusCapsule(root, contextToken) {
+    if (!root || !contextToken || !native || typeof native.getSystemStatusFor !== 'function') return;
+    if (root.querySelector('#dicore-launcher-mode-capsule')) return;
+    const setHomeBtn = root.querySelector('#b-set-home');
+    const card = setHomeBtn && setHomeBtn.closest('.set-card');
+    if (!card) return;
+    const entryHead = card.querySelector('.entry-head');
+    if (!entryHead) return;
+
+    const sys = safeJsonParse(native.getSystemStatusFor(contextToken), createNullRecord());
+    if (!sys || !isResultOk(sys)) return;
+
+    const isDirect = sys.bydDirectInstall === true;
+    const isRoleHome = !isDirect && (sys.isSystemRoleHome === true || (sys.pkg && sys.currentHomePkg === sys.pkg));
+    const uid2000Ready = !!(sys.uid2000Ready || sys.shizukuConnected);
+
+    const capsule = document.createElement('div');
+    capsule.id = 'dicore-launcher-mode-capsule';
+    capsule.setAttribute('data-launcher-mode', isDirect ? 'byd-direct' : (isRoleHome ? 'role-home-locked' : 'standard-unlocked'));
+    capsule.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin:2px 0 10px;padding:8px 12px;border-radius:11px;font-size:12.5px;line-height:1.5;background:' +
+      (isRoleHome ? 'rgba(16,185,129,.14)' : 'var(--s-soft)') +
+      ';border:1px solid ' +
+      (isRoleHome ? 'var(--s-positive)' : 'var(--s-edge)');
+
+    const textSpan = document.createElement('span');
+    textSpan.style.cssText = 'font-weight:' + (isRoleHome ? '700' : '600') + ';color:' + (isRoleHome ? 'var(--s-positive)' : 'var(--s-text)');
+    if (isDirect) {
+      textSpan.textContent = '当前：免拦截直装版（无障碍接管）· 连好 Shizuku 后扫码快传 standard-launcher 包即可直升真系统级桌面';
+    } else if (isRoleHome) {
+      textSpan.textContent = '当前：真系统级默认桌面 (ROLE_HOME) 已锁定';
+    } else {
+      textSpan.textContent = '当前：标准系统桌面版 · 连好 Shizuku 后点击下方「设为默认桌面」即可一键锁定系统级 HOME';
+    }
+    capsule.appendChild(textSpan);
+
+    if (isDirect && typeof native.lanCompanionControlFor === 'function') {
+      const upgBtn = document.createElement('button');
+      upgBtn.id = 'b-lan-upgrade-std-launcher';
+      upgBtn.type = 'button';
+      upgBtn.className = uid2000Ready ? 'act-btn primary' : 'act-btn';
+      upgBtn.style.cssText = 'height:28px;min-height:28px;padding:0 10px;font-size:11.5px;flex-shrink:0';
+      upgBtn.textContent = uid2000Ready ? '⚡ 扫码直升系统桌面' : '扫码快传升级';
+      upgBtn.onclick = () => openLanCompanionModal(root, contextToken);
+      capsule.appendChild(upgBtn);
+    }
+
+    entryHead.insertAdjacentElement('afterend', capsule);
+  }
+
   function mountMapSettings(root, contextToken) {
     if (!native || !root || !contextToken) return;
     const sync = () => {
       mountHealthWizardInBasicCard(root, contextToken);
+      mountLauncherModeStatusCapsule(root, contextToken);
       mountDetectedMapsInBasicCard(root, contextToken);
       mountMusicAutoResumeSetting(root, contextToken);
       mountCapsuleAndRotationSettings(root, contextToken);

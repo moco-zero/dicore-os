@@ -163,6 +163,15 @@ fn test_l1_authorize_and_wireless_adb_scripts_propagate_real_failure_code() {
     assert!(script.contains("CarAccessibilityService"));
     assert!(script.contains("MediaNotificationService"));
     assert!(
+        script.contains("cmd deviceidle whitelist +cc.dicore.caros"),
+        "自授权脚本必须包含比亚迪 Doze 电池白名单保活赋权"
+    );
+    assert!(
+        script.contains("appops set cc.dicore.caros RUN_IN_BACKGROUND allow")
+            && script.contains("appops set cc.dicore.caros RUN_ANY_IN_BACKGROUND allow"),
+        "自授权脚本必须包含后台运行与后台启动豁免赋权"
+    );
+    assert!(
         script.starts_with("rc=0;"),
         "自授权脚本必须初始化退出码跟踪变量 rc=0"
     );

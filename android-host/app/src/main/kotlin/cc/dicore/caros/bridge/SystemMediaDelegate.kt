@@ -178,6 +178,7 @@ class SystemMediaDelegate(
             put("logCollecting", isLogCollectingNow())
             put("writeSettingsEnabled", writeSettingsOk)
             put("isDefaultLauncher", isDefaultHome)
+            put("isSystemRoleHome", sysDefaultHome)
             put("currentHomePkg", curHomePkg)
             put("adbEnabled", adbGlobalFlag == 1 || localAdbReady)
             put("adbTcpPort", adbTcpPort)
@@ -459,9 +460,12 @@ class SystemMediaDelegate(
     internal fun tryAutoAuthorizeDefaultHomeViaUid2000(isBydDirect: Boolean): Boolean {
         val uid2000Ready = ShizukuPrivilegeClient.isAuthorized() || resolveAdbPrivilegeReadiness().second
         if (!uid2000Ready) return false
+        val selfPkg = context.packageName
         val baseScript = RustCoreBridge.getOneClickAuthorizeScript()
         val fullCmd = if (!isBydDirect) {
-            "$baseScript; cmd package set-home-activity ${context.packageName}/.MainActivity >/dev/null 2>&1 || true"
+            "$baseScript; " +
+                "cmd package set-home-activity $selfPkg/.MainActivity >/dev/null 2>&1 || true; " +
+                "cmd role add-role-holder android.app.role.HOME $selfPkg >/dev/null 2>&1 || true"
         } else {
             baseScript
         }

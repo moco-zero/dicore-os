@@ -31,6 +31,7 @@ import cc.dicore.caros.hardware.ScreenRotationCoordinator
 import cc.dicore.caros.overlay.GlobalBarService
 import cc.dicore.caros.pip.MapDayNightSyncHelper
 import cc.dicore.caros.pip.PipDisplayHost
+import cc.dicore.caros.service.BootFlagStore
 import cc.dicore.caros.service.CarAccessibilityService
 import cc.dicore.caros.service.MediaNotificationService
 import cc.dicore.caros.service.SodaMusicController
@@ -250,9 +251,10 @@ class MainActivity : Activity(), HostEventEmitter {
         }
         activeRef = WeakReference(this)
 
-        // 1. 初始化 BYD 硬件反射探针、Shizuku 13.x Binder 生命周期监听与 Rust 微内核（自动绑定 filesDir 持久化存储）
+        // 1. 初始化 BYD 硬件反射探针、DE 区开机标记对账、Shizuku 13.x Binder 生命周期监听与 Rust 微内核
         bydRawBridge = BydRawBridge(applicationContext)
         bydRawBridge.initialize()
+        BootFlagStore.reconcileWithKernelOnHostCreate(applicationContext)
         ShizukuPrivilegeClient.registerHostListeners()
 
         // 2. 首次启动将 APK 内全部 14 个 core-* 内置插件原子解包至 files/plugins/

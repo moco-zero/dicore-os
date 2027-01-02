@@ -13,6 +13,7 @@ import android.widget.Toast
 import cc.dicore.caros.BuildConfig
 import cc.dicore.caros.MainActivity
 import cc.dicore.caros.ffi.RustCoreBridge
+import cc.dicore.caros.service.BootFlagStore
 import cc.dicore.caros.service.CarAccessibilityService
 import cc.dicore.caros.service.OemLauncherResolver
 import cc.dicore.caros.shizuku.ShizukuPrivilegeClient
@@ -75,6 +76,7 @@ object SystemPageRouter {
                         handleBydDirectResetDefaultHome(context, emitter)
                     } else {
                         RustCoreBridge.setKv("nav.intercept_oem_home", "false")
+                        BootFlagStore.setInterceptOemHomeEnabled(context, false, explicit = true)
                         dispatchHostResumedRefresh(emitter)
                         launchSafeOrStart(context, Intent(Settings.ACTION_HOME_SETTINGS))
                     }
@@ -150,15 +152,17 @@ object SystemPageRouter {
         privilegedAutoGrantRunner: ((isBydDirect: Boolean) -> Boolean)?
     ): Boolean {
         RustCoreBridge.setKv("nav.intercept_oem_home", "true")
+        BootFlagStore.setInterceptOemHomeEnabled(context, true, explicit = true)
 
-        // 1. 若本机无线 ADB UID 2000 已授信就绪，直接静默执行幂等自授权打通无障碍 + 悬浮窗 + 通知监听
+        // 1. 若 Shizuku 或本机无线 ADB UID 2000 已授信就绪，直接静默执行幂等自授权与后台免杀赋权（标准版一并锁定系统 ROLE_HOME）
         val autoGranted = runCatching { privilegedAutoGrantRunner?.invoke(isBydDirect) == true }.getOrDefault(false)
         if (autoGranted) {
-            notifyToast(
-                context,
-                emitter,
-                "已通过无线 ADB 自动开启无障碍、悬浮窗与通知监听，0 延迟默认桌面已激活"
-            )
+            val toastMsg = if (isBydDirect) {
+                "已通过特权通道自动开启无障碍、悬浮窗与后台保活，0 延迟默认桌面已激活"
+            } else {
+                "已通过特权通道锁定真系统级默认桌面 (ROLE_HOME) 并开启保活，0 延迟默认桌面已激活"
+            }
+            notifyToast(context, emitter, toastMsg)
             dispatchHostResumedRefresh(emitter)
             return true
         }
@@ -254,6 +258,7 @@ object SystemPageRouter {
 
     private fun handleBydDirectResetDefaultHome(context: Context, emitter: HostEventEmitter?): Boolean {
         RustCoreBridge.setKv("nav.intercept_oem_home", "false")
+        BootFlagStore.setInterceptOemHomeEnabled(context, false, explicit = true)
         notifyToast(context, emitter, "已关闭原车主页键接管")
         dispatchHostResumedRefresh(emitter)
         return true

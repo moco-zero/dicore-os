@@ -1,15 +1,21 @@
 package cc.dicore.caros.service
 
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Looper
 import android.provider.Settings
 import android.view.accessibility.AccessibilityEvent
 import cc.dicore.caros.MainActivity
+import cc.dicore.caros.bridge.CarOSNativeBridge
 import cc.dicore.caros.bridge.HostEventEmitter
 import cc.dicore.caros.bridge.SystemMediaDelegate
 import cc.dicore.caros.bridge.SystemPageRouter
 import cc.dicore.caros.ffi.RustCoreBridge
 import cc.dicore.caros.hardware.BydRawBridge
+import cc.dicore.caros.shizuku.ShizukuPrivilegeClient
+import cc.dicore.caros.shizuku.Uid2000PrivilegeEngine
 import cc.dicore.caros.ui.StudioWindow
 import cc.dicore.caros.ui.TouchPassThroughController
 import org.json.JSONObject
@@ -27,6 +33,8 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
+import java.io.File
+import java.time.Duration
 
 /**
  * L3 Android 宿主组件单元测试（v0.2.2 宋PLUS DM-i 免拦截直装专项）：
@@ -58,15 +66,22 @@ class BydDirectHomeTakeoverTest {
 
     @Before
     fun setUp() {
-        CarAccessibilityService.resetStateForTest()
         val ctx = RuntimeEnvironment.getApplication()
+        ShizukuPrivilegeClient.resetForTest()
+        Uid2000PrivilegeEngine.resetForTest()
+        BootFlagStore.resetForTest(ctx)
+        CarAccessibilityService.resetStateForTest()
         RustCoreBridge.initKernel(useMockSource = true, filesDir = ctx.filesDir.absolutePath)
         Settings.Secure.putString(ctx.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, "")
     }
 
     @After
     fun tearDown() {
+        val ctx = RuntimeEnvironment.getApplication()
         org.robolectric.shadows.ShadowSettings.setCanDrawOverlays(false)
+        ShizukuPrivilegeClient.resetForTest()
+        Uid2000PrivilegeEngine.resetForTest()
+        BootFlagStore.resetForTest(ctx)
         CarAccessibilityService.resetStateForTest()
     }
 
@@ -583,6 +598,144 @@ class BydDirectHomeTakeoverTest {
             capsuleService.onDestroy()
             service.onDestroy()
             actController.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    fun testV026FourWayBootDirectBootDeStorageAntiPreemptStrWakeupAndRoleHomeLock() {
+        val app = RuntimeEnvironment.getApplication()
+        val context: Context = app
+        val shadowApp = Shadows.shadowOf(app)
+        while (shadowApp.nextStartedActivity != null) { /* 清空启动队列 */ }
+
+        // 1. 清单硬校验：BootReceiver 必须为 exported=true 且 directBootAware=true
+        @Suppress("DEPRECATION")
+        val receiverInfo = context.packageManager.getReceiverInfo(
+            ComponentName(context, BootReceiver::class.java),
+            PackageManager.MATCH_DIRECT_BOOT_AWARE or PackageManager.MATCH_DIRECT_BOOT_UNAWARE
+        )
+        assertTrue("BootReceiver 必须设置 android:exported=\"true\" 才能接收系统开机广播", receiverInfo.exported)
+        assertTrue("BootReceiver 必须设置 android:directBootAware=\"true\" 以支持 FBE 解锁前自启", receiverInfo.directBootAware)
+
+        // 2. DE 区同步双写防断电丢失与 FBE 解锁前读取校验
+        val rawBridge = BydRawBridge(context).apply { initialize() }
+        val emitter = CapturingEmitter()
+        val bridge = CarOSNativeBridge(context, rawBridge, { null }, emitter)
+        try {
+            val settingsTok = bridge.issueHostPluginContext("core-settings-studio")
+            assertTrue(JSONObject(bridge.setKvFor(settingsTok, "launcher.boot", "true")).optBoolean("ok"))
+
+            // 模拟车主勾选后 200ms 内立即断电熄火（CE 区 kv_store.json 尚未落盘且内存重置）
+            runCatching { File(context.filesDir, "kv_store.json").delete() }
+            RustCoreBridge.setKv("launcher.boot", "false")
+            assertTrue(
+                "DE 区 commit() 双写后，即便 CE 区未落盘或 FBE 未解锁，BootFlagStore 也必须返回 true",
+                BootFlagStore.isBootAutoLaunchEnabled(context)
+            )
+        } finally {
+            bridge.shutdown()
+        }
+
+        // 3. 验证 LOCKED_BOOT_COMPLETED / QUICKBOOT_POWERON / MY_PACKAGE_REPLACED 全量唤醒，
+        //    以及 UID 2000 standardLauncher 开机重申 ROLE_HOME + 3s 防原车 CarHome 晚启动反盖复检
+        val executedUid2000Cmds = mutableListOf<String>()
+        ShizukuPrivilegeClient.syncWorkerForTest = true
+        ShizukuPrivilegeClient.overrideBackendForTest(object : ShizukuPrivilegeClient.Backend {
+            override fun isManagerInstalled(context: Context): Boolean = true
+            override fun pingBinder(): Boolean = true
+            override fun checkSelfPermission(): Int = PackageManager.PERMISSION_GRANTED
+            override fun requestPermission(requestCode: Int) {}
+            override fun execRemoteShell(cmd: String, timeoutMs: Int): JSONObject {
+                executedUid2000Cmds.add(cmd)
+                return JSONObject()
+                    .put("ok", true)
+                    .put("exitCode", 0)
+                    .put("output", "AUTH_DONE")
+                    .put("channel", "Shizuku")
+            }
+        })
+
+        for (bootAct in listOf(
+            Intent.ACTION_LOCKED_BOOT_COMPLETED,
+            "android.intent.action.QUICKBOOT_POWERON",
+            "com.htc.intent.action.QUICKBOOT_POWERON",
+            Intent.ACTION_MY_PACKAGE_REPLACED
+        )) {
+            BootReceiver.cancelPendingChecksForTest()
+            BootReceiver.directModeOverrideForTest = false // standardLauncher 模式
+            while (shadowApp.nextStartedActivity != null) { /* 清空队列 */ }
+            executedUid2000Cmds.clear()
+
+            BootReceiver().onReceive(context, Intent(bootAct))
+            assertNotNull("广播 [$bootAct] 到达时必须立即唤醒 MainActivity", shadowApp.nextStartedActivity)
+            assertTrue(
+                "standardLauncher 开机在 UID 2000 下必须重申 set-home-activity 与 ROLE_HOME 防看门狗重置",
+                executedUid2000Cmds.any {
+                    it.contains("cmd package set-home-activity cc.dicore.caros/.MainActivity") &&
+                        it.contains("cmd role add-role-holder android.app.role.HOME cc.dicore.caros") &&
+                        it.contains("am start --activity-reorder-to-front --activity-single-top -n cc.dicore.caros/.MainActivity")
+                }
+            )
+        }
+
+        // 模拟开机 2s 时比亚迪原车 CarHome 晚启动反盖住了尚未前台稳定的桌面 (!MainActivity.isCurrentlyResumed())，
+        // 推进主线程时钟至 3.1s -> 3s 延迟防抢屏复检必须再次将迪核桌面拉回顶层！
+        while (shadowApp.nextStartedActivity != null) { /* 清空首轮启动 */ }
+        executedUid2000Cmds.clear()
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(3_100))
+        assertNotNull("开机后 3s 原车 CarHome 反盖时，延迟复检必须重新将迪核置顶", shadowApp.nextStartedActivity)
+        BootReceiver.cancelPendingChecksForTest()
+
+        // 4. 验证 standardLauncher 点击「设为默认桌面」通过 UID 2000 一并锁定 ROLE_HOME 与比亚迪后台保活白名单
+        executedUid2000Cmds.clear()
+        val stdDelegate = SystemMediaDelegate(
+            context = context,
+            bydRawBridge = rawBridge,
+            pipHostProvider = { null },
+            emitter = emitter,
+            isBydDirectProvider = { false }
+        )
+        assertTrue(stdDelegate.openSystemPage("default_home"))
+        assertTrue(
+            executedUid2000Cmds.any {
+                it.contains("cmd deviceidle whitelist +cc.dicore.caros") &&
+                    it.contains("appops set cc.dicore.caros RUN_IN_BACKGROUND allow") &&
+                    it.contains("cmd package set-home-activity cc.dicore.caros/.MainActivity") &&
+                    it.contains("cmd role add-role-holder android.app.role.HOME cc.dicore.caros")
+            }
+        )
+
+        // 5. 验证比亚迪 STR 浅休眠（内核运行时间 24 小时 = 86,400,000ms >> 180s）无障碍连接与 ACTION_SCREEN_ON 点火亮屏 0 延迟自启
+        while (shadowApp.nextStartedActivity != null) { /* 清空队列 */ }
+        var fakeClockMs = 90_000L
+        CarAccessibilityService.clockMsProvider = { fakeClockMs }
+        CarAccessibilityService.elapsedRealtimeProvider = { 86_400_000L } // 模拟 STR 休眠 24 小时未重启内核
+
+        val svcCtrl = Robolectric.buildService(CarAccessibilityService::class.java).create()
+        val service = svcCtrl.get()
+        try {
+            service.onServiceConnected()
+            assertNotNull(
+                "移除 <180s 假死限制后，即便内核 elapsedRealtime 已达 24 小时，服务首次连接且宿主未在前台时也必须唤醒迪核",
+                shadowApp.nextStartedActivity
+            )
+
+            // 模拟车主临时回原车桌面后熄火进入 STR 休眠，次日点火触发 ACTION_SCREEN_ON 亮屏
+            CarAccessibilityService.allowOemHomeTemporarily(12_000L)
+            fakeClockMs += 1_000L
+            service.onAccessibilityEvent(windowEvent("com.byd.launcher", "com.byd.launcher.Launcher", fullScreen = true))
+            while (shadowApp.nextStartedActivity != null) { /* 清空队列 */ }
+
+            // 次日上车点火（已过 12s 临时窗口），系统广播 ACTION_SCREEN_ON -> 0 延迟切回迪核桌面！
+            fakeClockMs += 30_000L
+            context.sendBroadcast(Intent(Intent.ACTION_SCREEN_ON))
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+            val strWakeIntent = shadowApp.nextStartedActivity
+            assertNotNull("STR 浅休眠点火亮屏 (ACTION_SCREEN_ON) 且顶层为原车桌面时必须 0 延迟切回迪核", strWakeIntent)
+            assertEquals(MainActivity::class.java.name, strWakeIntent.component?.className)
+        } finally {
+            service.onDestroy()
         }
     }
 

@@ -45,6 +45,9 @@ pub fn build_one_click_authorize_script(
            else \
              settings put secure enabled_notification_listeners \"$cur_nl:{nl_comp}\" || rc=$?; \
            fi ;; esac; \
+         cmd deviceidle whitelist +{pkg} >/dev/null 2>&1 || true; \
+         appops set {pkg} RUN_IN_BACKGROUND allow >/dev/null 2>&1 || true; \
+         appops set {pkg} RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1 || true; \
          if [ \"$rc\" -eq 0 ]; then echo AUTH_DONE; else echo \"AUTH_FAILED:$rc\" >&2; exit \"$rc\"; fi"
     )
 }

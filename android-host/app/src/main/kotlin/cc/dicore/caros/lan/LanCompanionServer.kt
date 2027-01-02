@@ -9,10 +9,15 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
+import cc.dicore.caros.BuildConfig
 import cc.dicore.caros.MainActivity
 import cc.dicore.caros.bridge.HostEventEmitter
 import cc.dicore.caros.bridge.PluginAssetUnpacker
 import cc.dicore.caros.ffi.RustCoreBridge
+import cc.dicore.caros.pip.PipDisplayHost
+import cc.dicore.caros.service.BootFlagStore
+import cc.dicore.caros.shizuku.ShizukuPrivilegeClient
+import cc.dicore.caros.shizuku.Uid2000PrivilegeEngine
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
@@ -75,6 +80,9 @@ class LanCompanionServer(
 
         /** 车机应用 `.apk` 流式上传最大允许字节数（250 MB）。 */
         const val MAX_APK_UPLOAD_BYTES = 250L * 1024L * 1024L
+
+        /** `UID 2000` 特权静默安装（`pm install -r -d`）固定中转路径（规避 SELinux `system_server` 读取 `/sdcard` 限制）。 */
+        const val PRIVILEGED_STAGE_APK_PATH = "/data/local/tmp/dicore_upload.apk"
 
         private val EXCLUDED_CELLULAR_OR_TUNNEL_PREFIXES = arrayOf(
             "rmnet",
@@ -261,6 +269,13 @@ class LanCompanionServer(
         } else {
             true
         }
+    }
+
+    /** 可注入离线 APK 包名解析钩子（供 L3 单元测试分别验证第三方应用静默安装与 `cc.dicore.caros` 自身免拦截直升 `standard-launcher`）。 */
+    internal var archivePackageResolverForTest: ((File) -> String?)? = null
+
+    private val privilegedInstallWorker = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "dicore-lan-pm-install").apply { isDaemon = true }
     }
 
     /** 查询局域网快传服务当前是否正在监听。 */
@@ -516,6 +531,10 @@ class LanCompanionServer(
                         val retriggerRes = retriggerLastUploadedApkPrompt()
                         writeJsonResponse(rawOut, if (retriggerRes.optBoolean("ok")) 200 else 400, "OK", retriggerRes)
                     }
+                    method == "POST" && subRoute == "/api/install-apk-privileged" -> {
+                        val privRes = installLastUploadedApkViaUid2000()
+                        writeJsonResponse(rawOut, if (privRes.optBoolean("ok")) 200 else 400, "OK", privRes)
+                    }
                     else -> {
                         writeJsonResponse(rawOut, 404, "Not Found", JSONObject().put("ok", false).put("error", "未知端点"))
                     }
@@ -618,7 +637,7 @@ class LanCompanionServer(
         val safeKv = runCatching { JSONObject(RustCoreBridge.exportSafeKvJson()) }.getOrElse { JSONObject() }
         return JSONObject()
             .put("schema", "dicore.desktop.backup.v1")
-            .put("versionName", "0.2.5")
+            .put("versionName", BuildConfig.VERSION_NAME)
             .put("exportedAtMs", System.currentTimeMillis())
             .put("config", safeCfg)
             .put("kv_store", safeKv)
@@ -642,6 +661,16 @@ class LanCompanionServer(
             .getOrElse { JSONObject().put("ok", false).put("error", "恢复 KV 失败") }
         if (!kvRes.optBoolean("ok", false)) {
             return kvRes
+        }
+        if (kvObj.has("launcher.boot")) {
+            BootFlagStore.syncFromKvWrite(context, "launcher.boot", kvObj.optString("launcher.boot", "false"))
+        }
+        if (kvObj.has("nav.intercept_oem_home")) {
+            BootFlagStore.syncFromKvWrite(
+                context,
+                "nav.intercept_oem_home",
+                kvObj.optString("nav.intercept_oem_home", "true")
+            )
         }
         val importedKv = kvRes.optInt("importedCount", 0)
         emitter.showToast("📱 已从手机备份恢复桌面配置与报表 ($importedKv 项)")
@@ -701,13 +730,21 @@ class LanCompanionServer(
             }
 
             promptUserInstallApkOnCarScreen(targetFile)
+            val uid2000Ready = Uid2000PrivilegeEngine.isUid2000Ready(allowBlockingAdbProbe = true) ||
+                ShizukuPrivilegeClient.isAuthorized()
             val mbStr = String.format(Locale.US, "%.2f", totalWritten / 1_048_576.0)
+            val tipMsg = if (uid2000Ready) {
+                "已传输至车机 ($mbStr MB) · Shizuku/ADB 特权已就绪，可直接在下方点击「⚡ 特权免拦截静默安装」直升系统桌面"
+            } else {
+                "已传输至车机 ($mbStr MB)，请在车机屏幕点击确认安装"
+            }
             JSONObject()
                 .put("ok", true)
                 .put("fileName", cleanName)
                 .put("bytes", totalWritten)
                 .put("path", targetFile.absolutePath)
-                .put("message", "已传输至车机 ($mbStr MB)，请在车机屏幕点击确认安装")
+                .put("uid2000Ready", uid2000Ready)
+                .put("message", tipMsg)
         } catch (t: Throwable) {
             runCatching { tmpFile.delete() }
             JSONObject().put("ok", false).put("error", t.message ?: "APK 落盘失败")
@@ -805,20 +842,213 @@ class LanCompanionServer(
                 }
                 return@post
             }
+            val uid2000Ready = Uid2000PrivilegeEngine.isUid2000Ready(allowBlockingAdbProbe = false) ||
+                ShizukuPrivilegeClient.isAuthorized()
             runCatching {
-                AlertDialog.Builder(act)
-                    .setTitle("收到手机传来的安装包")
-                    .setMessage("文件名：${apkFile.name}\n大小：$mbStr MB\n\n是否立即调起车机系统安装器？")
-                    .setNegativeButton("稍后") { dlg, _ -> dlg.dismiss() }
-                    .setPositiveButton("立即安装") { dlg, _ ->
-                        dlg.dismiss()
-                        launchSystemPackageInstaller(act, apkFile)
-                    }
-                    .show()
+                val builder = AlertDialog.Builder(act)
+                if (uid2000Ready) {
+                    builder
+                        .setTitle("收到手机传来的安装包（特权免拦截就绪）")
+                        .setMessage(
+                            "文件名：${apkFile.name}\n大小：$mbStr MB\n\n" +
+                                "检测到 Shizuku / ADB (UID 2000) 已就绪，推荐点击「⚡ 特权免拦截安装」直通系统服务" +
+                                "（100% 绕过车机“不支持安装桌面类应用”拦截，可将直装版无损升级为真系统级桌面）。"
+                        )
+                        .setNegativeButton("稍后") { dlg, _ -> dlg.dismiss() }
+                        .setNeutralButton("普通安装器") { dlg, _ ->
+                            dlg.dismiss()
+                            launchSystemPackageInstaller(act, apkFile)
+                        }
+                        .setPositiveButton("⚡ 特权免拦截安装") { dlg, _ ->
+                            dlg.dismiss()
+                            triggerPrivilegedApkInstallFromDialog(act, apkFile)
+                        }
+                } else {
+                    builder
+                        .setTitle("收到手机传来的安装包")
+                        .setMessage("文件名：${apkFile.name}\n大小：$mbStr MB\n\n是否立即调起车机系统安装器？")
+                        .setNegativeButton("稍后") { dlg, _ -> dlg.dismiss() }
+                        .setPositiveButton("立即安装") { dlg, _ ->
+                            dlg.dismiss()
+                            launchSystemPackageInstaller(act, apkFile)
+                        }
+                }
+                builder.show()
                 shownInstallDialogCountForTest++
             }
         }
     }
+
+    private fun triggerPrivilegedApkInstallFromDialog(activityContext: Context, apkFile: File) {
+        emitter.showToast("⚡ 正在通过 UID 2000 特权通道免拦截静默安装 ${apkFile.name}…")
+        val task = Runnable {
+            val res = installApkViaUid2000(apkFile)
+            if (!res.optBoolean("ok", false)) {
+                emitter.showToast("特权安装未通过（${res.optString("error", "未知原因")}），已回退系统安装器")
+                mainHandler.post { launchSystemPackageInstaller(activityContext, apkFile) }
+            }
+        }
+        if (ShizukuPrivilegeClient.syncWorkerForTest) {
+            task.run()
+        } else {
+            privilegedInstallWorker.execute(task)
+        }
+    }
+
+    private fun installLastUploadedApkViaUid2000(): JSONObject {
+        val lastApk = synchronized(lock) { lastUploadedApkFile }
+        if (lastApk == null || !lastApk.isFile) {
+            return JSONObject()
+                .put("ok", false)
+                .put("error", "当前快传会话暂无已上传的 APK 安装包，请先选择 .apk 上传")
+        }
+        return installApkViaUid2000(lastApk)
+    }
+
+    /**
+     * 通过 `UID 2000`（`Shizuku` 优先 -> `LocalADB 127.0.0.1:5555` 热备）将 APK 中转至 `/data/local/tmp/dicore_upload.apk`
+     * 并执行 `pm install -r -d` 直达 `PackageManagerService`：
+     * - **100% 绕过比亚迪自带 `PackageInstaller` 对含 `CATEGORY_HOME` 应用的“不支持安装桌面类应用”硬拦截**；
+     * - 当检测到待安装包正是 `cc.dicore.caros` 自身（如从 `byd-direct` 无损覆盖直升 `standard-launcher`）时，
+     *   自动派生脱离当前进程生命周期的 `nohup sh -c` 守护安装链，安装成功后自动锁定系统 `ROLE_HOME` 并重新拉起迪核桌面！
+     */
+    internal fun installApkViaUid2000(apkFile: File): JSONObject {
+        if (!apkFile.isFile) {
+            return JSONObject().put("ok", false).put("error", "待安装的 APK 文件不存在")
+        }
+        val uid2000Ready = Uid2000PrivilegeEngine.isUid2000Ready(allowBlockingAdbProbe = true) ||
+            ShizukuPrivilegeClient.isAuthorized()
+        if (!uid2000Ready) {
+            return JSONObject()
+                .put("ok", false)
+                .put("privileged", false)
+                .put("error", "当前 Shizuku 或本机无线 ADB (UID 2000) 未就绪，请先授权特权通道")
+        }
+
+        val shellReadableFile = prepareShellReadableApkSource(apkFile)
+        val quotedSrc = quoteSingleForPosixSh(shellReadableFile.absolutePath)
+        val archivePkg = resolveArchivePackageNameOrNull(apkFile)
+        val selfPkg = context.packageName
+        val isSelfUpgrade = archivePkg == selfPkg ||
+            (archivePkg == null && apkFile.name.startsWith("cc.dicore.caros", ignoreCase = true))
+
+        if (isSelfUpgrade && PipDisplayHost.isSafeShellPackageName(selfPkg)) {
+            val selfUpgCmd = "STAGE='$PRIVILEGED_STAGE_APK_PATH'; " +
+                "cp -f $quotedSrc \"\$STAGE\" && chmod 644 \"\$STAGE\" || exit \$?; " +
+                "nohup sh -c 'sleep 0.4; pm install -r -d \"$PRIVILEGED_STAGE_APK_PATH\" >/data/local/tmp/dicore_upg.log 2>&1; " +
+                "rc=\$?; rm -f \"$PRIVILEGED_STAGE_APK_PATH\" >/dev/null 2>&1 || true; " +
+                "if [ \"\$rc\" -eq 0 ]; then " +
+                "cmd deviceidle whitelist +$selfPkg >/dev/null 2>&1 || true; " +
+                "appops set $selfPkg RUN_IN_BACKGROUND allow >/dev/null 2>&1 || true; " +
+                "appops set $selfPkg RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1 || true; " +
+                "cmd package set-home-activity $selfPkg/.MainActivity >/dev/null 2>&1 || true; " +
+                "cmd role add-role-holder android.app.role.HOME $selfPkg >/dev/null 2>&1 || true; " +
+                "am start -n $selfPkg/.MainActivity >/dev/null 2>&1 || true; " +
+                "fi' >/dev/null 2>&1 & echo SELF_UPGRADE_DISPATCHED"
+
+            val res = Uid2000PrivilegeEngine.execPrivilegedCommand(
+                cmd = selfUpgCmd,
+                timeoutMs = 25_000,
+                allowAdbEnroll = false
+            )
+            if (shellReadableFile != apkFile) runCatching { shellReadableFile.delete() }
+            if (!res.optBoolean("ok", false)) {
+                return JSONObject()
+                    .put("ok", false)
+                    .put("privileged", true)
+                    .put("selfUpgrade", true)
+                    .put("channel", res.optString("channel", ""))
+                    .put("error", res.optString("error", "中转 APK 至 /data/local/tmp 失败"))
+            }
+            val ch = res.optString("channel", "UID 2000")
+            val msg = "⚡ 已通过 $ch 启动免拦截覆盖升级（绕过比亚迪桌面类拦截），完成后将自动锁定真系统默认桌面并重启迪核"
+            emitter.showToast(msg)
+            return JSONObject()
+                .put("ok", true)
+                .put("privileged", true)
+                .put("selfUpgrade", true)
+                .put("channel", ch)
+                .put("fileName", apkFile.name)
+                .put("message", msg)
+        }
+
+        val installCmd = "STAGE='$PRIVILEGED_STAGE_APK_PATH'; " +
+            "cp -f $quotedSrc \"\$STAGE\" && chmod 644 \"\$STAGE\" && pm install -r -d \"\$STAGE\"; " +
+            "rc=\$?; rm -f \"\$STAGE\" >/dev/null 2>&1 || true; exit \$rc"
+        val res = Uid2000PrivilegeEngine.execPrivilegedCommand(
+            cmd = installCmd,
+            timeoutMs = 110_000,
+            allowAdbEnroll = false
+        )
+        if (shellReadableFile != apkFile) runCatching { shellReadableFile.delete() }
+        val rawOutput = res.optString("output", "").trim()
+        val ok = res.optBoolean("ok", false) &&
+            !rawOutput.contains("Failure [", ignoreCase = true)
+        val ch = res.optString("channel", "UID 2000")
+        return if (ok) {
+            synchronized(lock) {
+                deferredPromptApk = null
+                pendingInstallAfterPermApk = null
+            }
+            val msg = "⚡ 已通过 $ch 特权免拦截静默安装完成：${apkFile.name}"
+            emitter.showToast(msg)
+            JSONObject()
+                .put("ok", true)
+                .put("privileged", true)
+                .put("selfUpgrade", false)
+                .put("channel", ch)
+                .put("fileName", apkFile.name)
+                .put("output", rawOutput)
+                .put("message", msg)
+        } else {
+            val err = res.optString("error", "").ifEmpty {
+                rawOutput.lineSequence().lastOrNull { it.isNotBlank() } ?: "pm install 执行失败"
+            }
+            JSONObject()
+                .put("ok", false)
+                .put("privileged", true)
+                .put("selfUpgrade", false)
+                .put("channel", ch)
+                .put("error", err)
+                .put("output", rawOutput)
+        }
+    }
+
+    private fun prepareShellReadableApkSource(apkFile: File): File {
+        runCatching { apkFile.setReadable(true, false) }
+        val internalRoot = runCatching { context.filesDir?.canonicalPath }.getOrNull()
+        val apkCanonical = runCatching { apkFile.canonicalPath }.getOrNull()
+        if (internalRoot != null && apkCanonical != null && apkCanonical.startsWith(internalRoot)) {
+            // 若落盘在 0700 私有内部目录，优先复制一份到 shell (UID 2000) 可读的外置专属缓存目录
+            val extStageDir = runCatching { context.externalCacheDir ?: context.getExternalFilesDir("downloads") }.getOrNull()
+            if (extStageDir != null && extStageDir.canonicalPath != apkFile.parentFile?.canonicalPath) {
+                val staged = File(extStageDir, "dicore_uid2000_stage.apk")
+                if (runCatching {
+                        extStageDir.mkdirs()
+                        apkFile.copyTo(staged, overwrite = true)
+                        staged.setReadable(true, false)
+                        true
+                    }.getOrDefault(false)
+                ) {
+                    return staged
+                }
+            }
+        }
+        return apkFile
+    }
+
+    @Suppress("DEPRECATION")
+    private fun resolveArchivePackageNameOrNull(apkFile: File): String? {
+        archivePackageResolverForTest?.let { hook ->
+            return hook.invoke(apkFile)
+        }
+        return runCatching {
+            context.packageManager?.getPackageArchiveInfo(apkFile.absolutePath, 0)?.packageName?.trim()
+        }.getOrNull()?.takeIf { it.isNotEmpty() }
+    }
+
+    private fun quoteSingleForPosixSh(raw: String): String =
+        "'" + raw.replace("'", "'\\''") + "'"
 
     /**
      * 安全调起车机系统安装器（适配 Android 10 / `targetSdk=30`）：
