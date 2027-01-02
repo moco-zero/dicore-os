@@ -25,7 +25,7 @@ pub use feature_id::{
 };
 pub use redaction::{is_sensitive_kv_key, redact_sensitive_text};
 pub use rpc::{BydActionResult, FeatureEntry, HardwareWriteOp, RpcResultPayload};
-pub use telemetry::TelemetrySnapshot;
+pub use telemetry::{ControlAccessSnapshot, TelemetrySnapshot};
 pub use vehicle::{
     AcState, DoorHoodState, GearPosition, MediaTrackState, PowerMode, TirePressureState,
     TurnSignalState, VehicleState,

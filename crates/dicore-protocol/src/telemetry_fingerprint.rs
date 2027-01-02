@@ -105,6 +105,9 @@ impl TelemetrySnapshot {
             tsr_on,
             screen_on,
             byd_sdk,
+            control_channel,
+            control_restricted,
+            control_access,
             feature_count,
             ts,
             trip_id,
@@ -113,6 +116,8 @@ impl TelemetrySnapshot {
             wifi_ssid,
             brightness_pct,
             mem_used_pct,
+            altitude_m,
+            heading_deg,
             channel_status,
         } = self;
         let _ = ts;
@@ -183,6 +188,9 @@ impl TelemetrySnapshot {
         tsr_on.hash(&mut h);
         screen_on.hash(&mut h);
         byd_sdk.hash(&mut h);
+        control_channel.hash(&mut h);
+        control_restricted.hash(&mut h);
+        control_access.hash(&mut h);
         feature_count.hash(&mut h);
         trip_id.hash(&mut h);
         self.effective_trip_seconds().hash(&mut h);
@@ -190,6 +198,8 @@ impl TelemetrySnapshot {
         wifi_ssid.hash(&mut h);
         brightness_pct.hash(&mut h);
         mem_used_pct.hash(&mut h);
+        altitude_m.map(normalize_f64_bits).hash(&mut h);
+        heading_deg.map(normalize_f64_bits).hash(&mut h);
         for (k, v) in channel_status {
             k.hash(&mut h);
             v.hash(&mut h);
@@ -265,6 +275,9 @@ impl TelemetrySnapshot {
             && self.tsr_on == other.tsr_on
             && self.screen_on == other.screen_on
             && self.byd_sdk == other.byd_sdk
+            && self.control_channel == other.control_channel
+            && self.control_restricted == other.control_restricted
+            && self.control_access == other.control_access
             && self.feature_count == other.feature_count
             && self.trip_id == other.trip_id
             && self.effective_trip_seconds() == other.effective_trip_seconds()
@@ -272,6 +285,8 @@ impl TelemetrySnapshot {
             && self.wifi_ssid == other.wifi_ssid
             && self.brightness_pct == other.brightness_pct
             && self.mem_used_pct == other.mem_used_pct
+            && self.altitude_m.map(normalize_f64_bits) == other.altitude_m.map(normalize_f64_bits)
+            && self.heading_deg.map(normalize_f64_bits) == other.heading_deg.map(normalize_f64_bits)
             && self.channel_status == other.channel_status
     }
 }

@@ -29,6 +29,16 @@ class BydBridgeDelegate(
     fun searchFids(keyword: String, limit: Int): String =
         RustCoreBridge.searchBydFids(keyword, limit)
 
+    private fun dispatchImmediateRealTelemetryDelta() {
+        val delta = bydRawBridge.sampleRealTelemetryDeltaOnWorker(force = true)
+        if (delta != null) {
+            emitter.dispatchEventToJs("car.telemetry", delta.telemetryJson)
+            if (delta.peripheralChanged) {
+                emitter.dispatchEventToJs("car.peripherals", delta.telemetryJson)
+            }
+        }
+    }
+
     /** 执行经 `byd.write` 与白名单编排校验的快捷车控，并推送增量遥测更新。 */
     fun actionFor(pluginId: String, action: String, paramsJson: String): String {
         val isRealCar = bydRawBridge.operatingMode == BridgeOperatingMode.BYD_HARDWARE_REFLECTION
@@ -40,15 +50,10 @@ class BydBridgeDelegate(
         if (isRealCar) {
             val hwOut = bydRawBridge.controller.executeQuickAction(action, paramsJson, rustObj, submitIo)
             if (hwOut.optBoolean("ok", false)) {
-                submitIo {
-                    val delta = bydRawBridge.sampleRealTelemetryDeltaOnWorker(force = true)
-                    if (delta != null) {
-                        emitter.dispatchEventToJs("car.telemetry", delta.telemetryJson)
-                        if (delta.peripheralChanged) {
-                            emitter.dispatchEventToJs("car.peripherals", delta.telemetryJson)
-                        }
-                    }
-                }
+                emitter.onVehicleControlDispatched()
+                submitIo { dispatchImmediateRealTelemetryDelta() }
+            } else if (hwOut.optString("error").contains("-403")) {
+                submitIo { dispatchImmediateRealTelemetryDelta() }
             }
             return hwOut.toString()
         }
@@ -95,12 +100,19 @@ class BydBridgeDelegate(
         if (!preObj.optBoolean("ok", false)) {
             return preStr
         }
-        return bydRawBridge.controller.writeFeature(
+        val hwOut = bydRawBridge.controller.writeFeature(
             deviceAlias = device,
             featureKeyOrHex = fid,
             preResolvedFid = preObj.optInt("fid", 0),
             value = value
-        ).toString()
+        )
+        if (hwOut.optBoolean("ok", false)) {
+            emitter.onVehicleControlDispatched()
+            submitIo { dispatchImmediateRealTelemetryDelta() }
+        } else if (hwOut.optString("error").contains("-403")) {
+            submitIo { dispatchImmediateRealTelemetryDelta() }
+        }
+        return hwOut.toString()
     }
 
     /** 逐项执行 `byd.write` 与底盘禁写特征码硬防火墙预检后批量写入特征数组。 */
@@ -126,7 +138,14 @@ class BydBridgeDelegate(
         }
 
         if (bydRawBridge.operatingMode == BridgeOperatingMode.BYD_HARDWARE_REFLECTION) {
-            return bydRawBridge.controller.writeFeatureArray(device, fidInts, valInts).toString()
+            val hwOut = bydRawBridge.controller.writeFeatureArray(device, fidInts, valInts)
+            if (hwOut.optBoolean("ok", false)) {
+                emitter.onVehicleControlDispatched()
+                submitIo { dispatchImmediateRealTelemetryDelta() }
+            } else if (hwOut.optString("error").contains("-403")) {
+                submitIo { dispatchImmediateRealTelemetryDelta() }
+            }
+            return hwOut.toString()
         }
         return JSONObject()
             .put("device", device)

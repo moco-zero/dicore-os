@@ -53,6 +53,8 @@ class MainActivity : Activity(), HostEventEmitter {
         internal const val REAL_CAR_POLL_INTERVAL_MS = RealCarPollCadenceController.FAST_POLL_INTERVAL_MS
         internal const val REAL_CAR_PARKED_BACKOFF_INTERVAL_MS =
             RealCarPollCadenceController.PARKED_IDLE_POLL_INTERVAL_MS
+        /** 真车车控指令下发后用于捕捉 CAN/LIN ECU（80~300ms）回传状态的延迟增量补采样窗口。 */
+        internal const val REAL_CAR_CONTROL_FOLLOWUP_DELAY_MS = 220L
         internal const val SIM_CAR_POLL_INTERVAL_MS = 1500L
         private const val STUDIO_ESCAPE_HOLD_MS = 850L
 
@@ -514,6 +516,25 @@ class MainActivity : Activity(), HostEventEmitter {
 
     override fun syncStudioTheme(themeJson: String) {
         studioWindow.updateThemeJson(themeJson)
+    }
+
+    override fun onVehicleControlDispatched() {
+        restoreFastRealCarPollingOnWakeup()
+        if (!::bydRawBridge.isInitialized) return
+        synchronized(telemetryScheduleLock) {
+            if (telemetryLoopActive &&
+                autoScheduleOnTelemetryWorker &&
+                bydRawBridge.operatingMode == BridgeOperatingMode.BYD_HARDWARE_REFLECTION
+            ) {
+                runCatching {
+                    telemetryWorker.schedule(
+                        { executeSingleTelemetryPollTick() },
+                        REAL_CAR_CONTROL_FOLLOWUP_DELAY_MS,
+                        TimeUnit.MILLISECONDS
+                    )
+                }
+            }
+        }
     }
 
     override fun rebootHostApp() {

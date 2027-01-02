@@ -123,12 +123,45 @@ internal object JvmFallbackState {
         configObj.put("phone_persona", "你是用户的专属车载语音电话陪伴助手。")
 
         simTelemetry = buildDefaultTelemetry()
-        simTelemetry.put("bydSdk", !useMockSource)
+        configureTelemetryHardwareModeLocked(!useMockSource)
         permOverrides.clear()
         reflectedFids.clear()
         sessionBaseTotalKm = null
         lastPushedSemanticSig = null
         lastPushedPeripheralSig = ""
+    }
+
+    private fun buildDefaultChannelStatus(realCar: Boolean): JSONObject {
+        val label = if (realCar) "等待读取" else "模拟车机"
+        return JSONObject().apply {
+            for (grp in listOf(
+                "drive", "tyres", "seats", "climate", "energy", "distance", "range",
+                "rpm", "body", "light", "headlight", "maintenance", "consumption", "journey"
+            )) {
+                put(grp, label)
+            }
+        }
+    }
+
+    private fun configureTelemetryHardwareModeLocked(bydSdk: Boolean) {
+        simTelemetry.put("bydSdk", bydSdk)
+        if (bydSdk) {
+            simTelemetry.put("controlChannel", "SDK")
+            simTelemetry.put("controlRestricted", true)
+            simTelemetry.put(
+                "controlAccess",
+                JSONObject().put("ac", false).put("setting", false).put("charging", false).put("vehicle", false)
+            )
+            simTelemetry.put("channelStatus", buildDefaultChannelStatus(realCar = true))
+        } else {
+            simTelemetry.put("controlChannel", "Sim")
+            simTelemetry.put("controlRestricted", false)
+            simTelemetry.put(
+                "controlAccess",
+                JSONObject().put("ac", true).put("setting", true).put("charging", true).put("vehicle", true)
+            )
+            simTelemetry.put("channelStatus", buildDefaultChannelStatus(realCar = false))
+        }
     }
 
     private fun buildDefaultTelemetry(): JSONObject = JSONObject().apply {
@@ -197,6 +230,12 @@ internal object JvmFallbackState {
         put("tsrOn", false)
         put("screenOn", true)
         put("bydSdk", false)
+        put("controlChannel", "Sim")
+        put("controlRestricted", false)
+        put(
+            "controlAccess",
+            JSONObject().put("ac", true).put("setting", true).put("charging", true).put("vehicle", true)
+        )
         put("featureCount", 66)
         put("ts", System.currentTimeMillis())
         put("tripId", "1000")
@@ -204,6 +243,52 @@ internal object JvmFallbackState {
         put("tripSource", "模拟车机")
         put("wifiSsid", "未连接 WiFi")
         put("brightnessPct", 50)
+        put("channelStatus", buildDefaultChannelStatus(realCar = false))
+    }
+
+    @Synchronized
+    fun getBydCapabilitiesJson(privilegeCoreJson: String): String {
+        val privObj = runCatching { JSONObject(privilegeCoreJson) }.getOrNull() ?: JSONObject()
+        val bydSdk = !useMockSource
+        val uid2000Ready = privObj.optBoolean("uid2000Ready", false)
+        val snapRestricted = simTelemetry.optBoolean("controlRestricted", bydSdk)
+        val chStatus = simTelemetry.optJSONObject("channelStatus") ?: JSONObject()
+        var hasAnyReadChannel = false
+        val chKeys = chStatus.keys()
+        while (chKeys.hasNext()) {
+            val st = chStatus.optString(chKeys.next(), "").trim()
+            if (st == "可读" || st == "无有效值") {
+                hasAnyReadChannel = true
+                break
+            }
+        }
+        val sdkControlReady = !snapRestricted
+        val genericReadReady = !bydSdk || uid2000Ready || sdkControlReady || hasAnyReadChannel
+        val genericWriteReady = !bydSdk || uid2000Ready || sdkControlReady
+        val controlRestricted = if (bydSdk) snapRestricted && !uid2000Ready else false
+        val controlChannel = when {
+            !bydSdk -> "Sim"
+            snapRestricted && uid2000Ready -> "LocalADB"
+            else -> simTelemetry.optString("controlChannel", "SDK")
+        }
+        return JSONObject()
+            .put("bydSdk", bydSdk)
+            .put("featureCount", simTelemetry.optInt("featureCount", 66))
+            .put("genericReadReady", genericReadReady)
+            .put("genericWriteReady", genericWriteReady)
+            .put("controlRestricted", controlRestricted)
+            .put("controlChannel", controlChannel)
+            .put(
+                "controlAccess",
+                simTelemetry.optJSONObject("controlAccess")
+                    ?: JSONObject().put("ac", !bydSdk).put("setting", !bydSdk).put("charging", !bydSdk).put("vehicle", !bydSdk)
+            )
+            .put("channelStatus", chStatus)
+            .put("privilegeCore", privObj)
+            .put("windows", simTelemetry.optJSONArray("windows") ?: JSONArray(listOf(0, 0, 0, 0)))
+            .put("tsrOn", simTelemetry.optBoolean("tsrOn", false))
+            .put("screenOn", simTelemetry.optBoolean("screenOn", true))
+            .toString()
     }
 
     @Synchronized
@@ -322,24 +407,40 @@ internal object JvmFallbackState {
     }
 
     private fun mergeRealSignalsIntoState(signalsJson: String) {
+        var hasExplicitChannel = false
+        var hasExplicitAccess = false
+        var hasExplicitRestricted = false
         runCatching {
             val patch = JSONObject(signalsJson)
+            hasExplicitChannel = patch.has("controlChannel")
+            hasExplicitAccess = patch.has("controlAccess")
+            hasExplicitRestricted = patch.has("controlRestricted")
             val it = patch.keys()
             while (it.hasNext()) {
                 val k = it.next()
                 val raw = patch.get(k)
-                if (k == "channelStatus" && raw is JSONObject) {
-                    simTelemetry.put("channelStatus", raw)
-                } else if (k == "windows" && raw is JSONArray) {
-                    simTelemetry.put("windows", raw)
-                } else if (k == "memUsedPct") {
-                    raw.toString().toIntOrNull()?.let { v -> simTelemetry.put("memUsedPct", v) }
-                } else {
-                    applyCoercedField(k, raw)
+                when {
+                    k == "channelStatus" && raw is JSONObject -> simTelemetry.put("channelStatus", raw)
+                    k == "controlAccess" && raw is JSONObject -> applyControlAccessField(raw)
+                    k == "windows" && raw is JSONArray -> simTelemetry.put("windows", raw)
+                    k == "memUsedPct" -> raw.toString().toIntOrNull()?.let { v -> simTelemetry.put("memUsedPct", v) }
+                    else -> applyCoercedField(k, raw)
                 }
             }
         }
         simTelemetry.put("bydSdk", true)
+        if (!hasExplicitChannel) {
+            simTelemetry.put("controlChannel", "SDK")
+        }
+        if (!hasExplicitAccess) {
+            deriveRealControlAccessLocked()
+        }
+        if (!hasExplicitRestricted) {
+            val ca = simTelemetry.optJSONObject("controlAccess")
+            val allDenied = ca == null || !(ca.optBoolean("ac") || ca.optBoolean("setting") ||
+                ca.optBoolean("charging") || ca.optBoolean("vehicle"))
+            simTelemetry.put("controlRestricted", allDenied)
+        }
         if (reflectedFids.isNotEmpty()) {
             simTelemetry.put("featureCount", reflectedFids.size)
         }
@@ -360,8 +461,75 @@ internal object JvmFallbackState {
         }
     }
 
+    private fun deriveRealControlAccessLocked() {
+        val ch = simTelemetry.optJSONObject("channelStatus") ?: JSONObject()
+        fun domainOk(groups: List<String>): Boolean {
+            var polled = false
+            for (g in groups) {
+                val st = ch.optString(g, "").trim()
+                if (st == "未授权" || st == "无服务" || st == "无接口") return false
+                if (st.isNotEmpty() && st != "无字段" && st != "等待读取" && st != "模拟车机") polled = true
+            }
+            return polled
+        }
+        val ac = domainOk(listOf("climate"))
+        val setting = domainOk(listOf("seats", "headlight"))
+        val charging = domainOk(listOf("energy"))
+        val vehicle = domainOk(listOf("doors", "light", "drive"))
+        simTelemetry.put(
+            "controlAccess",
+            JSONObject().put("ac", ac).put("setting", setting).put("charging", charging).put("vehicle", vehicle)
+        )
+        simTelemetry.put("controlRestricted", !(ac || setting || charging || vehicle))
+    }
+
+    private fun applyControlAccessField(raw: JSONObject) {
+        val cur = simTelemetry.optJSONObject("controlAccess")
+            ?: JSONObject().put("ac", true).put("setting", true).put("charging", true).put("vehicle", true)
+        for (field in listOf("ac", "setting", "charging", "vehicle")) {
+            if (raw.has(field)) {
+                cur.put(field, raw.optBoolean(field, false))
+            }
+        }
+        simTelemetry.put("controlAccess", cur)
+        simTelemetry.put(
+            "controlRestricted",
+            !(cur.optBoolean("ac") || cur.optBoolean("setting") || cur.optBoolean("charging") || cur.optBoolean("vehicle"))
+        )
+    }
+
     private fun applyCoercedField(key: String, raw: Any?) {
-        if (raw == null || !simTelemetry.has(key)) return
+        if (raw == null) return
+        when (key) {
+            "altitudeM" -> {
+                raw.toString().trim().toDoubleOrNull()
+                    ?.takeIf { it.isFinite() && it in -500.0..10_000.0 }
+                    ?.let { simTelemetry.put("altitudeM", kotlin.math.round(it * 2.0) / 2.0) }
+                return
+            }
+            "headingDeg" -> {
+                raw.toString().trim().toDoubleOrNull()
+                    ?.takeIf { it.isFinite() && it in 0.0..360.0 }
+                    ?.let { simTelemetry.put("headingDeg", ((kotlin.math.round(it) % 360.0) + 360.0) % 360.0) }
+                return
+            }
+            "controlChannel" -> {
+                val ch = raw.toString().trim()
+                if (ch in setOf("Sim", "SDK", "Shizuku", "LocalADB")) {
+                    simTelemetry.put("controlChannel", ch)
+                }
+                return
+            }
+            "controlAccess" -> {
+                val obj = when (raw) {
+                    is JSONObject -> raw
+                    else -> runCatching { JSONObject(raw.toString()) }.getOrNull()
+                }
+                if (obj != null) applyControlAccessField(obj)
+                return
+            }
+        }
+        if (!simTelemetry.has(key)) return
         val cur = simTelemetry.opt(key)
         when (cur) {
             is Int -> raw.toString().trim().toDoubleOrNull()?.toInt()?.let { simTelemetry.put(key, it) }

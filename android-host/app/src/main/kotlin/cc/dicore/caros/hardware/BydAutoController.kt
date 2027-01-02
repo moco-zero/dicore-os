@@ -6,6 +6,7 @@ import android.net.wifi.WifiManager
 import cc.dicore.caros.ffi.RustCoreBridge
 import org.json.JSONObject
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 import kotlin.math.round
 import kotlin.math.roundToInt
@@ -53,6 +54,52 @@ class BydAutoController(
     }
 
     private val resolver = BydDeviceResolver(appContext, classResolver)
+    private val writeDeniedDomains: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    /** 返回当前因真车硬件返回 `-403` 而被标记为只读受限的车控能力域快照（`"ac"|"setting"|"charging"|"vehicle"`）。 */
+    fun snapshotWriteDeniedDomains(): Set<String> = HashSet(writeDeniedDomains)
+
+    /** 清空硬件写入 `-403` 拒绝缓存（如 `auto` 服务实例重建时）。 */
+    fun clearWriteDeniedDomains() {
+        writeDeniedDomains.clear()
+    }
+
+    private fun recordHardwareWriteOutcome(domain: String?, rc: Int) {
+        if (domain.isNullOrEmpty()) return
+        if (rc == -403) {
+            writeDeniedDomains.add(domain)
+        } else if (rc == 0) {
+            writeDeniedDomains.remove(domain)
+        }
+    }
+
+    internal fun resolveControlDomainForAction(act: String): String? = when (act) {
+        "ac_power", "ac_cool", "ac_cycle", "ac_wind", "ac_wind_mode",
+        "ac_temp", "ac_pass_temp", "front_defrost", "mirror_heat" -> "ac"
+        "driver_seat_heat", "driver_seat_vent", "passenger_seat_heat", "passenger_seat_vent",
+        "soc_target", "regen_mode", "headlight_height" -> "setting"
+        "soc_mode", "vtol" -> "charging"
+        "drl", "hma", "tsr", "window_open", "window_half", "window_vent", "window_close" -> "vehicle"
+        else -> null
+    }
+
+    internal fun resolveControlDomainForDeviceOrFeature(
+        deviceType: Int,
+        deviceAlias: String,
+        featureKey: String
+    ): String? {
+        val alias = deviceAlias.trim().lowercase(Locale.ROOT)
+        val fk = featureKey.trim().uppercase(Locale.ROOT)
+        return when {
+            deviceType == 1000 || alias == "ac" || alias == "climate" || fk.startsWith("AC_") -> "ac"
+            deviceType == 1009 || alias == "charging" || alias == "energy" || fk.startsWith("CHARGING_") -> "charging"
+            deviceType == 1023 || alias == "setting" || alias == "seat" || alias == "seats" || fk.startsWith("SET_") -> "setting"
+            deviceType in setOf(1001, 1004, 1038) ||
+                alias in setOf("body", "bodywork", "light", "adas", "door", "doors", "window", "windows") ||
+                fk.startsWith("BODYWORK_") || fk.startsWith("LIGHT_") || fk.startsWith("ADAS_") -> "vehicle"
+            else -> null
+        }
+    }
 
     private data class HwOpSpec(
         val deviceType: Int,
@@ -94,6 +141,7 @@ class BydAutoController(
             usedChannel = ch
             if (rc != 0) break
         }
+        recordHardwareWriteOutcome(resolveControlDomainForAction(act), lastCode)
 
         if (lastCode != 0) {
             val errText = if (lastCode == -403) {
@@ -180,6 +228,10 @@ class BydAutoController(
         }
         val devType = resolver.resolveDeviceType(deviceAlias)
         val (rc, channel) = writeHardwareOp(devType, featureKeyOrHex, "0x" + Integer.toHexString(fid), value, fid)
+        recordHardwareWriteOutcome(
+            resolveControlDomainForDeviceOrFeature(devType, deviceAlias, featureKeyOrHex),
+            rc
+        )
         return out.put("fid", fid).put("fidHex", "0x" + Integer.toHexString(fid))
             .put("ok", rc == 0).put("simulated", false).put("channel", channel).apply {
                 if (rc != 0) put("error", if (rc == -403) "车机拒绝写入权限(-403)" else "车机未接受写入请求($rc)")
@@ -197,6 +249,10 @@ class BydAutoController(
         val devType = resolver.resolveDeviceType(deviceAlias)
         val auto = runCatching { autoServiceProvider() }.getOrNull()
         val rc = resolver.invokeAutoSetIntArray(auto, devType, fids, values)
+        recordHardwareWriteOutcome(
+            resolveControlDomainForDeviceOrFeature(devType, deviceAlias, ""),
+            rc
+        )
         return JSONObject().put("device", deviceAlias).put("count", fids.size)
             .put("ok", rc == 0).put("simulated", false).put("channel", "auto").apply {
                 if (rc != 0) put("error", if (rc == -403) "车机拒绝数组写入权限(-403)" else "数组写入未成功($rc)")

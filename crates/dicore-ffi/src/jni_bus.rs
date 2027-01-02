@@ -48,31 +48,57 @@ pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeGetBydCapab
     let out = run_guarded_direct_json(|| {
         let priv_raw = read_jstring(&mut env, &privilege_core_json)?;
         let priv_val: Value = serde_json::from_str(&priv_raw).unwrap_or_else(|_| json!({}));
-        with_global_runtime(|rt| {
-            let snap = rt.sim_car.snapshot();
-            let byd_sdk = !rt.use_mock_source;
-            Ok(json!({
-                "bydSdk": byd_sdk,
-                "featureCount": rt.feature_index.len(),
-                "genericReadReady": !byd_sdk,
-                "genericWriteReady": !byd_sdk,
-                "controlRestricted": byd_sdk,
-                "controlChannel": if byd_sdk { "SDK" } else { "Sim" },
-                "channelStatus": snap.channel_status,
-                "privilegeCore": priv_val,
-                "available": [
-                    "speed", "soc", "acOn", "steeringAngleDeg", "lowBeam", "drlOn",
-                    "headlightLevel", "maintRemainKm", "maintRemainDays", "gear",
-                    "belt", "doorOpen", "windows", "wiperOn", "slope",
-                    "driverSeatHeat", "driverSeatVent", "socTarget", "tsrOn", "screenOn"
-                ],
-                "windows": snap.windows,
-                "tsrOn": snap.tsr_on,
-                "screenOn": snap.screen_on,
-            }))
-        })
+        with_global_runtime(|rt| Ok(build_byd_capabilities_in_runtime(rt, &priv_val)))
     });
     into_jstring(&env, &out)
+}
+
+pub(crate) fn build_byd_capabilities_in_runtime(rt: &DiCoreRuntime, priv_val: &Value) -> Value {
+    let snap = rt.sim_car.snapshot();
+    let byd_sdk = !rt.use_mock_source;
+    let uid2000_ready = priv_val
+        .get("uid2000Ready")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let has_any_read_channel = snap
+        .channel_status
+        .values()
+        .any(|st| st.trim() == "可读" || st.trim() == "无有效值");
+    let sdk_control_ready = !snap.control_restricted;
+    let generic_read_ready = !byd_sdk || uid2000_ready || sdk_control_ready || has_any_read_channel;
+    let generic_write_ready = !byd_sdk || uid2000_ready || sdk_control_ready;
+    let control_restricted = if byd_sdk {
+        snap.control_restricted && !uid2000_ready
+    } else {
+        false
+    };
+    let control_channel = if !byd_sdk {
+        "Sim"
+    } else if snap.control_restricted && uid2000_ready {
+        "LocalADB"
+    } else {
+        snap.control_channel.as_str()
+    };
+    json!({
+        "bydSdk": byd_sdk,
+        "featureCount": rt.feature_index.len(),
+        "genericReadReady": generic_read_ready,
+        "genericWriteReady": generic_write_ready,
+        "controlRestricted": control_restricted,
+        "controlChannel": control_channel,
+        "controlAccess": snap.control_access,
+        "channelStatus": snap.channel_status,
+        "privilegeCore": priv_val,
+        "available": [
+            "speed", "soc", "acOn", "steeringAngleDeg", "lowBeam", "drlOn",
+            "headlightLevel", "maintRemainKm", "maintRemainDays", "gear",
+            "belt", "doorOpen", "windows", "wiperOn", "slope",
+            "driverSeatHeat", "driverSeatVent", "socTarget", "tsrOn", "screenOn"
+        ],
+        "windows": snap.windows,
+        "tsrOn": snap.tsr_on,
+        "screenOn": snap.screen_on,
+    })
 }
 
 /// 批量注入真车反射扫描到的 `BYDAutoFeatureIds` 表（JSON 对象 `{"NAME": id}`）。

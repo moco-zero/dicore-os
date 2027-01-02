@@ -2,6 +2,7 @@ package cc.dicore.caros.hardware
 
 import android.app.ActivityManager
 import android.content.Context
+import android.location.LocationManager
 import android.net.wifi.WifiManager
 import android.provider.Settings
 import org.json.JSONArray
@@ -48,6 +49,8 @@ class BydAutoPoller(
     private var cachedMemUsedPct: Int? = null
     private var cachedWifiSsid: String? = null
     private var cachedBrightnessPct: Int? = null
+    private var cachedAltitudeM: Double? = null
+    private var cachedHeadingDeg: Double? = null
 
     /** 记录实际触发底层系统服务环境刷新的累计次数（供 L3 15s 节流单元测试精确断言）。 */
     internal var envBinderSampleCount: Int = 0
@@ -60,8 +63,13 @@ class BydAutoPoller(
     /**
      * 在后台工作线程对 `auto` 系统服务执行 14+ 分组零分配批量采样，产出供 `RustCoreBridge` 消费的 JSON 补丁。
      */
+    @JvmOverloads
     @Synchronized
-    fun pollBatchSignals(autoService: Any?, elapsedMs: Long): JSONObject {
+    fun pollBatchSignals(
+        autoService: Any?,
+        elapsedMs: Long,
+        writeDeniedDomains: Set<String> = emptySet()
+    ): JSONObject {
         if (cachedServiceInstance !== autoService) {
             cachedServiceInstance = autoService
             methodCache.clear()
@@ -132,10 +140,61 @@ class BydAutoPoller(
 
         collectHostEnvironmentFields(data, elapsedMs)
 
+        val (controlAccess, controlRestricted) = deriveRealControlAccess(
+            autoService = autoService,
+            status = status,
+            writeDeniedDomains = writeDeniedDomains
+        )
         val out = JSONObject()
         for ((k, v) in data) out.put(k, v)
+        out.put("controlChannel", "SDK")
+        out.put("controlRestricted", controlRestricted)
+        out.put("controlAccess", controlAccess)
         out.put("channelStatus", JSONObject(status as Map<*, *>))
         return out
+    }
+
+    /**
+     * 基于真实 `autoService` 存活态、分组读取授权状态与 [BydAutoController] `-403` 写拒绝记录派生四域车控权限（严禁无服务假阳）。
+     */
+    private fun deriveRealControlAccess(
+        autoService: Any?,
+        status: Map<String, String>,
+        writeDeniedDomains: Set<String>
+    ): Pair<JSONObject, Boolean> {
+        if (autoService == null) {
+            val allFalse = JSONObject()
+                .put("ac", false)
+                .put("setting", false)
+                .put("charging", false)
+                .put("vehicle", false)
+            return allFalse to true
+        }
+        fun isDomainWritable(domain: String, groups: List<String>): Boolean {
+            if (domain in writeDeniedDomains) return false
+            var hasPolledGroup = false
+            for (grp in groups) {
+                val st = status[grp]?.trim().orEmpty()
+                if (st == "未授权" || st == "无服务" || st == "无接口") {
+                    return false
+                }
+                if (st.isNotEmpty() && st != "无字段" && st != "等待读取" && st != "模拟车机") {
+                    hasPolledGroup = true
+                }
+            }
+            return hasPolledGroup
+        }
+        val ac = isDomainWritable("ac", listOf("climate"))
+        val setting = isDomainWritable("setting", listOf("seats", "headlight"))
+        val charging = isDomainWritable("charging", listOf("energy"))
+        val vehicle = isDomainWritable("vehicle", listOf("doors", "light", "drive"))
+        val restricted = !(ac || setting || charging || vehicle)
+        val accessObj = JSONObject()
+            .put("ac", ac)
+            .put("setting", setting)
+            .put("charging", charging)
+            .put("vehicle", vehicle)
+        return accessObj to restricted
     }
 
     private fun ensureCompiledPlan(): CompiledPollPlan {
@@ -321,10 +380,41 @@ class BydAutoPoller(
                 }
             }
             cachedBrightnessPct = sampledBrightness
+
+            // 只读复用 LocationManager.getLastKnownLocation 缓存提取海拔与航向（零权限弹窗、零新线程）
+            var sampledAltitudeM: Double? = null
+            var sampledHeadingDeg: Double? = null
+            runCatching {
+                val lm = appContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+                if (lm != null) {
+                    @Suppress("MissingPermission")
+                    val loc = runCatching { lm.getLastKnownLocation(LocationManager.GPS_PROVIDER) }.getOrNull()
+                        ?: runCatching { lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER) }.getOrNull()
+                        ?: runCatching { lm.getLastKnownLocation(LocationManager.PASSIVE_PROVIDER) }.getOrNull()
+                    if (loc != null) {
+                        if (loc.hasAltitude()) {
+                            val alt = loc.altitude
+                            if (alt.isFinite() && alt in -500.0..10_000.0) {
+                                sampledAltitudeM = round(alt * 2.0) / 2.0
+                            }
+                        }
+                        if (loc.hasBearing()) {
+                            val brg = loc.bearing.toDouble()
+                            if (brg.isFinite() && brg in 0.0..360.0) {
+                                sampledHeadingDeg = ((round(brg) % 360.0) + 360.0) % 360.0
+                            }
+                        }
+                    }
+                }
+            }
+            cachedAltitudeM = sampledAltitudeM
+            cachedHeadingDeg = sampledHeadingDeg
         }
 
         cachedMemUsedPct?.let { out["memUsedPct"] = it }
         cachedWifiSsid?.let { out["wifiSsid"] = it }
         cachedBrightnessPct?.let { out["brightnessPct"] = it }
+        cachedAltitudeM?.let { out["altitudeM"] = it }
+        cachedHeadingDeg?.let { out["headingDeg"] = it }
     }
 }

@@ -78,7 +78,13 @@ impl DiCoreRuntime {
             .get_kv("car.fuel_capacity", "48")
             .parse::<f64>()
             .unwrap_or(48.0);
+        let mut has_explicit_channel = false;
+        let mut has_explicit_access = false;
+        let mut has_explicit_restricted = false;
         if let Some(obj) = patch.as_object() {
+            has_explicit_channel = obj.contains_key("controlChannel");
+            has_explicit_access = obj.contains_key("controlAccess");
+            has_explicit_restricted = obj.contains_key("controlRestricted");
             for (k, v) in obj {
                 let _ = coerce_and_apply(self.sim_car.snapshot_mut(), k, v);
             }
@@ -86,6 +92,15 @@ impl DiCoreRuntime {
         let feat_count = self.feature_index.len();
         let snap = self.sim_car.snapshot_mut();
         snap.byd_sdk = true;
+        if !has_explicit_channel {
+            snap.control_channel = "SDK".to_string();
+        }
+        if !has_explicit_access {
+            snap.derive_real_control_access();
+        }
+        if !has_explicit_restricted {
+            snap.control_restricted = snap.control_access.is_all_restricted();
+        }
         snap.feature_count = feat_count;
         self.trip_meter
             .apply_to_real_snapshot(snap, now, ev_cap, fuel_cap);

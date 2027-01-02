@@ -149,7 +149,7 @@ class BydRawBridge(
             return snapJson
         }
         val autoSvc = runCatching { autoServiceProvider() }.getOrNull()
-        val patchObj = poller.pollBatchSignals(autoSvc, elapsedMs)
+        val patchObj = poller.pollBatchSignals(autoSvc, elapsedMs, controller.snapshotWriteDeniedDomains())
         val mergedJson = RustCoreBridge.applyRealSignalsPatch(patchObj.toString())
         syncParkedIdleState(patchObj, mergedJson)
         return mergedJson
@@ -170,7 +170,7 @@ class BydRawBridge(
             return mockDelta
         }
         val autoSvc = runCatching { autoServiceProvider() }.getOrNull()
-        val patchObj = poller.pollBatchSignals(autoSvc, elapsedMs)
+        val patchObj = poller.pollBatchSignals(autoSvc, elapsedMs, controller.snapshotWriteDeniedDomains())
         val delta = RustCoreBridge.applyRealSignalsPatchIfChanged(patchObj.toString(), force)
         syncParkedIdleState(patchObj, delta?.telemetryJson)
         return delta

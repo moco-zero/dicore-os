@@ -4,6 +4,80 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+/// 车辆四域写入控制权限快照（100% 对齐原版 `t.controlAccess.{ac, setting, charging, vehicle}` 契约）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ControlAccessSnapshot {
+    /// 空调与除霜域（`ac_power` / `ac_temp` / `ac_wind` / `mirror_heat` 等）写入权限。
+    pub ac: bool,
+    /// 车辆设置与座椅/大灯/保电目标/能量回馈域（`driver_seat_*` / `soc_target` / `regen_mode` 等）写入权限。
+    pub setting: bool,
+    /// 动力电池保电策略与外放电域（`soc_mode` / `vtol`）写入权限。
+    pub charging: bool,
+    /// 车身车窗/车灯/驾驶辅助域（`window_*` / `drl` / `hma` / `tsr`）写入权限。
+    pub vehicle: bool,
+}
+
+impl ControlAccessSnapshot {
+    /// 构造四域全授权快照（模拟车机默认态）。
+    pub const fn all_granted() -> Self {
+        Self {
+            ac: true,
+            setting: true,
+            charging: true,
+            vehicle: true,
+        }
+    }
+
+    /// 构造四域全受限快照（真车无 `auto` 服务或全组未授权时的安全零假阳初始态）。
+    pub const fn all_denied() -> Self {
+        Self {
+            ac: false,
+            setting: false,
+            charging: false,
+            vehicle: false,
+        }
+    }
+
+    /// 判断四域是否全部受限（对应 `controlRestricted = !(ac || setting || charging || vehicle)`）。
+    #[inline]
+    pub const fn is_all_restricted(&self) -> bool {
+        !(self.ac || self.setting || self.charging || self.vehicle)
+    }
+
+    /// 根据真车 `auto` 服务分组读取状态表派生四域车控权限（严禁在 `"无服务"` / `"未授权"` 下产生假阳）。
+    pub fn from_real_channels(channels: &BTreeMap<String, String>) -> Self {
+        Self {
+            ac: is_channel_domain_authorized(channels, &["climate"]),
+            setting: is_channel_domain_authorized(channels, &["seats", "headlight"]),
+            charging: is_channel_domain_authorized(channels, &["energy"]),
+            vehicle: is_channel_domain_authorized(channels, &["doors", "light", "drive"]),
+        }
+    }
+}
+
+impl Default for ControlAccessSnapshot {
+    fn default() -> Self {
+        Self::all_granted()
+    }
+}
+
+fn is_channel_domain_authorized(channels: &BTreeMap<String, String>, groups: &[&str]) -> bool {
+    let mut has_polled_group = false;
+    for &grp in groups {
+        if let Some(raw) = channels.get(grp) {
+            let st = raw.trim();
+            if matches!(st, "未授权" | "无服务" | "无接口") {
+                return false;
+            }
+            if !st.is_empty() && !matches!(st, "无字段" | "等待读取" | "模拟车机") {
+                has_polled_group = true;
+            }
+        }
+    }
+    has_polled_group
+}
+
 /// 面向前端 14 个内置插件（`CarOS.byd.telemetry()` 与 `car.telemetry` 事件）的标准全量车况快照。
 ///
 /// 所有字段名、数值类型与单位（如 `"2.15bar"` 胎压字符串、`"P"|"R"|"N"|"D"` 挡位）均与原版前端 1:1 严格对齐。
@@ -150,6 +224,12 @@ pub struct TelemetrySnapshot {
     pub screen_on: bool,
     /// 当前是否连接真实比亚迪硬件 SDK。
     pub byd_sdk: bool,
+    /// 当前车控写入通道标识（模拟态 `"Sim"`，真车硬件态 `"SDK"`，特权桥接 `"LocalADB"` / `"Shizuku"`）。
+    pub control_channel: String,
+    /// 当前车辆控制是否处于全受限只读态（`!(ac || setting || charging || vehicle)`）。
+    pub control_restricted: bool,
+    /// 四大车控能力域（`ac` / `setting` / `charging` / `vehicle`）实时可写权限快照。
+    pub control_access: ControlAccessSnapshot,
     /// 当前已注册的 `BYDAutoFeatureIds` 总数。
     pub feature_count: usize,
     /// 快照生成毫秒时间戳。
@@ -167,6 +247,12 @@ pub struct TelemetrySnapshot {
     /// 系统内存占用百分比（可选，`1..=99`）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mem_used_pct: Option<i32>,
+    /// 车辆海拔高度（米，可选，`0.5m` 量化，供 `core-top-bar` 显示）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub altitude_m: Option<f64>,
+    /// 车辆航向角（度，可选，`1.0°` 量化，`0.0..360.0`，供 `core-tyre-compass` 罗盘旋转）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub heading_deg: Option<f64>,
     /// 各车辆子系统采样通道状态表。
     pub channel_status: BTreeMap<String, String>,
 }
@@ -258,6 +344,9 @@ impl Default for TelemetrySnapshot {
             tsr_on: false,
             screen_on: true,
             byd_sdk: false,
+            control_channel: "Sim".to_string(),
+            control_restricted: false,
+            control_access: ControlAccessSnapshot::all_granted(),
             feature_count: 0,
             ts: 0,
             trip_id: "0".to_string(),
@@ -266,12 +355,39 @@ impl Default for TelemetrySnapshot {
             wifi_ssid: "未连接 WiFi".to_string(),
             brightness_pct: 50,
             mem_used_pct: None,
+            altitude_m: None,
+            heading_deg: None,
             channel_status,
         }
     }
 }
 
 impl TelemetrySnapshot {
+    /// 按硬件模式（模拟态 vs 真车反射态）初始化车控权限态与默认通道状态，确保真车冷启动未采样前零假阳。
+    pub fn configure_hardware_mode(&mut self, byd_sdk: bool) {
+        self.byd_sdk = byd_sdk;
+        if byd_sdk {
+            self.control_channel = "SDK".to_string();
+            self.control_access = ControlAccessSnapshot::all_denied();
+            self.control_restricted = true;
+            for val in self.channel_status.values_mut() {
+                if val == "模拟车机" {
+                    *val = "等待读取".to_string();
+                }
+            }
+        } else {
+            self.control_channel = "Sim".to_string();
+            self.control_access = ControlAccessSnapshot::all_granted();
+            self.control_restricted = false;
+        }
+    }
+
+    /// 根据当前真车 `channel_status` 派生 `control_access` 与 `control_restricted`。
+    pub fn derive_real_control_access(&mut self) {
+        self.control_access = ControlAccessSnapshot::from_real_channels(&self.channel_status);
+        self.control_restricted = self.control_access.is_all_restricted();
+    }
+
     /// 计算外设低频变更摘要签名（用于触发 `car.peripherals` 事件去重）。
     pub fn peripheral_signature(&self) -> String {
         format!(

@@ -49,4 +49,7 @@ interface HostEventEmitter {
 
     /** 重启桌面宿主进程。 */
     fun rebootHostApp()
+
+    /** 真车车控指令成功下发后的高频轮询唤醒钩子（默认空实现以保持既有单测替身 100% 兼容）。 */
+    fun onVehicleControlDispatched() {}
 }

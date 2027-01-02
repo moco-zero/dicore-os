@@ -826,3 +826,90 @@ fn test_l2_ffi_plugin_manage_for_entrypoints_enforce_gateway_and_block_builtin_h
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_l2_real_car_control_access_capabilities_and_env_altitude_heading() {
+    use crate::jni_bus::build_byd_capabilities_in_runtime;
+    use crate::runtime::{DiCoreRuntime, KernelInitOptions};
+
+    let mut rt = DiCoreRuntime::new();
+    // 1. 真车模式冷启动尚未收到 auto 服务采样前：必须保持零假阳（controlRestricted = true，四域全 false）
+    rt.init_with_options(KernelInitOptions {
+        use_mock_source: false,
+        ..KernelInitOptions::default()
+    });
+    let cold_caps = build_byd_capabilities_in_runtime(&rt, &json!({"uid2000Ready": false}));
+    assert_eq!(cold_caps.get("bydSdk"), Some(&json!(true)));
+    assert_eq!(cold_caps.get("controlRestricted"), Some(&json!(true)));
+    assert_eq!(cold_caps.get("genericReadReady"), Some(&json!(false)));
+    assert_eq!(cold_caps.get("genericWriteReady"), Some(&json!(false)));
+
+    // 2. 合并真车 auto 采样（空调/座椅/车身可读，energy 未授权，且附带海拔与航向）
+    rt.merge_real_signals_patch(&json!({
+        "speed": 0,
+        "gear": "P",
+        "altitudeM": 418.74,
+        "headingDeg": 182.4,
+        "channelStatus": {
+            "climate": "可读",
+            "seats": "可读",
+            "headlight": "无有效值",
+            "energy": "未授权",
+            "doors": "可读",
+            "light": "可读",
+            "drive": "可读"
+        }
+    }));
+    let snap = rt.sim_car.snapshot();
+    assert!(snap.byd_sdk);
+    assert_eq!(snap.control_channel, "SDK");
+    assert!(!snap.control_restricted);
+    assert!(snap.control_access.ac);
+    assert!(snap.control_access.setting);
+    assert!(!snap.control_access.charging);
+    assert!(snap.control_access.vehicle);
+    assert_eq!(snap.altitude_m, Some(418.5));
+    assert_eq!(snap.heading_deg, Some(182.0));
+
+    let active_caps = build_byd_capabilities_in_runtime(&rt, &json!({"uid2000Ready": false}));
+    assert_eq!(active_caps.get("controlRestricted"), Some(&json!(false)));
+    assert_eq!(active_caps.get("genericReadReady"), Some(&json!(true)));
+    assert_eq!(active_caps.get("genericWriteReady"), Some(&json!(true)));
+    assert_eq!(active_caps.get("controlChannel"), Some(&json!("SDK")));
+
+    // 3. 若 autoService == null 全组无服务，但 uid2000Ready == true 时，capabilities 回退 LocalADB 特权读写就绪
+    rt.merge_real_signals_patch(&json!({
+        "controlAccess": {"ac": false, "setting": false, "charging": false, "vehicle": false},
+        "channelStatus": {
+            "climate": "无服务",
+            "seats": "无服务",
+            "energy": "无服务",
+            "drive": "无服务"
+        }
+    }));
+    assert!(rt.sim_car.snapshot().control_restricted);
+    let restricted_no_adb = build_byd_capabilities_in_runtime(&rt, &json!({"uid2000Ready": false}));
+    assert_eq!(
+        restricted_no_adb.get("controlRestricted"),
+        Some(&json!(true))
+    );
+    assert_eq!(
+        restricted_no_adb.get("genericWriteReady"),
+        Some(&json!(false))
+    );
+
+    let restricted_with_adb =
+        build_byd_capabilities_in_runtime(&rt, &json!({"uid2000Ready": true}));
+    assert_eq!(
+        restricted_with_adb.get("controlRestricted"),
+        Some(&json!(false))
+    );
+    assert_eq!(
+        restricted_with_adb.get("genericWriteReady"),
+        Some(&json!(true))
+    );
+    assert_eq!(
+        restricted_with_adb.get("controlChannel"),
+        Some(&json!("LocalADB"))
+    );
+}

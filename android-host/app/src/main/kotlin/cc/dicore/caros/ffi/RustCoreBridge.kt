@@ -122,7 +122,7 @@ object RustCoreBridge {
     fun getBydCapabilities(privilegeCoreJson: String = "{}"): String = if (isNativeLoaded) {
         nativeGetBydCapabilities(privilegeCoreJson)
     } else {
-        """{"bydSdk":false,"featureCount":66,"genericReadReady":true,"genericWriteReady":true,"controlChannel":"Sim"}"""
+        JvmFallbackState.getBydCapabilitiesJson(privilegeCoreJson)
     }
 
     fun loadReflectedFids(fidsJson: String): String = if (isNativeLoaded) {

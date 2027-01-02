@@ -154,7 +154,10 @@ impl DiCoreRuntime {
                 self.bind_files_dir(PathBuf::from(trimmed));
             }
         }
-        self.sim_car.snapshot_mut().byd_sdk = !self.use_mock_source;
+        let real_car_mode = !self.use_mock_source;
+        self.sim_car
+            .snapshot_mut()
+            .configure_hardware_mode(real_car_mode);
         self.sim_car.snapshot_mut().feature_count = self.feature_index.len();
         self.sim_car.snapshot_mut().trip_id = boot_ms.to_string();
 

@@ -182,6 +182,13 @@ class BydRealAutoPollerAndControllerTest {
         // 第 1 次后台采样（t = 10s）
         val snap1 = JSONObject(rawBridge.sampleRealTelemetryOnWorker(elapsedMs = 10_000L))
         assertTrue(snap1.getBoolean("bydSdk"))
+        assertEquals("SDK", snap1.getString("controlChannel"))
+        assertFalse(snap1.getBoolean("controlRestricted"))
+        val ca1 = snap1.getJSONObject("controlAccess")
+        assertTrue(ca1.getBoolean("ac"))
+        assertTrue(ca1.getBoolean("setting"))
+        assertTrue(ca1.getBoolean("charging"))
+        assertTrue(ca1.getBoolean("vehicle"))
         assertEquals(82, snap1.getInt("speed"))
         assertEquals(74, snap1.getInt("soc"))
         assertEquals("D", snap1.getString("gear"))
@@ -370,6 +377,137 @@ class BydRealAutoPollerAndControllerTest {
                 assertTrue(JSONObject(bridge.bydActionFor(fullSysCtrlToken, sysAct, """{"enabled":true}""")).optBoolean("ok", false))
                 assertTrue(JSONObject(bridge.bydActionFor(voiceToken, sysAct, """{"enabled":true}""")).optBoolean("ok", false))
             }
+        } finally {
+            bridge.shutdown()
+        }
+    }
+
+    @Test
+    fun testP1Car1RealCarControlAccessNoServiceZeroFalsePositive403DemotionAltitudeHeadingAndWakeup() {
+        val context: Context = RuntimeEnvironment.getApplication()
+        val lm = context.getSystemService(Context.LOCATION_SERVICE) as android.location.LocationManager
+        val shadowLm = org.robolectric.Shadows.shadowOf(lm)
+        val gpsLoc = android.location.Location(android.location.LocationManager.GPS_PROVIDER).apply {
+            latitude = 34.2658
+            longitude = 108.9541
+            altitude = 415.74
+            bearing = 268.6f
+            time = System.currentTimeMillis()
+        }
+        shadowLm.setLastKnownLocation(android.location.LocationManager.GPS_PROVIDER, gpsLoc)
+
+        var currentAutoSvc: Any? = null
+        var acWriteCode = 0
+        val autoWithToggle403 = object {
+            @Suppress("unused")
+            fun getIntArray(@Suppress("UNUSED_PARAMETER") deviceType: Int, keys: IntArray): IntArray =
+                IntArray(keys.size) { idx ->
+                    when (keys[idx]) {
+                        FakeBydFeatureIds.AC_POWER_STATE -> 1
+                        FakeBydFeatureIds.AC_TEMP_MAIN -> 23
+                        FakeBydFeatureIds.SET_DRIVER_SEAT_VENTILATING_STATE -> 2
+                        FakeBydFeatureIds.SET_DR_SOC_TARGET -> 25
+                        FakeBydFeatureIds.CHARGING_SOC_SAVE_SWITCH -> 2
+                        FakeBydFeatureIds.GEARBOX_AUTO_MODE_TYPE -> 1
+                        else -> 0
+                    }
+                }
+
+            @Suppress("unused")
+            fun getFloatArray(@Suppress("UNUSED_PARAMETER") deviceType: Int, keys: IntArray): FloatArray =
+                FloatArray(keys.size) { idx ->
+                    when (keys[idx]) {
+                        FakeBydFeatureIds.SPEED_AUTO_SPEED -> 0.0f
+                        FakeBydFeatureIds.STATISTIC_ELEC_PERCENTAGE -> 80.0f
+                        else -> 0.0f
+                    }
+                }
+
+            @Suppress("unused")
+            fun setInt(@Suppress("UNUSED_PARAMETER") deviceType: Int, fid: Int, @Suppress("UNUSED_PARAMETER") value: Int): Int =
+                if (fid == FakeBydFeatureIds.AC_TEMP_MAIN_SET) acWriteCode else 0
+
+            @Suppress("unused")
+            fun setIntArray(@Suppress("UNUSED_PARAMETER") deviceType: Int, @Suppress("UNUSED_PARAMETER") fids: IntArray, @Suppress("UNUSED_PARAMETER") vals: IntArray): Int =
+                acWriteCode
+        }
+
+        val rawBridge = BydRawBridge(
+            appContext = context,
+            autoServiceProvider = { currentAutoSvc },
+            classResolver = { clsName ->
+                if (clsName == BydRawBridge.BYD_FEATURE_IDS_CLASS) FakeBydFeatureIds::class.java
+                else throw ClassNotFoundException(clsName)
+            }
+        )
+        assertEquals(BridgeOperatingMode.BYD_HARDWARE_REFLECTION, rawBridge.initialize())
+
+        // 1. autoService == null 全组“无服务”时严禁产生假阳：四域全 false，controlRestricted == true，但海拔航向只读缓存正常提取
+        val noSvcSnap = JSONObject(rawBridge.sampleRealTelemetryOnWorker(elapsedMs = 5_000L))
+        assertTrue(noSvcSnap.getBoolean("bydSdk"))
+        assertEquals("SDK", noSvcSnap.getString("controlChannel"))
+        assertTrue(noSvcSnap.getBoolean("controlRestricted"))
+        val noSvcCa = noSvcSnap.getJSONObject("controlAccess")
+        assertFalse(noSvcCa.getBoolean("ac"))
+        assertFalse(noSvcCa.getBoolean("setting"))
+        assertFalse(noSvcCa.getBoolean("charging"))
+        assertFalse(noSvcCa.getBoolean("vehicle"))
+        assertEquals(415.5, noSvcSnap.getDouble("altitudeM"), 0.001)
+        assertEquals(269.0, noSvcSnap.getDouble("headingDeg"), 0.001)
+
+        val restrictedCaps = JSONObject(cc.dicore.caros.ffi.RustCoreBridge.getBydCapabilities("""{"uid2000Ready":false}"""))
+        assertTrue(restrictedCaps.getBoolean("controlRestricted"))
+        assertFalse(restrictedCaps.getBoolean("genericWriteReady"))
+        val adbFallbackCaps = JSONObject(cc.dicore.caros.ffi.RustCoreBridge.getBydCapabilities("""{"uid2000Ready":true}"""))
+        assertFalse(adbFallbackCaps.getBoolean("controlRestricted"))
+        assertTrue(adbFallbackCaps.getBoolean("genericWriteReady"))
+        assertEquals("LocalADB", adbFallbackCaps.getString("controlChannel"))
+
+        // 2. autoService 恢复在线后四域正常放行，且执行车控写入触发 onVehicleControlDispatched 高频唤醒
+        currentAutoSvc = autoWithToggle403
+        val readySnap = JSONObject(rawBridge.sampleRealTelemetryOnWorker(elapsedMs = 6_000L))
+        assertFalse(readySnap.getBoolean("controlRestricted"))
+        assertTrue(readySnap.getJSONObject("controlAccess").getBoolean("ac"))
+
+        val wakeupCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val trackingEmitter = object : HostEventEmitter {
+            override fun dispatchEventToJs(type: String, payloadJson: String) {}
+            override fun showToast(message: String) {}
+            override fun updateMapHoleCss(leftCss: Float, topCss: Float, rightCss: Float, bottomCss: Float) {}
+            override fun updateMapPassThrough(enabled: Boolean) {}
+            override fun updateImmersiveNavHidden(hidden: Boolean) {}
+            override fun performSystemNav(action: String) {}
+            override fun openStudioWindow() {}
+            override fun syncStudioTheme(themeJson: String) {}
+            override fun rebootHostApp() {}
+            override fun onVehicleControlDispatched() {
+                wakeupCount.incrementAndGet()
+            }
+        }
+        val bridge = CarOSNativeBridge(context, rawBridge, { null }, trackingEmitter)
+        try {
+            val navToken = bridge.issueHostPluginContext("core-virtual-navbar")
+            val okAc = JSONObject(bridge.bydActionFor(navToken, "ac_temp", """{"value":24}"""))
+            assertTrue(okAc.getBoolean("ok"))
+            assertEquals(1, wakeupCount.get())
+
+            val okWrite = JSONObject(bridge.bydWriteFor(navToken, "setting", "SET_DR_SOC_TARGET_SET", 30))
+            assertTrue(okWrite.getBoolean("ok"))
+            assertEquals(2, wakeupCount.get())
+
+            // 3. 当硬件对空调域返回 -403 写拒绝时，后续采样立即将 controlAccess.ac 降级为 false（其余三域仍保持 true）
+            acWriteCode = -403
+            val deniedAc = JSONObject(bridge.bydActionFor(navToken, "ac_temp", """{"value":20}"""))
+            assertFalse(deniedAc.getBoolean("ok"))
+            assertEquals("失败写不得误触发成功唤醒计数", 2, wakeupCount.get())
+
+            val after403Snap = JSONObject(rawBridge.sampleRealTelemetryOnWorker(elapsedMs = 7_000L))
+            val ca403 = after403Snap.getJSONObject("controlAccess")
+            assertFalse("触发 -403 的空调域必须立即降级为只读", ca403.getBoolean("ac"))
+            assertTrue(ca403.getBoolean("setting"))
+            assertTrue(ca403.getBoolean("charging"))
+            assertTrue(ca403.getBoolean("vehicle"))
+            assertFalse(after403Snap.getBoolean("controlRestricted"))
         } finally {
             bridge.shutdown()
         }

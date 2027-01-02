@@ -157,9 +157,17 @@ class RealCarPollCadenceControllerTest {
             }
             assertEquals(1500L, activity.currentTelemetryPollIntervalMs)
 
-            // 场景 B：宿主触发 onResume 唤醒 -> 立即从 1500ms 切回 500ms 高频采样
+            // 场景 B：宿主触发 onResume 唤醒或真车车控指令下发唤醒 -> 立即从 1500ms 切回 500ms 高频采样
             activity.restoreFastRealCarPollingOnWakeup()
             assertFalse(activity.realCarPollCadence.isBackedOff)
+            assertEquals(500L, activity.currentTelemetryPollIntervalMs)
+
+            repeat(6) {
+                activity.executeSingleTelemetryPollTick()
+            }
+            assertEquals(1500L, activity.currentTelemetryPollIntervalMs)
+            activity.onVehicleControlDispatched()
+            assertFalse("真车车控指令下发必须立即解除 1500ms 驻车退避恢复 500ms 高频采样", activity.realCarPollCadence.isBackedOff)
             assertEquals(500L, activity.currentTelemetryPollIntervalMs)
 
             // 再次连续 6 拍 P 挡静止无增量 -> 进入 1500ms 退避，随后执行 onStop -> onStart 生命周期唤醒 -> 切回 500ms
@@ -219,6 +227,18 @@ class RealCarPollCadenceControllerTest {
             assertTrue(
                 "1500ms 退避窗口 1.1s 内 Binder 反射轮询不得超过 1 次，实际=$pollsDuringBackoffWindow",
                 pollsDuringBackoffWindow <= 1
+            )
+
+            // P 挡 1500ms 退避期间下发真车车控：必须立即恢复 500ms 并在 ~220ms 窗口内触发延迟增量采样（无需苦等 1.5s）
+            val countBeforeControl = autoSvc.gearBatchPolls.get()
+            autoSvc.acTempMain = 26
+            activity.onVehicleControlDispatched()
+            assertEquals(500L, activity.currentTelemetryPollIntervalMs)
+            Thread.sleep(360L)
+            val pollsWithin360ms = autoSvc.gearBatchPolls.get() - countBeforeControl
+            assertTrue(
+                "驻车退避态下发车控后 360ms 内必须完成唤醒与 220ms 延迟补采样，实际采样次数=$pollsWithin360ms",
+                pollsWithin360ms >= 2
             )
         } finally {
             controller.stop().destroy()

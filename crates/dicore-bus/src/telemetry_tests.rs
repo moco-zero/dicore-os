@@ -49,7 +49,13 @@ fn test_l1_telemetry_snapshot_45_plus_fields_contract_exact() {
     assert_eq!(obj.get("windows"), Some(&json!([0, 0, 0, 0])));
     assert_eq!(obj.get("doorFL"), Some(&json!(false)));
     assert_eq!(obj.get("belt"), Some(&json!(true)));
-    assert!(obj.len() >= 55, "标准遥测字段数必须完整覆盖 45+ 项契约");
+    assert_eq!(obj.get("controlChannel"), Some(&json!("Sim")));
+    assert_eq!(obj.get("controlRestricted"), Some(&json!(false)));
+    assert_eq!(
+        obj.get("controlAccess"),
+        Some(&json!({"ac": true, "setting": true, "charging": true, "vehicle": true}))
+    );
+    assert!(obj.len() >= 58, "标准遥测字段数必须完整覆盖 45+ 项契约");
 }
 
 #[test]
@@ -67,12 +73,16 @@ fn test_l1_sim_car_coerce_and_atomic_persistence() {
             "tyreFL": "2.40bar",
             "headlightLevel": 2.3,
             "steeringAngleDeg": -135.64,
+            "altitudeM": 398.26,
+            "headingDeg": 359.7,
+            "controlChannel": "SDK",
+            "controlAccess": {"ac": true, "setting": false, "charging": true, "vehicle": true},
             "invalidSpeed": 999,
             "tyreFR": "9.99bar",
             "acTemp": 99
         }))
         .expect("补丁写入应成功");
-    assert_eq!(updated, 6);
+    assert_eq!(updated, 10);
     assert_eq!(sim.snapshot().speed, 68);
     assert_eq!(sim.snapshot().gear, "D");
     assert_eq!(sim.snapshot().tyre_fl, "2.40bar");
@@ -80,6 +90,11 @@ fn test_l1_sim_car_coerce_and_atomic_persistence() {
     assert_eq!(sim.snapshot().ac_temp, 24); // 非法 99℃ 被拒绝
     assert!((sim.snapshot().headlight_level - 2.5).abs() < 1e-6);
     assert!((sim.snapshot().steering_angle_deg - (-135.6)).abs() < 1e-6);
+    assert_eq!(sim.snapshot().altitude_m, Some(398.5));
+    assert_eq!(sim.snapshot().heading_deg, Some(0.0));
+    assert_eq!(sim.snapshot().control_channel, "SDK");
+    assert!(sim.snapshot().control_access.ac && !sim.snapshot().control_access.setting);
+    assert!(!sim.snapshot().control_restricted);
 
     // 重新从磁盘加载验证原子持久化无损恢复
     let reloaded = SimCar::load_or_default(&path);

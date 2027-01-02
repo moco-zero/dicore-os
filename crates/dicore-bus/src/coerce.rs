@@ -182,9 +182,49 @@ pub fn coerce_and_apply(snap: &mut TelemetrySnapshot, key: &str, raw: &Value) ->
         "memUsedPct" => parse_int_in(raw, 1, 99)
             .map(|v| snap.mem_used_pct = Some(v))
             .is_some(),
+        "altitudeM" => parse_float_in(raw, -500.0, 10_000.0)
+            .map(|v| snap.altitude_m = Some(round_n(v, 2.0)))
+            .is_some(),
+        "headingDeg" => parse_float_in(raw, 0.0, 360.0)
+            .map(|v| snap.heading_deg = Some(v.round().rem_euclid(360.0)))
+            .is_some(),
+        "controlChannel" => parse_enum_str(raw, &["Sim", "SDK", "Shizuku", "LocalADB"])
+            .map(|s| snap.control_channel = s)
+            .is_some(),
+        "controlRestricted" => parse_bool(raw)
+            .map(|v| snap.control_restricted = v)
+            .is_some(),
+        "controlAccess" => apply_control_access(snap, raw),
         "channelStatus" => apply_channel_status(snap, raw),
         _ => false,
     }
+}
+
+fn apply_control_access(snap: &mut TelemetrySnapshot, raw: &Value) -> bool {
+    let Some(obj) = raw.as_object() else {
+        return false;
+    };
+    let mut updated = false;
+    if let Some(v) = obj.get("ac").and_then(parse_bool) {
+        snap.control_access.ac = v;
+        updated = true;
+    }
+    if let Some(v) = obj.get("setting").and_then(parse_bool) {
+        snap.control_access.setting = v;
+        updated = true;
+    }
+    if let Some(v) = obj.get("charging").and_then(parse_bool) {
+        snap.control_access.charging = v;
+        updated = true;
+    }
+    if let Some(v) = obj.get("vehicle").and_then(parse_bool) {
+        snap.control_access.vehicle = v;
+        updated = true;
+    }
+    if updated {
+        snap.control_restricted = snap.control_access.is_all_restricted();
+    }
+    updated
 }
 
 fn apply_channel_status(snap: &mut TelemetrySnapshot, raw: &Value) -> bool {

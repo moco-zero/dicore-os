@@ -115,3 +115,76 @@ fn test_telemetry_semantic_fingerprint_parked_idle_short_circuit_and_wakeup() {
     );
     assert!(reparked_t1.semantically_eq(&reparked_t2));
 }
+
+#[test]
+fn test_real_car_control_access_derivation_and_env_fingerprint() {
+    let mut snap = TelemetrySnapshot::default();
+    assert_eq!(snap.control_channel, "Sim");
+    assert!(!snap.control_restricted);
+    assert!(
+        snap.control_access.ac
+            && snap.control_access.setting
+            && snap.control_access.charging
+            && snap.control_access.vehicle
+    );
+
+    // 切入真车冷启动未采样态：必须零假阳，四域全 false 且 control_restricted = true
+    snap.configure_hardware_mode(true);
+    assert_eq!(snap.control_channel, "SDK");
+    assert!(snap.control_restricted);
+    assert!(snap.control_access.is_all_restricted());
+
+    // 模拟 autoService == null 全组“无服务”：严禁产生假阳
+    for grp in [
+        "climate",
+        "seats",
+        "headlight",
+        "energy",
+        "doors",
+        "light",
+        "drive",
+    ] {
+        snap.channel_status
+            .insert(grp.to_string(), "无服务".to_string());
+    }
+    snap.derive_real_control_access();
+    assert!(snap.control_restricted);
+    assert!(!snap.control_access.ac && !snap.control_access.setting);
+
+    // 模拟宋PLUS DM-i 真车部分分组可读、energy 未授权
+    snap.channel_status
+        .insert("climate".to_string(), "可读".to_string());
+    snap.channel_status
+        .insert("seats".to_string(), "可读".to_string());
+    snap.channel_status
+        .insert("headlight".to_string(), "无有效值".to_string());
+    snap.channel_status
+        .insert("energy".to_string(), "未授权".to_string());
+    snap.channel_status
+        .insert("doors".to_string(), "可读".to_string());
+    snap.channel_status
+        .insert("light".to_string(), "可读".to_string());
+    snap.channel_status
+        .insert("drive".to_string(), "可读".to_string());
+    snap.derive_real_control_access();
+    assert!(snap.control_access.ac);
+    assert!(snap.control_access.setting);
+    assert!(!snap.control_access.charging);
+    assert!(snap.control_access.vehicle);
+    assert!(!snap.control_restricted);
+
+    // 海拔与航向变更必须触发语义指纹更新，且 None 时省略 JSON 字段
+    let fp_before = snap.semantic_fingerprint();
+    let json_without_env = serde_json::to_string(&snap).unwrap_or_default();
+    assert!(!json_without_env.contains("altitudeM"));
+    assert!(!json_without_env.contains("headingDeg"));
+
+    let mut with_env = snap.clone();
+    with_env.altitude_m = Some(412.5);
+    with_env.heading_deg = Some(278.0);
+    assert_ne!(fp_before, with_env.semantic_fingerprint());
+    assert!(!snap.semantically_eq(&with_env));
+    let json_with_env = serde_json::to_string(&with_env).unwrap_or_default();
+    assert!(json_with_env.contains("\"altitudeM\":412.5"));
+    assert!(json_with_env.contains("\"headingDeg\":278.0"));
+}
