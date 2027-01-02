@@ -387,10 +387,18 @@ fn test_l1_plugin_manager_blocks_reserved_dashboard_subjects_and_core_prefix_squ
     let mut mgr = PluginManager::new(&dir);
 
     // 0. sanitize_plugin_id 根入口直接硬拦截 `__dashboard__` 及一切 `__*` 保留系统主体命名空间
-    for reserved_id in ["__dashboard__", " __dashboard__ ", "__studio__", "__host_root"] {
+    for reserved_id in [
+        "__dashboard__",
+        " __dashboard__ ",
+        "__studio__",
+        "__host_root",
+    ] {
         let err = crate::manifest::sanitize_plugin_id(reserved_id)
             .expect_err("sanitize_plugin_id 必须硬拒绝保留系统主体标识");
-        assert!(matches!(err, dicore_protocol::DiCoreError::PermissionDenied { .. }));
+        assert!(matches!(
+            err,
+            dicore_protocol::DiCoreError::PermissionDenied { .. }
+        ));
     }
 
     // 1. create_plugin 硬拦截 `__dashboard__`、`__*` 保留主体与任意大小写 `core-*` 核心前缀抢注

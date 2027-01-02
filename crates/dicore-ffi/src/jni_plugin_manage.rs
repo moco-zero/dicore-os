@@ -27,7 +27,10 @@ pub(crate) fn ensure_plugin_manage_granted(rt: &mut DiCoreRuntime, caller: &str)
     {
         None
     } else {
-        Some(rt.gateway.denied_json(trimmed, CapabilityDomain::PluginManage))
+        Some(
+            rt.gateway
+                .denied_json(trimmed, CapabilityDomain::PluginManage),
+        )
     }
 }
 

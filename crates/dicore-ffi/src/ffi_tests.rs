@@ -644,7 +644,13 @@ fn test_l2_ffi_plugin_manage_for_entrypoints_enforce_gateway_and_block_builtin_h
     );
 
     // 1. 空主体、`__dashboard__`、无 plugin.manage 的内置插件（core-music-card）及第三方插件，调用全部 6 个 *For 入口均必须被网关拒绝
-    for unpriv_caller in ["", "   ", "__dashboard__", "core-music-card", "thirdparty-card"] {
+    for unpriv_caller in [
+        "",
+        "   ",
+        "__dashboard__",
+        "core-music-card",
+        "thirdparty-card",
+    ] {
         let w = plugin_write_for_in_runtime(
             &mut rt,
             unpriv_caller,
@@ -708,22 +714,17 @@ fn test_l2_ffi_plugin_manage_for_entrypoints_enforce_gateway_and_block_builtin_h
     .expect("core-settings-studio 创建第三方插件应成功");
     assert_eq!(created.get("ok"), Some(&json!(true)));
 
-    let toggled = plugin_set_enabled_for_in_runtime(
-        &mut rt,
-        "core-settings-studio",
-        "managed-card",
-        false,
-    )
-    .expect("core-settings-studio 切换启用态应成功");
+    let toggled =
+        plugin_set_enabled_for_in_runtime(&mut rt, "core-settings-studio", "managed-card", false)
+            .expect("core-settings-studio 切换启用态应成功");
     assert_eq!(toggled.get("ok"), Some(&json!(true)));
 
     assert!(rt
         .gateway
         .set_override("core-settings-studio", "plugin.manage", "deny", true, &[])
         .is_ok());
-    let revoked_del =
-        plugin_delete_for_in_runtime(&mut rt, "core-settings-studio", "managed-card")
-            .expect("吊销 plugin.manage 后删除应被拒绝");
+    let revoked_del = plugin_delete_for_in_runtime(&mut rt, "core-settings-studio", "managed-card")
+        .expect("吊销 plugin.manage 后删除应被拒绝");
     assert_eq!(revoked_del.get("denied"), Some(&json!(true)));
 
     let _ = fs::remove_dir_all(&dir);
