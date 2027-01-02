@@ -172,6 +172,13 @@
             </intent-filter>
         </service>
 
+        <!-- 手机局域网快传 APK 安全安装只读 ContentProvider（免 Android 7.0+ FileUriExposedException） -->
+        <provider
+            android:name=".lan.ApkInstallFileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
     </application>
 
 </manifest>

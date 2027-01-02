@@ -1,6 +1,11 @@
 package cc.dicore.caros.lan
 
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.StrictMode
+import android.provider.OpenableColumns
+import android.provider.Settings
 import cc.dicore.caros.bridge.CarOSNativeBridge
 import cc.dicore.caros.bridge.HostEventEmitter
 import cc.dicore.caros.ffi.RustCoreBridge
@@ -9,18 +14,24 @@ import cc.dicore.caros.hardware.CabinLinkageCoordinator
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.zip.ZipEntry
@@ -306,6 +317,144 @@ class CabinLinkageAndLanCompanionTest {
         } finally {
             bridge.shutdown()
         }
+    }
+
+    @Test
+    fun testP1Lan1ApkInstallFileProviderPathTraversalGuardAnd5GCellularNicExclusion() {
+        val app = RuntimeEnvironment.getApplication()
+        val context: Context = app
+        val shadowApp = Shadows.shadowOf(app)
+        while (shadowApp.nextStartedActivity != null) { /* 清空历史启动队列 */ }
+        val emitter = CapturingEmitter()
+
+        // 1. 注册 ApkInstallFileProvider，验证合法 APK 读取、元数据查询与路径穿越拦截
+        Robolectric.setupContentProvider(ApkInstallFileProvider::class.java, ApkInstallFileProvider.authorityFor(context))
+        val downloadDir = ApkInstallFileProvider.resolvePreferredApkDownloadDir(context)
+        downloadDir.mkdirs()
+        val apkBytes = "PK\u0003\u0004fake-amap-coexist-apk".toByteArray(Charsets.UTF_8)
+        val validApk = File(downloadDir, "amap_v81_coexist.apk").apply {
+            writeBytes(apkBytes)
+        }
+        // 在受控目录外放一份敏感文件，验证 ../ 与编码绕过均无法越界读取
+        val secretOutside = File(context.filesDir, "kv_store.json").apply {
+            writeText("""{"secret":"must_never_leak"}""", Charsets.UTF_8)
+        }
+        assertTrue(secretOutside.isFile)
+        val nonApkInside = File(downloadDir, "notes.txt").apply {
+            writeText("not-an-apk", Charsets.UTF_8)
+        }
+
+        val validUri = ApkInstallFileProvider.buildUriForApkFile(context, validApk)
+        assertEquals("content://${context.packageName}.fileprovider/apk/amap_v81_coexist.apk", validUri.toString())
+        assertEquals(ApkInstallFileProvider.APK_MIME_TYPE, context.contentResolver.getType(validUri))
+
+        context.contentResolver.query(validUri, null, null, null, null).use { cursor ->
+            assertNotNull(cursor)
+            assertTrue(cursor!!.moveToFirst())
+            val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+            assertEquals("amap_v81_coexist.apk", cursor.getString(nameIdx))
+            assertEquals(apkBytes.size.toLong(), cursor.getLong(sizeIdx))
+        }
+        context.contentResolver.openFileDescriptor(validUri, "r").use { pfd ->
+            assertNotNull(pfd)
+            val readBack = FileInputStream(pfd!!.fileDescriptor).readBytes()
+            assertArrayEquals(apkBytes, readBack)
+        }
+
+        // 验证写模式、../ 路径穿越、URL 编码 %2e%2e 穿越与非 .apk 后缀一律抛出 SecurityException
+        val maliciousUris = listOf(
+            Uri.parse("content://${context.packageName}.fileprovider/apk/..%2Fkv_store.json"),
+            Uri.parse("content://${context.packageName}.fileprovider/apk/..%2F..%2Fkv_store.json"),
+            Uri.parse("content://${context.packageName}.fileprovider/apk/../kv_store.json"),
+            Uri.parse("content://${context.packageName}.fileprovider/apk/${nonApkInside.name}")
+        )
+        for (badUri in maliciousUris) {
+            try {
+                context.contentResolver.openFileDescriptor(badUri, "r")?.close()
+                fail("路径穿越或非 .apk URI 必须被硬拒绝: $badUri")
+            } catch (_: SecurityException) {
+                // 符合预期
+            }
+        }
+        try {
+            context.contentResolver.openFileDescriptor(validUri, "w")?.close()
+            fail("写模式打开 APK 必须抛出 SecurityException")
+        } catch (_: SecurityException) {
+            // 符合预期
+        }
+
+        // 2. 开启 StrictMode.detectFileUriExposure 验证 launchSystemPackageInstaller 零 FileUriExposedException
+        val oldVmPolicy = StrictMode.getVmPolicy()
+        StrictMode.setVmPolicy(
+            StrictMode.VmPolicy.Builder()
+                .detectFileUriExposure()
+                .penaltyDeath()
+                .build()
+        )
+        try {
+            val server = LanCompanionServer(
+                context = context,
+                emitter = emitter,
+                bindHostOverrideForTest = "127.0.0.1"
+            )
+            // 2a. 未授予「允许安装未知应用」权限时：引导跳转 ACTION_MANAGE_UNKNOWN_APP_SOURCES
+            server.canRequestPackageInstallsChecker = { false }
+            assertFalse(server.launchSystemPackageInstaller(context, validApk))
+            val manageIntent = shadowApp.nextStartedActivity
+            assertNotNull(manageIntent)
+            assertEquals(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, manageIntent.action)
+            assertEquals("package:${context.packageName}", manageIntent.dataString)
+
+            // 2b. 已授予权限时：必须使用 content:// FileProvider URI + FLAG_GRANT_READ_URI_PERMISSION 拉起系统安装器
+            server.canRequestPackageInstallsChecker = { true }
+            assertTrue(server.launchSystemPackageInstaller(context, validApk))
+            val installIntent = shadowApp.nextStartedActivity
+            assertNotNull(installIntent)
+            assertEquals(Intent.ACTION_VIEW, installIntent.action)
+            assertEquals(validUri, installIntent.data)
+            assertEquals(ApkInstallFileProvider.APK_MIME_TYPE, installIntent.type)
+            assertTrue((installIntent.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION) != 0)
+            assertTrue((installIntent.flags and Intent.FLAG_ACTIVITY_NEW_TASK) != 0)
+        } finally {
+            StrictMode.setVmPolicy(oldVmPolicy)
+        }
+
+        // 3. 验证宋PLUS DM-i 高通 5G 蜂窝专网卡 rmnet_data0 (10.x) 防抢占与 ap0 > wlan0 局域网优选评分
+        val candidatesHotspotAnd5G = listOf(
+            LanCompanionServer.LanNicCandidate("rmnet_data0", "10.118.42.9"),
+            LanCompanionServer.LanNicCandidate("r_rmnet_data1", "10.220.1.8"),
+            LanCompanionServer.LanNicCandidate("ccmni0", "10.45.9.3"),
+            LanCompanionServer.LanNicCandidate("tun0", "192.168.250.2"),
+            LanCompanionServer.LanNicCandidate("wlan0", "192.168.1.108"),
+            LanCompanionServer.LanNicCandidate("ap0", "192.168.43.1")
+        )
+        assertEquals(
+            "开启车载热点时 ap0 必须优于 wlan0 并彻底排除排在前面的 rmnet_data0",
+            "192.168.43.1",
+            LanCompanionServer.selectPreferredLanIpv4(candidatesHotspotAnd5G)
+        )
+
+        val candidatesIphoneHotspotAnd5G = listOf(
+            LanCompanionServer.LanNicCandidate("rmnet_data0", "10.118.42.9"),
+            LanCompanionServer.LanNicCandidate("v4-rmnet_data0", "192.0.0.4"),
+            LanCompanionServer.LanNicCandidate("wlan0", "172.20.10.5")
+        )
+        assertEquals(
+            "车机连接手机 iPhone 热点 (172.20.10.x) 时必须排除 rmnet_data0 选中 wlan0",
+            "172.20.10.5",
+            LanCompanionServer.selectPreferredLanIpv4(candidatesIphoneHotspotAnd5G)
+        )
+
+        val onlyCellularAndLoopback = listOf(
+            LanCompanionServer.LanNicCandidate("lo", "127.0.0.1", isLoopback = true),
+            LanCompanionServer.LanNicCandidate("rmnet_data0", "10.118.42.9"),
+            LanCompanionServer.LanNicCandidate("tun0", "10.8.0.2")
+        )
+        assertNull(
+            "仅存在 5G 蜂窝专网与 VPN 隧道时必须返回 null 提示车主连接局域网热点，绝不生成死链二维码",
+            LanCompanionServer.selectPreferredLanIpv4(onlyCellularAndLoopback)
+        )
     }
 
     private fun buildValidPluginZipBytes(pluginId: String): ByteArray {

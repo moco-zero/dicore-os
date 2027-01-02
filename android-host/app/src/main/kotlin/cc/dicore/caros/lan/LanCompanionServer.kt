@@ -4,9 +4,11 @@ import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.Settings
 import cc.dicore.caros.MainActivity
 import cc.dicore.caros.bridge.HostEventEmitter
 import cc.dicore.caros.bridge.PluginAssetUnpacker
@@ -49,6 +51,18 @@ class LanCompanionServer(
     private val apkConfirmHookForTest: ((apkFile: File) -> Unit)? = null
 ) {
 
+    /**
+     * 车机网卡候选快照（抽离纯数据模型以便针对高通 5G `rmnet_data*` / `ccmni*` 与 `ap0` / `wlan0` 多网卡环境做确定性评分单测）。
+     */
+    data class LanNicCandidate(
+        val ifaceName: String,
+        val ipv4: String,
+        val isUp: Boolean = true,
+        val isLoopback: Boolean = false,
+        val isVirtual: Boolean = false,
+        val isPointToPoint: Boolean = false
+    )
+
     companion object {
         /** 默认 10 分钟无活跃请求自动关闭服务。 */
         const val DEFAULT_IDLE_TIMEOUT_MS = 10L * 60L * 1_000L
@@ -61,6 +75,26 @@ class LanCompanionServer(
 
         /** 车机应用 `.apk` 流式上传最大允许字节数（250 MB）。 */
         const val MAX_APK_UPLOAD_BYTES = 250L * 1024L * 1024L
+
+        private val EXCLUDED_CELLULAR_OR_TUNNEL_PREFIXES = arrayOf(
+            "rmnet",
+            "r_rmnet",
+            "ccmni",
+            "wwan",
+            "pdp",
+            "tun",
+            "tap",
+            "ppp",
+            "clat",
+            "v4-rmnet",
+            "v4-ccmni",
+            "v4-wwan",
+            "dummy",
+            "sit",
+            "ip6tnl",
+            "epdg",
+            "ims"
+        )
 
         private val SAFE_BACKUP_CONFIG_KEYS = setOf(
             "chat_model",
@@ -81,6 +115,111 @@ class LanCompanionServer(
             "theme_mode",
             "phone_persona"
         )
+
+        /**
+         * 判断指定网卡名称是否属于高通/联发科 5G 蜂窝数据专网、VPN 隧道或虚拟回环接口（必须硬排除，防止 `10.x.x.x` 车联网专网抢占二维码 IP）。
+         */
+        fun isExcludedCellularOrTunnelInterface(rawIfaceName: String): Boolean {
+            val low = rawIfaceName.trim().lowercase(Locale.ROOT)
+            if (low.isEmpty() || low == "lo") return true
+            return EXCLUDED_CELLULAR_OR_TUNNEL_PREFIXES.any { prefix -> low.startsWith(prefix) }
+        }
+
+        /**
+         * 从多网卡候选集中优选最适合手机同热点/同局域网扫码直连的 IPv4 地址：
+         * 1. 硬排除 `rmnet*`、`ccmni*`、`wwan*`、`pdp*`、`tun*`、`ppp*`、`clat*`、`dummy*`、`lo` 等蜂窝/隧道/回环接口；
+         * 2. 接口优先级：车载热点接口（`ap*`/`softap*`/`wlan1`/`swlan*`） > Wi-Fi/以太网（`wlan0`/`wlan*`/`eth*`） > 其他非蜂窝局域网接口；
+         * 3. 网段优先级：`192.168.*` > `172.16-31.*` > `10.*`（非私网、链路本地 `169.254.*` 与回环 `127.*` 一律排除）。
+         */
+        fun selectPreferredLanIpv4(candidates: Iterable<LanNicCandidate>): String? {
+            var bestIp: String? = null
+            var bestScore = Int.MIN_VALUE
+            for (cand in candidates) {
+                if (!cand.isUp || cand.isLoopback || cand.isPointToPoint) continue
+                if (isExcludedCellularOrTunnelInterface(cand.ifaceName)) continue
+                val cleanIp = cand.ipv4.trim()
+                val subnetScore = parsePrivateLanSubnetScore(cleanIp)
+                if (subnetScore < 0) continue
+                val ifaceScore = scoreLanInterfaceTier(cand.ifaceName)
+                val virtualBonus = if (!cand.isVirtual) 5 else 0
+                val totalScore = ifaceScore + subnetScore + virtualBonus
+                if (totalScore > bestScore) {
+                    bestScore = totalScore
+                    bestIp = cleanIp
+                }
+            }
+            return bestIp
+        }
+
+        /** 枚举本机真实活跃网卡并按 5G 防抢占评分选出最优局域网 IPv4。 */
+        fun resolveBestLanIpv4OrNull(): String? {
+            return try {
+                val nics = NetworkInterface.getNetworkInterfaces() ?: return null
+                val candidates = ArrayList<LanNicCandidate>(8)
+                while (nics.hasMoreElements()) {
+                    val ni = nics.nextElement() ?: continue
+                    val ifaceName = ni.name.orEmpty()
+                    val up = runCatching { ni.isUp }.getOrDefault(false)
+                    val lo = runCatching { ni.isLoopback }.getOrDefault(false)
+                    val p2p = runCatching { ni.isPointToPoint }.getOrDefault(false)
+                    val virt = runCatching { ni.isVirtual }.getOrDefault(false)
+                    if (!up || lo || p2p) continue
+                    val addrs = ni.inetAddresses
+                    while (addrs.hasMoreElements()) {
+                        val addr = addrs.nextElement()
+                        if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                            val ip = addr.hostAddress?.trim().orEmpty()
+                            if (ip.isNotEmpty()) {
+                                candidates.add(
+                                    LanNicCandidate(
+                                        ifaceName = ifaceName,
+                                        ipv4 = ip,
+                                        isUp = up,
+                                        isLoopback = lo,
+                                        isVirtual = virt,
+                                        isPointToPoint = p2p
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+                selectPreferredLanIpv4(candidates)
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        private fun scoreLanInterfaceTier(rawIfaceName: String): Int {
+            val low = rawIfaceName.trim().lowercase(Locale.ROOT)
+            return when {
+                low.startsWith("ap") ||
+                    low.startsWith("softap") ||
+                    low == "wlan1" ||
+                    low.startsWith("swlan") ||
+                    low.startsWith("wifi_ap") -> 300
+                low == "wlan0" ||
+                    low.startsWith("wlan") ||
+                    low.startsWith("eth") -> 200
+                else -> 100
+            }
+        }
+
+        private fun parsePrivateLanSubnetScore(ipv4: String): Int {
+            val parts = ipv4.split('.')
+            if (parts.size != 4) return -1
+            val o0 = parts[0].toIntOrNull() ?: return -1
+            val o1 = parts[1].toIntOrNull() ?: return -1
+            val o2 = parts[2].toIntOrNull() ?: return -1
+            val o3 = parts[3].toIntOrNull() ?: return -1
+            if (o0 !in 0..255 || o1 !in 0..255 || o2 !in 0..255 || o3 !in 0..255) return -1
+            return when {
+                o0 == 192 && o1 == 168 -> 30
+                o0 == 172 && o1 in 16..31 -> 20
+                o0 == 10 -> 10
+                else -> -1
+            }
+        }
     }
 
     private val lock = Any()
@@ -97,6 +236,15 @@ class LanCompanionServer(
 
     /** 可注入单调时钟（供 L3 单元测试精确验证 10 分钟空闲超时自动关闭）。 */
     internal var clockMsProvider: () -> Long = { SystemClock.uptimeMillis() }
+
+    /** 可注入「允许安装未知应用」权限探针（供 L3 单元测试覆盖 Android 8.0+ 未授权引导与已授权 `content://` 安装双分支）。 */
+    internal var canRequestPackageInstallsChecker: (Context) -> Boolean = { ctx ->
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching { ctx.packageManager?.canRequestPackageInstalls() != false }.getOrDefault(true)
+        } else {
+            true
+        }
+    }
 
     /** 查询局域网快传服务当前是否正在监听。 */
     fun isRunning(): Boolean = synchronized(lock) {
@@ -487,8 +635,7 @@ class LanCompanionServer(
         rawFileName: String
     ): JSONObject {
         val cleanName = sanitizeApkFileName(rawFileName)
-        val downloadDir = context.getExternalFilesDir("downloads")
-            ?: File(context.filesDir, "downloads")
+        val downloadDir = ApkInstallFileProvider.resolvePreferredApkDownloadDir(context)
         runCatching { downloadDir.mkdirs() }
         val targetFile = File(downloadDir, cleanName)
         val tmpFile = File(downloadDir, "$cleanName.part")
@@ -568,17 +715,37 @@ class LanCompanionServer(
         }
     }
 
-    @Suppress("DEPRECATION")
-    private fun launchSystemPackageInstaller(activityContext: Context, apkFile: File) {
-        runCatching {
+    /**
+     * 安全调起车机系统安装器（适配 Android 10 / `targetSdk=30`）：
+     * 1. Android 8.0+ 先校验 `packageManager.canRequestPackageInstalls()`，未授权时 Toast 指引并跳转 `ACTION_MANAGE_UNKNOWN_APP_SOURCES`；
+     * 2. 已授权时通过 [ApkInstallFileProvider.buildUriForApkFile] 构造 `content://<pkg>.fileprovider/apk/<fileName>`
+     *    配合 `FLAG_GRANT_READ_URI_PERMISSION | FLAG_ACTIVITY_NEW_TASK`，彻底根治 `FileUriExposedException`。
+     */
+    internal fun launchSystemPackageInstaller(activityContext: Context, apkFile: File): Boolean {
+        if (!canRequestPackageInstallsChecker(activityContext)) {
+            emitter.showToast("请先开启「允许安装未知应用」权限后再点击安装（已保存至：${apkFile.absolutePath}）")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                runCatching {
+                    val permIntent = Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:${context.packageName}")
+                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    activityContext.startActivity(permIntent)
+                }
+            }
+            return false
+        }
+        return runCatching {
+            val contentUri = ApkInstallFileProvider.buildUriForApkFile(context, apkFile)
             val installIntent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(Uri.fromFile(apkFile), "application/vnd.android.package-archive")
+                setDataAndType(contentUri, ApkInstallFileProvider.APK_MIME_TYPE)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             activityContext.startActivity(installIntent)
+            true
         }.onFailure {
             emitter.showToast("安装包已保存至：${apkFile.absolutePath}，可在车机文件管理中点击安装")
-        }
+        }.getOrDefault(false)
     }
 
     private fun sanitizeApkFileName(raw: String): String {
@@ -647,26 +814,7 @@ class LanCompanionServer(
         out.flush()
     }
 
-    private fun resolveLanIpv4OrNull(): String? {
-        return try {
-            val nics = NetworkInterface.getNetworkInterfaces() ?: return null
-            while (nics.hasMoreElements()) {
-                val ni = nics.nextElement() ?: continue
-                if (!ni.isUp || ni.isLoopback) continue
-                val addrs = ni.inetAddresses
-                while (addrs.hasMoreElements()) {
-                    val addr = addrs.nextElement()
-                    if (addr is Inet4Address && !addr.isLoopbackAddress && addr.isSiteLocalAddress) {
-                        val ip = addr.hostAddress
-                        if (!ip.isNullOrBlank()) return ip
-                    }
-                }
-            }
-            null
-        } catch (_: Throwable) {
-            null
-        }
-    }
+    private fun resolveLanIpv4OrNull(): String? = resolveBestLanIpv4OrNull()
 
     private class LimitedInputStream(
         private val delegate: InputStream,

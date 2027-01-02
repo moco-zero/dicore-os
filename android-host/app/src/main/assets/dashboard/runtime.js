@@ -2309,62 +2309,104 @@
     if (!root || !contextToken || !native || typeof native.lanCompanionControlFor !== 'function') return;
     const existing = document.getElementById('dicore-lan-modal');
     if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
-    const res = safeJsonParse(native.lanCompanionControlFor(contextToken, 'start'), defineFrozenRecord({ ok: false }));
-    if (!isResultOk(res)) {
+    // 优先查询 status 复用已运行的快传会话，避免重开弹窗掐断手机正在进行的大体积 APK 流式上传
+    let reusedSession = false;
+    let res = safeJsonParse(native.lanCompanionControlFor(contextToken, 'status'), defineFrozenRecord({ ok: false }));
+    if (isResultOk(res) && res.running === true && res.url && res.qrSvg) {
+      reusedSession = true;
+    } else {
+      res = safeJsonParse(native.lanCompanionControlFor(contextToken, 'start'), defineFrozenRecord({ ok: false }));
+    }
+    if (!isResultOk(res) || !res.url) {
       showToast((res && res.error) || '无法启动局域网快传服务');
       return;
     }
+    const formatRemainTip = (sessionObj, isReused) => {
+      const rawSec = typeof sessionObj.remainSec === 'number'
+        ? Math.max(0, Math.floor(sessionObj.remainSec))
+        : (typeof sessionObj.idleTimeoutSec === 'number' ? Math.max(0, Math.floor(sessionObj.idleTimeoutSec)) : 600);
+      const mins = Math.floor(rawSec / 60);
+      const secs = rawSec % 60;
+      const remainLabel = mins > 0 ? (mins + '分' + (secs > 0 ? secs + '秒' : '')) : (secs + '秒');
+      return isReused
+        ? ('已复用当前活跃快传会话（剩余有效约 ' + remainLabel + '），手机上传途中切勿点击刷新或停止')
+        : ('会话已就绪（空闲 ' + remainLabel + ' 自动关闭），请保持手机与车机处于同一热点/Wi-Fi');
+    };
     const mask = document.createElement('div');
     mask.id = 'dicore-lan-modal';
     mask.style.cssText = 'position:fixed;inset:0;top:0;left:0;right:0;bottom:0;z-index:120;display:flex;align-items:center;justify-content:center;padding:18px;background:rgba(6,10,18,.62);pointer-events:auto';
     const box = document.createElement('div');
-    box.style.cssText = 'width:min(480px,94vw);background:#131c2e;color:#f1f5f9;border:1px solid rgba(255,255,255,.16);border-radius:20px;padding:18px 20px;box-shadow:0 18px 46px rgba(0,0,0,.48);text-align:center';
+    box.style.cssText = 'width:min(500px,94vw);background:#131c2e;color:#f1f5f9;border:1px solid rgba(255,255,255,.16);border-radius:20px;padding:18px 20px;box-shadow:0 18px 46px rgba(0,0,0,.48);text-align:center';
     const titleEl = document.createElement('div');
     titleEl.style.cssText = 'font-size:17px;font-weight:750;margin-bottom:6px';
     titleEl.textContent = '手机扫码局域网快传与配置备份';
     const subEl = document.createElement('div');
-    subEl.style.cssText = 'font-size:12.5px;color:#94a3b8;line-height:1.5;margin-bottom:14px';
-    subEl.textContent = '请确保手机与车机连接同一 Wi-Fi / 热点，用手机相机或浏览器扫码即可推送 API 密钥、备份恢复数据或直传高德共存版 APK（空闲 10 分钟自动关闭）。';
+    subEl.style.cssText = 'font-size:12.5px;color:#94a3b8;line-height:1.5;margin-bottom:8px';
+    subEl.textContent = '用手机相机或浏览器扫码即可推送 API 密钥、备份恢复数据或直传高德共存版 APK。';
+    const remainEl = document.createElement('div');
+    remainEl.id = 'dicore-lan-remain-tip';
+    remainEl.style.cssText = 'font-size:12px;color:#38bdf8;margin-bottom:12px';
     const qrBox = document.createElement('div');
     qrBox.id = 'dicore-lan-qr-box';
     qrBox.style.cssText = 'width:200px;height:200px;margin:0 auto 12px;padding:10px;background:#ffffff;border-radius:14px;display:flex;align-items:center;justify-content:center';
-    const svgRaw = String(res.qrSvg || '');
-    if (String_startsWith(svgRaw, '<svg')) {
-      qrBox.innerHTML = svgRaw;
-      const svgEl = qrBox.querySelector('svg');
-      if (svgEl) {
-        svgEl.style.width = '100%';
-        svgEl.style.height = '100%';
-      }
-    }
     const urlEl = document.createElement('div');
+    urlEl.id = 'dicore-lan-url';
     urlEl.style.cssText = 'font:11.5px ui-monospace,monospace;color:#34d399;background:#0b1120;padding:7px 10px;border-radius:9px;word-break:break-all;margin-bottom:14px;user-select:text';
-    urlEl.textContent = String(res.url || '');
+    const applySessionView = (sessionObj, isReused) => {
+      remainEl.textContent = formatRemainTip(sessionObj, isReused);
+      const svgRaw = String(sessionObj.qrSvg || '');
+      if (String_startsWith(svgRaw, '<svg')) {
+        qrBox.innerHTML = svgRaw;
+        const svgEl = qrBox.querySelector('svg');
+        if (svgEl) {
+          svgEl.style.width = '100%';
+          svgEl.style.height = '100%';
+        }
+      }
+      urlEl.textContent = String(sessionObj.url || '');
+    };
+    applySessionView(res, reusedSession);
+
     const btnRow = document.createElement('div');
-    btnRow.style.cssText = 'display:flex;gap:10px;justify-content:center';
+    btnRow.style.cssText = 'display:flex;flex-wrap:wrap;gap:8px;justify-content:center';
+    const refreshBtn = document.createElement('button');
+    refreshBtn.id = 'b-lan-refresh-qr';
+    refreshBtn.type = 'button';
+    refreshBtn.style.cssText = 'height:38px;padding:0 14px;border-radius:11px;border:1px solid rgba(56,189,248,.45);background:#0f2942;color:#bae6fd;font:600 13px sans-serif;cursor:pointer';
+    refreshBtn.textContent = '刷新二维码';
+    refreshBtn.onclick = () => {
+      const fresh = safeJsonParse(native.lanCompanionControlFor(contextToken, 'start'), defineFrozenRecord({ ok: false }));
+      if (!isResultOk(fresh) || !fresh.url) {
+        showToast((fresh && fresh.error) || '刷新快传二维码失败');
+        return;
+      }
+      applySessionView(fresh, false);
+      showToast('已轮换新端口与一次性快传二维码');
+    };
+    const hideBtn = document.createElement('button');
+    hideBtn.id = 'b-lan-keep-hide';
+    hideBtn.type = 'button';
+    hideBtn.style.cssText = 'height:38px;padding:0 14px;border-radius:11px;border:1px solid rgba(255,255,255,.22);background:#1e293b;color:#f1f5f9;font:600 13px sans-serif;cursor:pointer';
+    hideBtn.textContent = '后台保持';
+    hideBtn.onclick = () => {
+      if (mask.parentNode) mask.parentNode.removeChild(mask);
+    };
     const stopBtn = document.createElement('button');
     stopBtn.id = 'b-lan-stop-close';
     stopBtn.type = 'button';
-    stopBtn.style.cssText = 'height:38px;padding:0 18px;border-radius:11px;border:none;background:#ef4444;color:#fff;font:600 13.5px sans-serif;cursor:pointer';
+    stopBtn.style.cssText = 'height:38px;padding:0 16px;border-radius:11px;border:none;background:#ef4444;color:#fff;font:600 13px sans-serif;cursor:pointer';
     stopBtn.textContent = '停止快传并关闭端口';
-    const closeAndStop = () => {
+    stopBtn.onclick = () => {
       try { native.lanCompanionControlFor(contextToken, 'stop'); } catch (_) {}
       if (mask.parentNode) mask.parentNode.removeChild(mask);
       showToast('已关闭局域网快传监听端口');
     };
-    stopBtn.onclick = closeAndStop;
-    const hideBtn = document.createElement('button');
-    hideBtn.id = 'b-lan-keep-hide';
-    hideBtn.type = 'button';
-    hideBtn.style.cssText = 'height:38px;padding:0 16px;border-radius:11px;border:1px solid rgba(255,255,255,.22);background:#1e293b;color:#f1f5f9;font:600 13.5px sans-serif;cursor:pointer';
-    hideBtn.textContent = '后台保持（10分钟内有效）';
-    hideBtn.onclick = () => {
-      if (mask.parentNode) mask.parentNode.removeChild(mask);
-    };
+    btnRow.appendChild(refreshBtn);
     btnRow.appendChild(hideBtn);
     btnRow.appendChild(stopBtn);
     box.appendChild(titleEl);
     box.appendChild(subEl);
+    box.appendChild(remainEl);
     box.appendChild(qrBox);
     box.appendChild(urlEl);
     box.appendChild(btnRow);

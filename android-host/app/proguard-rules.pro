@@ -30,9 +30,10 @@
     *;
 }
 
-# 保留桌面双层宿主 Activity、ADB 仿真广播接收器与后台辅助服务
+# 保留桌面双层宿主 Activity、ADB 仿真广播接收器、快传安全安装源与后台辅助服务
 -keep class cc.dicore.caros.MainActivity
 -keep class cc.dicore.caros.debug.SimDebugReceiver
+-keep class cc.dicore.caros.lan.ApkInstallFileProvider
 -keep class cc.dicore.caros.service.BootReceiver
 -keep class cc.dicore.caros.overlay.GlobalBarService
 -keep class cc.dicore.caros.service.CarAccessibilityService
