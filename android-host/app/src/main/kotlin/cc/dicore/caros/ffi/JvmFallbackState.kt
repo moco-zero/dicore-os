@@ -1008,7 +1008,10 @@ internal object JvmFallbackState {
         val root = pluginsDir()
         val dirs = root.listFiles()
             ?.filter { it.isDirectory && !isReservedOrSpoofedPluginDir(it.name) && File(it, "manifest.json").isFile }
-            ?.sortedBy { it.name.lowercase() }
+            ?.sortedWith(
+                compareBy<File> { it.name !in cc.dicore.caros.bridge.PluginAssetUnpacker.CORE_BUILTIN_IDS }
+                    .thenBy { it.name.lowercase() }
+            )
             .orEmpty()
         val arr = JSONArray()
         for (d in dirs) {
@@ -1174,6 +1177,8 @@ internal object JvmFallbackState {
         val dir = File(pluginsDir(), cleanId)
         if (!dir.exists()) return """{"ok":false,"error":"插件不存在"}"""
         dir.deleteRecursively()
+        val prefix = "$cleanId::"
+        permOverrides.keys.removeIf { it.startsWith(prefix) }
         return JSONObject().put("ok", true).put("id", cleanId).toString()
     }
 

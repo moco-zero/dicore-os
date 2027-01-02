@@ -242,9 +242,10 @@ class PluginContextRegistry(
     }
 
     /**
-     * 校验插件调用 `invokeAiTool`（含跨插件 AI 工具调用）的真实身份与权限超集约束，彻底阻断 Confused Deputy 困惑副手提权：
-     * 1. 调用方句柄必须为宿主已签发的有效 `ctx_*` 句柄；
-     * 2. 调用方必须同时具备 `byd.write` 与 `sys.control` 能力域；
+     * 校验插件调用 `invokeAiTool`（含跨插件 AI 工具调用）的真实身份、提供方活跃资格与权限超集约束：
+     * 1. 调用方句柄必须为宿主已签发的有效 `ctx_*` 句柄，且调用方同时具备 `byd.write` 与 `sys.control` 能力域；
+     * 2. 目标工具提供方必须处于活跃绑定且启用态（`pluginIdToToken` 存在且 `activePluginVerifier` 为真），
+     *    且提供方自身当前至少获授 `sys.control` 或 `byd.write` 能力域（彻底阻断 0 权限/全 `deny` 插件抢注或注入工具）；
      * 3. 若目标工具归属于另一插件（`targetId != boundCaller`），调用方还必须持有目标插件当前获授的全部能力域超集。
      */
     fun authorizeAiToolInvocation(callerToken: String?, targetPluginId: String?): String {
@@ -255,7 +256,39 @@ class PluginContextRegistry(
             if (!chk.optBoolean("ok", false)) return chk.toString()
         }
         val targetId = targetPluginId?.trim().orEmpty()
-        if (targetId.isNotEmpty() && targetId != boundCaller) {
+        if (targetId.isEmpty() || targetId == DASHBOARD_SUBJECT_ID) {
+            return JSONObject()
+                .put("ok", false)
+                .put("denied", true)
+                .put("permission", "ai.tool.invalid_provider")
+                .put("error", "非法的 AI 工具提供方主体标识")
+                .toString()
+        }
+        if (!pluginIdToToken.containsKey(targetId) || !activePluginVerifier(targetId)) {
+            return JSONObject()
+                .put("ok", false)
+                .put("denied", true)
+                .put("pluginId", targetId)
+                .put("permission", "ai.tool.provider_inactive")
+                .put("error", "AI 工具提供方插件 [$targetId] 未挂载或已停用，拒绝执行")
+                .toString()
+        }
+        val providerHasSysCtrl = runCatching {
+            JSONObject(RustCoreBridge.checkPluginDomain(targetId, "sys.control")).optBoolean("ok", false)
+        }.getOrDefault(false)
+        val providerHasBydWrite = runCatching {
+            JSONObject(RustCoreBridge.checkPluginDomain(targetId, "byd.write")).optBoolean("ok", false)
+        }.getOrDefault(false)
+        if (!providerHasSysCtrl && !providerHasBydWrite) {
+            return JSONObject()
+                .put("ok", false)
+                .put("denied", true)
+                .put("pluginId", targetId)
+                .put("permission", "sys.control")
+                .put("error", "AI 工具提供方插件 [$targetId] 未获授 sys.control 或 byd.write，严禁向语音助手暴露工具")
+                .toString()
+        }
+        if (targetId != boundCaller) {
             val targetStatus = runCatching { JSONObject(RustCoreBridge.privilegeStatus(targetId)) }.getOrNull()
             val targetGranted = targetStatus?.optJSONArray("granted") ?: JSONArray()
             for (i in 0 until targetGranted.length()) {
@@ -379,11 +412,20 @@ class PluginContextRegistry(
         return mintTokenLocked(id)
     }
 
+    /** 宿主侧插件被停用或删除时立即吊销其已绑定的上下文句柄（`@JvmSynthetic` 对 WebView JS 反射不可见）。 */
+    @JvmSynthetic
+    @Synchronized
+    internal fun revokeBoundPluginFromHost(pluginId: String) {
+        val target = pluginId.trim()
+        if (target.isEmpty() || target == DASHBOARD_SUBJECT_ID) return
+        revokePluginLocked(target)
+    }
+
     /** 仅供宿主 Kotlin L3 单元测试吊销指定插件句柄。 */
     @JvmSynthetic
     @Synchronized
     internal fun revokeHostBoundContextForTest(pluginId: String) {
-        revokePluginLocked(pluginId.trim())
+        revokeBoundPluginFromHost(pluginId)
     }
 
     private fun verifyRuntimeSecretLocked(candidate: String?): Boolean {

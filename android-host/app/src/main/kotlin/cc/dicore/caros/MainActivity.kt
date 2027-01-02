@@ -189,6 +189,9 @@ class MainActivity : Activity(), HostEventEmitter {
             networkDelegateProvider = { carOsBridge.networkDelegate },
             hotReloadInvoker = { pluginId, cb ->
                 layer1DashboardWeb.requestPluginHotReload(pluginId, cb)
+            },
+            pluginRevocationHook = { pluginId ->
+                carOsBridge.revokeHostPluginContext(pluginId)
             }
         )
 

@@ -40,11 +40,12 @@ import java.util.concurrent.TimeUnit
  * 3. **全量资源释放**：提供 [releaseResources] 供 `MainActivity.onDestroy()` 彻底销毁内部 `WebView`、清理 `Handler` 回调与工作线程。
  */
 @SuppressLint("SetJavaScriptEnabled", "ViewConstructor")
-class StudioWindow(
+class StudioWindow @JvmOverloads constructor(
     context: Context,
     private val touchController: TouchPassThroughController,
     private val networkDelegateProvider: () -> NetworkAiDelegate?,
-    private val hotReloadInvoker: (String, (String) -> Unit) -> Unit
+    private val hotReloadInvoker: (String, (String) -> Unit) -> Unit,
+    private val pluginRevocationHook: (String) -> Unit = {}
 ) : FrameLayout(context) {
 
     companion object {
@@ -461,8 +462,19 @@ class StudioWindow(
                     JSONObject(RustCoreBridge.pluginResetBuiltin(id, stock))
                 }
                 "rollback" -> JSONObject(RustCoreBridge.pluginRollback(id))
-                "toggle" -> JSONObject(RustCoreBridge.pluginSetEnabled(id, req.optBoolean("enabled", true)))
-                "delete" -> JSONObject(RustCoreBridge.pluginDelete(id))
+                "toggle" -> {
+                    val enabled = req.optBoolean("enabled", true)
+                    JSONObject(RustCoreBridge.pluginSetEnabled(id, enabled)).also { r ->
+                        if (!enabled && r.optBoolean("ok", false)) {
+                            pluginRevocationHook(id)
+                        }
+                    }
+                }
+                "delete" -> JSONObject(RustCoreBridge.pluginDelete(id)).also { r ->
+                    if (r.optBoolean("ok", false)) {
+                        pluginRevocationHook(id)
+                    }
+                }
                 "reload" -> return awaitHotReload(id)
                 else -> return JSONObject().put("ok", false).put("error", "未知 Studio 指令: $op")
             }

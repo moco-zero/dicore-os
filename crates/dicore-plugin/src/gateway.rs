@@ -133,6 +133,23 @@ impl CapabilityGateway {
         self.plugins.remove(plugin_id).is_some()
     }
 
+    /// 彻底清除已删除第三方插件的网关注册条目与全部用户权限覆盖项（`"<pluginId>::*"`）并同步落盘。
+    pub fn purge_deleted_plugin(&mut self, plugin_id: &str) -> Result<usize, DiCoreError> {
+        let safe_id = sanitize_plugin_id(plugin_id)?;
+        if is_bundled_core_plugin(&safe_id) {
+            return Ok(0);
+        }
+        self.plugins.remove(&safe_id);
+        let prefix = format!("{safe_id}::");
+        let before = self.overrides.len();
+        self.overrides.retain(|k, _| !k.starts_with(&prefix));
+        let removed = before.saturating_sub(self.overrides.len());
+        if removed > 0 {
+            self.save_overrides_if_bound()?;
+        }
+        Ok(removed)
+    }
+
     /// 查询已注册插件数量。
     pub fn registered_count(&self) -> usize {
         self.plugins.len()

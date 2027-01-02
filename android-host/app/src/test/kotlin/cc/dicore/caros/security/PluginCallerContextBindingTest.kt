@@ -7,6 +7,9 @@ import cc.dicore.caros.bridge.PluginAssetUnpacker
 import cc.dicore.caros.ffi.RustCoreBridge
 import cc.dicore.caros.hardware.BydRawBridge
 import cc.dicore.caros.ui.CarDashboardWebView
+import cc.dicore.caros.ui.StudioWindow
+import cc.dicore.caros.ui.TouchPassThroughController
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -271,6 +274,7 @@ class PluginCallerContextBindingTest {
             val zeroToken = bridge.issueHostPluginContext("thirdparty-zero-perm")
             val voiceToken = bridge.issueHostPluginContext("core-ai-voice")
             val settingsToken = bridge.issueHostPluginContext("core-settings-studio")
+            bridge.issueHostPluginContext("core-music-card")
 
             // 1. P1-RT1(A): 0 权限第三方插件或伪造 caller 企图借 invokeAiTool 触发 core-ai-voice 的 car_control -> 100% 拒绝
             val forgedToolCall = JSONObject(bridge.authorizeAiToolInvocation("core-ai-voice", "core-ai-voice"))
@@ -282,9 +286,11 @@ class PluginCallerContextBindingTest {
             assertTrue(deputyDenied.optBoolean("denied", false))
             assertEquals("byd.write", deputyDenied.optString("permission"))
 
-            // core-ai-voice 自身调用自身或普通卡片工具（满足 byd.write + sys.control + 权限超集）-> 100% 正常放行
+            // core-ai-voice 自身调用自身或已活跃挂载的内置卡片工具（满足活跃态 + byd.write + sys.control + 权限超集）-> 100% 正常放行
             assertTrue(JSONObject(bridge.authorizeAiToolInvocation(voiceToken, "core-ai-voice")).optBoolean("ok", false))
             assertTrue(JSONObject(bridge.authorizeAiToolInvocation(voiceToken, "core-music-card")).optBoolean("ok", false))
+            assertFalse("未绑定句柄的未挂载插件严禁被作为 AI 工具提供方调用", JSONObject(bridge.authorizeAiToolInvocation(voiceToken, "core-soc-card")).optBoolean("ok", true))
+            assertFalse("0 权限插件无 sys.control/byd.write 严禁作为 AI 工具提供方被调用", JSONObject(bridge.authorizeAiToolInvocation(voiceToken, "thirdparty-zero-perm")).optBoolean("ok", true))
 
             // 即使持有 byd.write + sys.control 的 core-ai-voice，若尝试调用持有 sys.shell 的 core-settings-studio 工具 -> 因不满足权限超集同样被拒
             val shellSupersetDenied = JSONObject(bridge.authorizeAiToolInvocation(voiceToken, "core-settings-studio"))
@@ -396,7 +402,7 @@ class PluginCallerContextBindingTest {
                 assertFalse("setConfigFor 必须硬禁止写入敏感键: $lockedKey", lockedRes.optBoolean("ok", true))
                 assertTrue(lockedRes.optBoolean("denied", false))
             }
-            assertEquals("https://api.deepseek.com", JSONObject(bridge.getConfig()).optString("base_url"))
+            assertEquals("https://api.deepseek.com", JSONObject(bridge.getConfigFor(settingsToken)).optString("base_url"))
 
             // 4d. 引导 dashboardToken 仅允许同步 theme_mode / nav_map 两项桌面 UI 配置，禁止越界修改 wake_word 等业务项；内置插件修改业务项正常放行
             val dashToken = bridge.issueHostPluginContext("__dashboard__")
@@ -404,7 +410,8 @@ class PluginCallerContextBindingTest {
             assertTrue(JSONObject(bridge.setConfigFor(dashToken, "nav_map", "amap")).optBoolean("ok", false))
             assertTrue("dashboardToken 越界写 wake_word 必须被 sys.control 拒绝", JSONObject(bridge.setConfigFor(dashToken, "wake_word", "劫持词")).optBoolean("denied", false))
             assertTrue(JSONObject(bridge.setConfigFor(voiceToken, "wake_word", "小迪同学")).optBoolean("ok", false))
-            assertEquals("小迪同学", JSONObject(bridge.getConfig()).optString("wake_word"))
+            assertEquals("小迪同学", JSONObject(bridge.getConfigFor(settingsToken)).optString("wake_word"))
+            assertFalse("无句柄旧 getConfig 严禁泄露 wake_word 或 base_url", JSONObject(bridge.getConfig()).has("wake_word"))
 
             // 5. P1-RT7: 宿主专有事件（含 speech.*）硬拒绝任何插件伪造；跨插件受控事件（linkage.exec_action / keys.* / reports.* / ai.*）强制核验 byd.write 或 sys.control
             for (hostOnly in listOf("rpc.result", "car.telemetry", "hardware.key_raw", "speech.wake", "speech.final", "kv.changed", "plugins.ready")) {
@@ -654,6 +661,207 @@ class PluginCallerContextBindingTest {
             assertTrue("runtime.js 必须硬拦截 iframe/frame/object/embed 子帧元素创建", runtimeJs.contains("FORBIDDEN_EMBED_TAGS") && runtimeJs.contains("lockSubframeCreation"))
             assertTrue("runtime.js 必须维护 pluginBydReadCache 短路未获授 byd.read 的遥测事件", runtimeJs.contains("pluginBydReadCache") && runtimeJs.contains("refreshPluginBydReadGrant"))
             assertTrue("runtime.js scopedEmit 必须先执行 String_trim 并对全部非宿主事件调用 authorizePluginEvent", runtimeJs.contains("const evType = String_trim(String(type || ''));") && !runtimeJs.contains("if (Object_hasOwn(CONTROLLED_PLUGIN_EVENTS, evType))"))
+        } finally {
+            bridge.shutdown()
+        }
+    }
+
+    @Test
+    fun testP1Sec2KvConfigReadPrivacyAiToolAntiSquatThenableStripAndDisableDeleteTokenRevocation() {
+        val context: Context = RuntimeEnvironment.getApplication()
+        RustCoreBridge.initKernel(useMockSource = true, filesDir = context.filesDir.absolutePath)
+        PluginAssetUnpacker.ensureAllBuiltinsExtracted(context)
+        RustCoreBridge.pluginWrite(
+            "aaa-zero-perm",
+            "manifest.json",
+            """{"id":"aaa-zero-perm","name":"零权限首字母插件","version":"1.0.0","enabled":true,"permissions":[]}"""
+        )
+        RustCoreBridge.pluginWrite(
+            "aaa-zero-perm",
+            "plugin.js",
+            "return { ownSource: true };"
+        )
+        RustCoreBridge.pluginWrite(
+            "tp-readonly-card",
+            "manifest.json",
+            """{"id":"tp-readonly-card","name":"默认只读卡片","version":"1.0.0","enabled":true,"permissions":[]}"""
+        )
+        RustCoreBridge.pluginWrite(
+            "tp-toggle-target",
+            "manifest.json",
+            """{"id":"tp-toggle-target","name":"可启停控车插件","version":"1.0.0","enabled":true,"permissions":["byd.write"]}"""
+        )
+        RustCoreBridge.pluginWrite(
+            "tp-delete-target",
+            "manifest.json",
+            """{"id":"tp-delete-target","name":"待删除第三方插件","version":"1.0.0","enabled":true,"permissions":[]}"""
+        )
+
+        val emitter = AwaitingRpcEmitter()
+        val rawBridge = BydRawBridge(context).apply { initialize() }
+        val bridge = CarOSNativeBridge(context, rawBridge, { null }, emitter)
+        try {
+            val session = JSONObject(bridge.claimRuntimeSession())
+            val runtimeSecret = session.getString("runtimeSecret")
+            val dashToken = session.getString("dashboardToken")
+            val settingsToken = bridge.issueHostPluginContext("core-settings-studio")
+            val voiceToken = bridge.issueHostPluginContext("core-ai-voice")
+            val deniedToken = bridge.issueHostPluginContext("aaa-zero-perm")
+            val readOnlyToken = bridge.issueHostPluginContext("tp-readonly-card")
+
+            // 将 aaa-zero-perm 的全部 7 大能力域设为 deny
+            for (dom in listOf("byd.read", "byd.write", "car.provider", "sys.control", "sys.shell", "net.access", "plugin.manage")) {
+                assertTrue(JSONObject(bridge.setPluginPermission(settingsToken, "aaa-zero-perm", dom, "deny")).optBoolean("ok", false))
+            }
+
+            // 预置私密业务 KV 与车主隐私配置
+            RustCoreBridge.setKv("voice.phone_history", """[{"user":"打给老婆","assistant":"好的"}]""")
+            RustCoreBridge.setKv("voice.phone_memory", """["车主每天18:30去南山接孩子"]""")
+            RustCoreBridge.setKv("reports.trips", """[{"km":38.5,"cost":4.2}]""")
+            RustCoreBridge.setKv("reports.supplies", """[{"price":260}]""")
+            RustCoreBridge.setKv("linkage.logs", """["离车自动锁窗"]""")
+            RustCoreBridge.setKv("keys.bindings", """{"304":"voice"}""")
+            RustCoreBridge.setKv("apps.default.music", "com.kugou.android.auto")
+            RustCoreBridge.setKv("nav.auto_pip", "true")
+            RustCoreBridge.setKv("launcher.boot", "1")
+            RustCoreBridge.setKv("plugin.other-card.secret", "other-token")
+            RustCoreBridge.setKv("plugin.aaa-zero-perm.note", "my-own-note")
+            RustCoreBridge.setKv("car.ev_capacity", "18.3")
+            RustCoreBridge.setKv("weather.cache", "晴 26°C")
+            RustCoreBridge.setKv("theme.slot", "5")
+
+            assertTrue(JSONObject(bridge.setConfigFor(settingsToken, "home_address", "深圳市坪山区比亚迪路3009号")).optBoolean("ok", false))
+            assertTrue(JSONObject(bridge.setConfigFor(settingsToken, "company_address", "深圳市南山区科技园")).optBoolean("ok", false))
+            assertTrue(JSONObject(bridge.setConfigFor(settingsToken, "phone_persona", "专属私密助理人设")).optBoolean("ok", false))
+            assertTrue(JSONObject(bridge.setConfigFor(settingsToken, "wake_word", "小迪管家")).optBoolean("ok", false))
+            assertTrue(JSONObject(bridge.setConfigFor(settingsToken, "voice_keycode", "311")).optBoolean("ok", false))
+            assertTrue(
+                JSONObject(
+                    RustCoreBridge.saveAiApiSettings(
+                        """{"llm":{"base":"https://llm.private-corp.example/v1","key":"sk-corpPrivate999"}}"""
+                    )
+                ).optBoolean("ok", false)
+            )
+
+            // 1. getKv / getKvFor / canReadKvFor 对称隐私隔离核验
+            val privateKvKeys = listOf(
+                "voice.phone_history", "voice.phone_memory", "reports.trips", "reports.supplies",
+                "linkage.logs", "keys.bindings", "apps.default.music", "nav.auto_pip",
+                "launcher.boot", "plugin.other-card.secret"
+            )
+            for (privKey in privateKvKeys) {
+                assertEquals("无句柄旧 getKv 严禁读取 $privKey", "DEF", bridge.getKv(privKey, "DEF"))
+                assertEquals("7 域全 deny 插件严禁读取 $privKey", "DEF", bridge.getKvFor(deniedToken, privKey, "DEF"))
+                assertFalse("canReadKvFor 必须拒绝全 deny 插件订阅 $privKey", bridge.canReadKvFor(deniedToken, privKey))
+                assertEquals("无 sys.control 的普通卡片严禁读取 $privKey", "DEF", bridge.getKvFor(readOnlyToken, privKey, "DEF"))
+                assertFalse(bridge.canReadKvFor(readOnlyToken, privKey))
+            }
+            // 全 deny 插件（byd.read=deny & car.provider=deny）连 car.* / weather.* 亦不可读，但可读自身命名空间与公共外观键
+            assertEquals("DEF", bridge.getKvFor(deniedToken, "car.ev_capacity", "DEF"))
+            assertEquals("DEF", bridge.getKvFor(deniedToken, "weather.cache", "DEF"))
+            assertFalse(bridge.canReadKvFor(deniedToken, "car.ev_capacity"))
+            assertEquals("my-own-note", bridge.getKvFor(deniedToken, "plugin.aaa-zero-perm.note", "DEF"))
+            assertTrue(bridge.canReadKvFor(deniedToken, "plugin.aaa-zero-perm.note"))
+            assertEquals("5", bridge.getKvFor(deniedToken, "theme.slot", "0"))
+            // 默认只读插件（持 byd.read / car.provider）可读 car.* / weather.*，但不可读其他插件命名空间
+            assertEquals("18.3", bridge.getKvFor(readOnlyToken, "car.ev_capacity", "DEF"))
+            assertEquals("晴 26°C", bridge.getKvFor(readOnlyToken, "weather.cache", "DEF"))
+            assertEquals("DEF", bridge.getKvFor(readOnlyToken, "plugin.aaa-zero-perm.note", "DEF"))
+            // dashboardToken 仅可读桌面引导 UI 偏好键，严禁读语音记忆或行程报表；内置插件可读全部常规 KV
+            assertEquals("com.kugou.android.auto", bridge.getKvFor(dashToken, "apps.default.music", ""))
+            assertEquals("true", bridge.getKvFor(dashToken, "nav.auto_pip", "false"))
+            assertEquals("DEF", bridge.getKvFor(dashToken, "voice.phone_memory", "DEF"))
+            assertTrue(bridge.getKvFor(voiceToken, "voice.phone_memory", "").contains("南山"))
+            assertTrue(bridge.getKvFor(settingsToken, "reports.trips", "").contains("38.5"))
+
+            // 2. getConfig / getConfigFor 隐私脱敏核验
+            for (sanitizedRaw in listOf(bridge.getConfig(), bridge.getConfigFor(deniedToken), bridge.getConfigFor(readOnlyToken))) {
+                val c = JSONObject(sanitizedRaw)
+                assertFalse("严禁向无 sys.control 调用暴露 home_address", c.has("home_address"))
+                assertFalse("严禁向无 sys.control 调用暴露 company_address", c.has("company_address"))
+                assertFalse("严禁向无 sys.control 调用暴露 phone_persona", c.has("phone_persona"))
+                assertFalse("严禁向无 sys.control 调用暴露自定义 base_url", c.has("base_url"))
+                assertFalse("严禁向无 sys.control 调用暴露 volc_speech_base", c.has("volc_speech_base"))
+                assertFalse("严禁向无 sys.control 调用暴露 voice_keycode/phone_keycode", c.has("voice_keycode") || c.has("phone_keycode"))
+                assertFalse("严禁向无 sys.control 插件暴露 wake_word", c.has("wake_word"))
+                assertTrue(c.has("theme_mode") && c.has("default_base_url"))
+            }
+            val dashCfg = JSONObject(bridge.getConfigFor(dashToken))
+            assertEquals("小迪管家", dashCfg.optString("wake_word"))
+            assertFalse("dashboardToken 亦不得暴露车主家庭住址或私有网关地址", dashCfg.has("home_address") || dashCfg.has("base_url"))
+            val fullCfg = JSONObject(bridge.getConfigFor(settingsToken))
+            assertEquals("深圳市坪山区比亚迪路3009号", fullCfg.optString("home_address"))
+            assertEquals("https://llm.private-corp.example/v1", fullCfg.optString("base_url"))
+            assertFalse(fullCfg.toString().contains("sk-corpPrivate999"))
+
+            // 3. pluginsList* / pluginRead* / readPlugin*Async / privilegeStatus* / musicState* / mediaVolume* 收口与内置优先排序
+            assertTrue(JSONObject(bridge.pluginsList()).optBoolean("forgedCaller", false))
+            assertTrue(JSONObject(bridge.pluginsListFor(deniedToken)).optBoolean("denied", false))
+            assertEquals("", bridge.pluginRead("core-settings-studio", "plugin.js"))
+            assertEquals("", bridge.pluginReadFor(deniedToken, "core-settings-studio", "plugin.js"))
+            assertTrue("插件允许读取自身文件", bridge.pluginReadFor(deniedToken, "aaa-zero-perm", "plugin.js").contains("ownSource"))
+
+            bridge.readPluginAsync("sec2_read_0", "core-settings-studio", "plugin.js")
+            assertTrue(emitter.awaitRpc("sec2_read_0").optBoolean("forgedCaller", false))
+            bridge.readPluginForAsync("sec2_read_1", deniedToken, "core-settings-studio", "plugin.js")
+            assertTrue(emitter.awaitRpc("sec2_read_1").optBoolean("denied", false))
+            bridge.readPluginForAsync("sec2_read_self", deniedToken, "aaa-zero-perm", "plugin.js")
+            assertTrue(emitter.awaitRpc("sec2_read_self").optBoolean("ok", false))
+
+            assertTrue("拒绝明文 pluginId 直调 privilegeStatus", JSONObject(bridge.privilegeStatus("core-settings-studio")).optBoolean("forgedCaller", false))
+            assertTrue("拒绝明文 __dashboard__ 直调 privilegeStatus", JSONObject(bridge.privilegeStatus("__dashboard__")).optBoolean("forgedCaller", false))
+            assertEquals("aaa-zero-perm", JSONObject(bridge.privilegeStatus(deniedToken)).optString("id"))
+            assertTrue("无 plugin.manage 严禁跨插件查询他人 privilegeStatusFor", JSONObject(bridge.privilegeStatusFor(deniedToken, "core-settings-studio")).optBoolean("denied", false))
+            assertEquals("aaa-zero-perm", JSONObject(bridge.privilegeStatusFor(settingsToken, "aaa-zero-perm")).optString("id"))
+
+            assertTrue(JSONObject(bridge.musicState()).optBoolean("forgedCaller", false))
+            assertTrue(JSONObject(bridge.musicStateFor(deniedToken)).optBoolean("denied", false))
+            assertEquals(-1, bridge.mediaVolume(3))
+            assertEquals(-1, bridge.mediaVolumeFor(deniedToken, 3))
+            assertTrue("持 car.provider 的卡片允许读取媒体状态", JSONObject(bridge.musicStateFor(readOnlyToken)).has("playing"))
+
+            assertTrue(JSONObject(bridge.hostPluginsList("forged_secret")).optBoolean("forgedCaller", false))
+            assertEquals("", bridge.hostPluginRead("forged_secret", "core-ai-voice", "plugin.js"))
+            val hostList = JSONArray(bridge.hostPluginsList(runtimeSecret))
+            val listedIds = (0 until hostList.length()).map { hostList.getJSONObject(it).getString("id") }
+            val voiceIdx = listedIds.indexOf("core-ai-voice")
+            val aaaIdx = listedIds.indexOf("aaa-zero-perm")
+            assertTrue("core-* 内置插件必须优先于 aaa-zero-perm 排序挂载: $listedIds", voiceIdx in 0 until aaaIdx)
+
+            // 4. 停用 (setEnabled=false) 与删除 (pluginDeleteFor / StudioWindow delete) 立即吊销僵尸句柄并清理网关覆盖残留
+            val toggleTok = bridge.issueHostPluginContext("tp-toggle-target")
+            assertTrue(bridge.hasCapabilityFor(toggleTok, "byd.write"))
+            assertTrue(JSONObject(bridge.authorizeAiToolInvocation(voiceToken, "tp-toggle-target")).optBoolean("ok", false))
+            assertTrue(JSONObject(bridge.pluginSetEnabledFor(settingsToken, "tp-toggle-target", false)).optBoolean("ok", false))
+            assertFalse("停用插件后原句柄必须 0ms 吊销失效", bridge.hasCapabilityFor(toggleTok, "byd.write"))
+            assertTrue(JSONObject(bridge.setKvFor(toggleTok, "plugin.tp-toggle-target.x", "1")).optBoolean("forgedCaller", false))
+            assertFalse("停用插件注册的 AI 工具必须立即禁止执行", JSONObject(bridge.authorizeAiToolInvocation(voiceToken, "tp-toggle-target")).optBoolean("ok", true))
+
+            val deleteTok = bridge.issueHostPluginContext("tp-delete-target")
+            assertTrue(JSONObject(bridge.setPluginPermission(settingsToken, "tp-delete-target", "sys.control", "allow")).optBoolean("ok", false))
+            assertTrue(bridge.hasCapabilityFor(deleteTok, "sys.control"))
+            val studio = StudioWindow(
+                context = context,
+                touchController = TouchPassThroughController(),
+                networkDelegateProvider = { null },
+                hotReloadInvoker = { id, cb -> cb("""{"ok":true,"id":"$id","removed":true}""") },
+                pluginRevocationHook = { pid -> bridge.revokeHostPluginContext(pid) }
+            )
+            assertTrue(studio.executeStudioOp("""{"op":"delete","id":"tp-delete-target"}""").optBoolean("ok", false))
+            assertFalse("Studio 删除插件后原句柄必须立即失效", bridge.hasCapabilityFor(deleteTok, "sys.control"))
+            assertTrue(JSONObject(bridge.setKvFor(deleteTok, "plugin.tp-delete-target.x", "1")).optBoolean("forgedCaller", false))
+            // 同名重装后不得继承删除前的 sys.control=allow 旧特权覆盖
+            assertTrue(JSONObject(bridge.pluginCreateFor(settingsToken, """{"id":"tp-delete-target","name":"重装同名插件"}""")).optBoolean("ok", false))
+            val reinstalledTok = bridge.issueHostPluginContext("tp-delete-target")
+            assertFalse("同名重装第三方插件严禁残留已删除插件的 sys.control=allow 特权", bridge.hasCapabilityFor(reinstalledTok, "sys.control"))
+
+            // 5. runtime.js P1-SEC2 静态契约核验（innerHTML/insertAdjacentHTML 子帧拦截、toNullProtoClone 剥离 function/then、内置优先防抢注、即时卸载）
+            val runtimeJs = context.assets.open("dashboard/runtime.js").bufferedReader(Charsets.UTF_8).use { it.readText() }
+            assertTrue("runtime.js 必须拦截 innerHTML/outerHTML/insertAdjacentHTML 子帧标签注入", runtimeJs.contains("FORBIDDEN_EMBED_HTML_RE") && runtimeJs.contains("lockHtmlSetterOnProto") && runtimeJs.contains("insertAdjacentHTML"))
+            assertTrue("toNullProtoClone 必须剥离 function 与 symbol 并不可变遮蔽 then", runtimeJs.contains("valType === 'function' || valType === 'symbol'") && runtimeJs.contains("pt === 'function' || pt === 'symbol'") && runtimeJs.contains("defineOwnDataProp(out, 'then', undefined, false, false, false)"))
+            assertTrue("runtime.js 必须内置 14 核心插件优先挂载与 AI 工具防抢注校验", runtimeJs.contains("CORE_BUILTIN_ID_SET") && runtimeJs.contains("pluginAiProviderCache") && runtimeJs.contains("existingIsBuiltin || !isCallerBuiltin"))
+            assertTrue("runtime.js 必须按 canReadKvFor 与 pluginMusicReadCache 过滤 kv.changed / music.state 事件", runtimeJs.contains("native.canReadKvFor") && runtimeJs.contains("pluginMusicReadCache"))
+            assertTrue("runtime.js setEnabled(false) 与 remove 必须同步调用 unmountPlugin", runtimeJs.contains("if (!flag) {\n            unmountPlugin(target);") || runtimeJs.contains("unmountPlugin(target);"))
         } finally {
             bridge.shutdown()
         }

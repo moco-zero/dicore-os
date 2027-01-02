@@ -573,5 +573,47 @@ fn test_l1_plugin_manager_blocks_reserved_dashboard_subjects_and_core_prefix_squ
     );
     assert_eq!(core_entry.get("bundledBuiltin"), Some(&json!(true)));
 
+    // 7. P1-SEC2: list_plugins 必须保证 14 个 core-* 内置插件始终排在任何第三方插件（如 aaa-zero-perm）之前，
+    //    且 purge_deleted_plugin 在第三方插件被删除后立即清理其全部权限覆盖残留
+    mgr.create_plugin(
+        &json!({ "id": "aaa-zero-perm", "name": "字母序抢注测试插件", "code": "return {};" }),
+        3_700,
+    )
+    .expect("创建 aaa-zero-perm 应成功");
+    let ordered_list = mgr.list_plugins(&CapabilityGateway::with_builtin_cards());
+    let ordered_ids: Vec<&str> = ordered_list
+        .iter()
+        .filter_map(|v| v.get("id").and_then(|s| s.as_str()))
+        .collect();
+    let core_idx = ordered_ids
+        .iter()
+        .position(|&id| id == "core-music-card")
+        .expect("应包含 core-music-card");
+    let aaa_idx = ordered_ids
+        .iter()
+        .position(|&id| id == "aaa-zero-perm")
+        .expect("应包含 aaa-zero-perm");
+    assert!(
+        core_idx < aaa_idx,
+        "core-* 内置插件必须优先于字母序更靠前的第三方插件 aaa-zero-perm 排序挂载，实际顺序: {ordered_ids:?}"
+    );
+
+    let mut gw_cleanup = CapabilityGateway::with_builtin_cards();
+    assert!(gw_cleanup
+        .set_override("aaa-zero-perm", "sys.control", "allow", false, &[])
+        .is_ok());
+    assert!(gw_cleanup.is_domain_granted(
+        "aaa-zero-perm",
+        false,
+        &[],
+        CapabilityDomain::SysControl
+    ));
+    assert!(mgr.delete_plugin("aaa-zero-perm", 3_800).is_ok());
+    assert_eq!(gw_cleanup.purge_deleted_plugin("aaa-zero-perm"), Ok(1));
+    assert!(
+        !gw_cleanup.is_domain_granted("aaa-zero-perm", false, &[], CapabilityDomain::SysControl),
+        "已删除第三方插件的 allow 权限覆盖残留必须被彻底清空，防止同名重装继承旧特权"
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }

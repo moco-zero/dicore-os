@@ -238,7 +238,7 @@ pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativePluginReset
     into_jstring(&env, &out)
 }
 
-/// 删除第三方插件（对应 `pluginDelete` / Studio `delete`）。
+/// 删除第三方插件（对应 `pluginDelete` / Studio `delete`，删除成功后同步清除权限网关覆盖残留）。
 #[no_mangle]
 pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativePluginDelete(
     mut env: JNIEnv<'_>,
@@ -249,7 +249,9 @@ pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativePluginDelet
         let id = read_jstring(&mut env, &plugin_id)?;
         with_global_runtime(|rt| {
             let now = rt.now_system_ms();
-            rt.plugin_manager.delete_plugin(&id, now)
+            let res = rt.plugin_manager.delete_plugin(&id, now)?;
+            let _ = rt.gateway.purge_deleted_plugin(&id);
+            Ok(res)
         })
     });
     into_jstring(&env, &out)

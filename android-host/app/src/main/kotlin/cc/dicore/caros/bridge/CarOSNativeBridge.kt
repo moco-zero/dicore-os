@@ -67,10 +67,10 @@ class CarOSNativeBridge(
     internal fun issueHostHotReloadTicket(pluginId: String): String =
         contextRegistry.issueHotReloadTicket(pluginId)
 
-    /** 仅供宿主 Kotlin L3 单测吊销指定插件句柄。 */
+    /** 仅供宿主侧（如 `StudioWindow` 停用/删除插件）与 Kotlin L3 单测立即吊销指定插件句柄。 */
     @JvmSynthetic
     internal fun revokeHostPluginContext(pluginId: String) {
-        contextRegistry.revokeHostBoundContextForTest(pluginId)
+        contextRegistry.revokeBoundPluginFromHost(pluginId)
     }
 
     /** 解析宿主强绑定上下文句柄；若传入明文 `pluginId`（如 `__dashboard__`、`core-settings-studio`）或无效句柄则立即返回拒绝 JSON。 */
@@ -169,6 +169,20 @@ class CarOSNativeBridge(
             return contextRegistry.buildForgedCallerDeniedJson(pluginId, "plugin.manage")
         }
         return RustCoreBridge.pluginRollback(pluginId.orEmpty())
+    }
+
+    @JavascriptInterface
+    fun hostPluginsList(runtimeSecret: String?): String {
+        if (!contextRegistry.verifyRuntimeSecret(runtimeSecret)) {
+            return contextRegistry.buildForgedCallerDeniedJson("", "plugin.manage")
+        }
+        return RustCoreBridge.pluginsList()
+    }
+
+    @JavascriptInterface
+    fun hostPluginRead(runtimeSecret: String?, id: String?, file: String?): String {
+        if (!contextRegistry.verifyRuntimeSecret(runtimeSecret)) return ""
+        return RustCoreBridge.pluginRead(id.orEmpty(), file.orEmpty())
     }
 
     @JavascriptInterface
@@ -319,7 +333,11 @@ class CarOSNativeBridge(
     private val ioThreadSeq = AtomicInteger(1)
 
     @JavascriptInterface
-    fun getConfig(): String = RustCoreBridge.getConfig()
+    fun getConfig(): String = getConfigFor("")
+
+    @JavascriptInterface
+    fun getConfigFor(callerToken: String?): String =
+        BridgeReadPrivacyGuard.executeGetConfigFor(contextRegistry, callerToken)
 
     @JavascriptInterface
     fun setConfig(key: String?, value: String?): String =
@@ -331,7 +349,15 @@ class CarOSNativeBridge(
 
     @JavascriptInterface
     fun getKv(key: String?, defVal: String?): String =
-        RustCoreBridge.getKv(key.orEmpty(), defVal.orEmpty())
+        getKvFor("", key, defVal)
+
+    @JavascriptInterface
+    fun getKvFor(callerToken: String?, key: String?, defVal: String?): String =
+        BridgeReadPrivacyGuard.executeGetKvFor(contextRegistry, callerToken, key, defVal)
+
+    @JavascriptInterface
+    fun canReadKvFor(callerToken: String?, key: String?): Boolean =
+        BridgeReadPrivacyGuard.canReadKvFor(contextRegistry, callerToken, key)
 
     @JavascriptInterface
     fun setKv(key: String?, value: String?): String =
@@ -456,17 +482,49 @@ class CarOSNativeBridge(
     // ==================== 4. 插件生命周期管理、7 域权限矩阵与挂载诊断 ====================
 
     @JavascriptInterface
-    fun pluginsList(): String = RustCoreBridge.pluginsList()
+    fun pluginsList(): String = pluginsListFor("")
+
+    @JavascriptInterface
+    fun pluginsListFor(callerToken: String?): String {
+        val (boundPluginId, deniedJson) = resolveBoundPluginOrDeniedJson(
+            callerToken,
+            "plugin.manage",
+            enforceGatewayDomain = true
+        )
+        if (boundPluginId == null) return deniedJson.orEmpty()
+        return RustCoreBridge.pluginsList()
+    }
 
     @JavascriptInterface
     fun pluginRead(id: String?, file: String?): String =
-        RustCoreBridge.pluginRead(id.orEmpty(), file.orEmpty())
+        pluginReadFor("", id, file)
+
+    @JavascriptInterface
+    fun pluginReadFor(callerToken: String?, id: String?, file: String?): String {
+        val (allowed, _) = BridgeReadPrivacyGuard.canReadPluginSource(contextRegistry, callerToken, id)
+        if (!allowed) return ""
+        return RustCoreBridge.pluginRead(id.orEmpty(), file.orEmpty())
+    }
 
     @JavascriptInterface
     fun readPluginAsync(reqId: String?, id: String?, file: String?) {
+        readPluginForAsync(reqId, "", id, file)
+    }
+
+    @JavascriptInterface
+    fun readPluginForAsync(reqId: String?, callerToken: String?, id: String?, file: String?) {
         val rid = reqId.orEmpty()
+        val tok = callerToken.orEmpty()
+        val targetId = id.orEmpty()
+        val targetFile = file.orEmpty()
         submitIo {
-            val res = JSONObject(RustCoreBridge.pluginReadResult(id.orEmpty(), file.orEmpty()))
+            val (allowed, deniedJson) = BridgeReadPrivacyGuard.canReadPluginSource(contextRegistry, tok, targetId)
+            if (!allowed) {
+                val rej = JSONObject(deniedJson ?: """{"ok":false,"denied":true}""").put("reqId", rid)
+                emitter.dispatchEventToJs("rpc.result", rej.toString())
+                return@submitIo
+            }
+            val res = JSONObject(RustCoreBridge.pluginReadResult(targetId, targetFile))
             res.put("reqId", rid)
             emitter.dispatchEventToJs("rpc.result", res.toString())
         }
@@ -532,7 +590,12 @@ class CarOSNativeBridge(
             enforceGatewayDomain = true
         )
         if (boundPluginId == null) return deniedJson.orEmpty()
-        return RustCoreBridge.pluginSetEnabledFor(boundPluginId, id.orEmpty(), enabled)
+        val target = id?.trim().orEmpty()
+        val out = RustCoreBridge.pluginSetEnabledFor(boundPluginId, target, enabled)
+        if (!enabled && runCatching { JSONObject(out).optBoolean("ok", false) }.getOrDefault(false)) {
+            contextRegistry.revokeBoundPluginFromHost(target)
+        }
+        return out
     }
 
     @JavascriptInterface
@@ -577,7 +640,12 @@ class CarOSNativeBridge(
             enforceGatewayDomain = true
         )
         if (boundPluginId == null) return deniedJson.orEmpty()
-        return RustCoreBridge.pluginDeleteFor(boundPluginId, id.orEmpty())
+        val target = id?.trim().orEmpty()
+        val out = RustCoreBridge.pluginDeleteFor(boundPluginId, target)
+        if (runCatching { JSONObject(out).optBoolean("ok", false) }.getOrDefault(false)) {
+            contextRegistry.revokeBoundPluginFromHost(target)
+        }
+        return out
     }
 
     @JavascriptInterface
@@ -607,10 +675,17 @@ class CarOSNativeBridge(
     ): String = """{"ok":false,"error":"DiCore 安全沙箱已禁用未签名动态 DEX 执行"}"""
 
     @JavascriptInterface
-    fun privilegeStatus(pluginIdOrToken: String?): String {
-        val resolved = contextRegistry.resolveBoundPluginId(pluginIdOrToken) ?: pluginIdOrToken.orEmpty()
-        return RustCoreBridge.privilegeStatus(resolved, systemDelegate.buildPrivilegeCoreJson())
-    }
+    fun privilegeStatus(callerToken: String?): String =
+        privilegeStatusFor(callerToken, "")
+
+    @JavascriptInterface
+    fun privilegeStatusFor(callerToken: String?, targetPluginId: String?): String =
+        BridgeReadPrivacyGuard.executePrivilegeStatusFor(
+            contextRegistry,
+            systemDelegate,
+            callerToken,
+            targetPluginId
+        )
 
     @JavascriptInterface
     fun privilegeMatrix(callerToken: String?): String {
@@ -834,7 +909,14 @@ class CarOSNativeBridge(
     }
 
     @JavascriptInterface
-    fun mediaVolume(stream: Int): Int = systemDelegate.getMediaVolume(stream)
+    fun mediaVolume(stream: Int): Int = mediaVolumeFor("", stream)
+
+    @JavascriptInterface
+    fun mediaVolumeFor(callerToken: String?, stream: Int): Int {
+        val (allowed, _) = BridgeReadPrivacyGuard.verifyMusicReadAccess(contextRegistry, callerToken)
+        if (!allowed) return -1
+        return systemDelegate.getMediaVolume(stream)
+    }
 
     @JavascriptInterface
     fun setVolume(stream: Int, vol: Int): Int = setVolumeFor("", stream, vol)
@@ -858,7 +940,14 @@ class CarOSNativeBridge(
     }
 
     @JavascriptInterface
-    fun musicState(): String = systemDelegate.getMusicStateJson()
+    fun musicState(): String = musicStateFor("")
+
+    @JavascriptInterface
+    fun musicStateFor(callerToken: String?): String {
+        val (allowed, deniedJson) = BridgeReadPrivacyGuard.verifyMusicReadAccess(contextRegistry, callerToken)
+        if (!allowed) return deniedJson.orEmpty()
+        return systemDelegate.getMusicStateJson()
+    }
 
     @JavascriptInterface
     fun musicPlay(query: String?, artist: String?, mode: String?): String =

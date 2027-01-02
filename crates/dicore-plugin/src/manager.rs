@@ -174,7 +174,8 @@ impl PluginManager {
                 Some((name, path))
             })
             .collect();
-        dirs.sort_by_key(|(name, _)| name.to_ascii_lowercase());
+        // 核心内置插件（14 个 core-*）始终优先于第三方插件排序与挂载，从根源阻断字母序（如 aaa-*）抢注内置 AI 工具
+        dirs.sort_by_key(|(name, _)| (!is_bundled_core_plugin(name), name.to_ascii_lowercase()));
 
         let mut list = Vec::with_capacity(dirs.len());
         for (dir_id, dir_path) in dirs {

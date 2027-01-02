@@ -126,6 +126,78 @@
           : rawDocCreateNS(this, ns, qualifiedName, options);
       }, true, false, false);
     }
+    const FORBIDDEN_EMBED_HTML_RE = /<\s*\/?\s*(?:[a-zA-Z0-9_-]+\s*:\s*)?(?:iframe|frame|frameset|object|embed)\b/i;
+    function assertSafeHtmlMarkup(markup) {
+      const htmlStr = String(markup == null ? '' : markup);
+      if (htmlStr && RegExp_test(FORBIDDEN_EMBED_HTML_RE, htmlStr)) {
+        throw new Error('DiCore 安全沙箱禁止通过 HTML 注入子帧或外部嵌入容器');
+      }
+    }
+    function lockHtmlSetterOnProto(proto, propName) {
+      let cur = proto;
+      while (cur) {
+        const desc = Object_getOwnPropertyDescriptor(cur, propName);
+        if (desc && Object_hasOwn(desc, 'set') && typeof desc.set === 'function') {
+          const rawSet = Function_call.bind(desc.set);
+          const nextDesc = Object_create(null);
+          nextDesc.enumerable = !!desc.enumerable;
+          nextDesc.configurable = false;
+          if (Object_hasOwn(desc, 'get') && typeof desc.get === 'function') {
+            nextDesc.get = desc.get;
+          }
+          nextDesc.set = function (html) {
+            assertSafeHtmlMarkup(html);
+            return rawSet(this, html);
+          };
+          Object_defineProperty(cur, propName, nextDesc);
+          return;
+        }
+        cur = Object_getPrototypeOf(cur);
+      }
+    }
+    const elemProto = (typeof Element !== 'undefined' && Element && Element.prototype) ? Element.prototype : null;
+    if (elemProto) {
+      lockHtmlSetterOnProto(elemProto, 'innerHTML');
+      lockHtmlSetterOnProto(elemProto, 'outerHTML');
+      if (typeof elemProto.insertAdjacentHTML === 'function') {
+        const rawInsertAdjacentHTML = Function_call.bind(elemProto.insertAdjacentHTML);
+        defineOwnDataProp(elemProto, 'insertAdjacentHTML', function (position, text) {
+          assertSafeHtmlMarkup(text);
+          return rawInsertAdjacentHTML(this, position, text);
+        }, true, false, false);
+      }
+    }
+    if (typeof ShadowRoot !== 'undefined' && ShadowRoot && ShadowRoot.prototype) {
+      lockHtmlSetterOnProto(ShadowRoot.prototype, 'innerHTML');
+    }
+    if (typeof Range !== 'undefined' && Range && Range.prototype && typeof Range.prototype.createContextualFragment === 'function') {
+      const rawCreateFragment = Function_call.bind(Range.prototype.createContextualFragment);
+      defineOwnDataProp(Range.prototype, 'createContextualFragment', function (fragment) {
+        assertSafeHtmlMarkup(fragment);
+        return rawCreateFragment(this, fragment);
+      }, true, false, false);
+    }
+    if (typeof DOMParser !== 'undefined' && DOMParser && DOMParser.prototype && typeof DOMParser.prototype.parseFromString === 'function') {
+      const rawParseFromString = Function_call.bind(DOMParser.prototype.parseFromString);
+      defineOwnDataProp(DOMParser.prototype, 'parseFromString', function (str, type) {
+        assertSafeHtmlMarkup(str);
+        return rawParseFromString(this, str, type);
+      }, true, false, false);
+    }
+    if (docProto && typeof docProto.write === 'function') {
+      const rawDocWrite = Function_call.bind(docProto.write);
+      defineOwnDataProp(docProto, 'write', function (markup) {
+        assertSafeHtmlMarkup(markup);
+        return Function_apply(rawDocWrite, this, arguments);
+      }, true, false, false);
+    }
+    if (docProto && typeof docProto.writeln === 'function') {
+      const rawDocWriteln = Function_call.bind(docProto.writeln);
+      defineOwnDataProp(docProto, 'writeln', function (markup) {
+        assertSafeHtmlMarkup(markup);
+        return Function_apply(rawDocWriteln, this, arguments);
+      }, true, false, false);
+    }
   })();
 
   const sealedPromises = new WeakSet_Ctor();
@@ -261,11 +333,18 @@
     return res === undefined ? 'null' : res;
   }
 
-  // 将事件与异步 RPC 返回树递归克隆为无原型可写对象，并在数组实例上遮蔽不可枚举 then=undefined，彻底阻断 Object.prototype.then / Array.prototype.then 异步劫持。
+  // 将事件与异步 RPC 返回树递归克隆为纯数据无原型对象（剥离一切 function/symbol 并遮蔽不可枚举 then=undefined），彻底阻断 Thenable 异步劫持。
   function toNullProtoClone(val, seenSet) {
-    if (val === null || val === undefined || typeof val !== 'object') return val;
+    if (val === null || val === undefined) return val;
+    const valType = typeof val;
+    if (valType === 'function' || valType === 'symbol') return undefined;
+    if (valType !== 'object') return val;
     const seen = seenSet || new Set_Ctor();
-    if (Set_has(seen, val)) return createNullRecord();
+    if (Set_has(seen, val)) {
+      const cyc = createNullRecord();
+      defineOwnDataProp(cyc, 'then', undefined, false, false, false);
+      return cyc;
+    }
     Set_add(seen, val);
     try {
       if (Array_isArray(val)) {
@@ -280,7 +359,7 @@
           }
           defineOwnDataProp(arr, i, toNullProtoClone(elem, seen), true, true, true);
         }
-        defineOwnDataProp(arr, 'then', undefined, false, true, true);
+        defineOwnDataProp(arr, 'then', undefined, false, false, false);
         return arr;
       }
       const out = Object_create(null);
@@ -292,7 +371,12 @@
         let propVal;
         if (Object_hasOwn(desc, 'value')) propVal = desc.value;
         else if (Object_hasOwn(desc, 'get') && typeof desc.get === 'function') propVal = Function_apply(desc.get, val, []);
+        const pt = typeof propVal;
+        if (pt === 'function' || pt === 'symbol') continue;
         defineOwnDataProp(out, k, toNullProtoClone(propVal, seen), true, true, true);
+      }
+      if (!Object_hasOwn(out, 'then')) {
+        defineOwnDataProp(out, 'then', undefined, false, false, false);
       }
       return out;
     } finally {
@@ -349,6 +433,8 @@
   const activePluginIds = new Set_Ctor();
   const pluginTokenMap = new Map_Ctor();
   const pluginBydReadCache = new Map_Ctor();
+  const pluginMusicReadCache = new Map_Ctor();
+  const pluginAiProviderCache = new Map_Ctor();
   const modalOwners = new Map_Ctor();
   const aiTools = new Map_Ctor();
   const cleanups = new Map_Ctor();
@@ -357,6 +443,23 @@
   const noopDispose = () => {};
   let currentId = '';
   let rpcSeq = 1;
+
+  const CORE_BUILTIN_ID_SET = new Set_Ctor([
+    'core-ai-voice',
+    'core-energy-trip',
+    'core-music-card',
+    'core-quick-seats',
+    'core-settings-studio',
+    'core-soc-card',
+    'core-speed-rpm',
+    'core-steering-keys',
+    'core-time-weather',
+    'core-top-bar',
+    'core-trip-reports',
+    'core-tyre-compass',
+    'core-virtual-navbar',
+    'core-wiper-linkage'
+  ]);
 
   const BYD_READ_EVENTS = new Set_Ctor(['car.telemetry', 'car.peripherals', 'car.steering']);
 
@@ -419,31 +522,92 @@
     return Object_freeze(arr);
   }
 
-  // 刷新单插件 byd.read 布尔授权缓存（仅在挂载、权限变更与热重载时更新，日常 500ms 遥测广播零额外 JNI 开销）。
-  function refreshPluginBydReadGrant(pluginId, tokenOverride) {
+  function hasHostDomain(tok, domain) {
+    if (!tok || !native) return false;
+    if (typeof native.hasCapabilityFor === 'function') {
+      return !!native.hasCapabilityFor(tok, domain);
+    }
+    if (typeof native.privilegeStatus === 'function') {
+      const st = safeJsonParse(native.privilegeStatus(tok), createNullRecord());
+      const grantedArr = st && Object_hasOwn(st, 'granted') && Array_isArray(st.granted) ? st.granted : [];
+      for (let i = 0; i < grantedArr.length; i++) {
+        if (grantedArr[i] === domain) return true;
+      }
+    }
+    return false;
+  }
+
+  // 刷新单插件 byd.read / 媒体只读 / AI 工具提供方授权缓存（日常高频事件推送零额外 JNI 开销）。
+  function refreshPluginCapabilityCaches(pluginId, tokenOverride) {
     const pid = String_trim(String(pluginId || ''));
     if (!pid) return false;
     const tok = String(tokenOverride || Map_get(pluginTokenMap, pid) || '');
-    if (tok && native && typeof native.hasCapabilityFor === 'function') {
-      const ok = !!native.hasCapabilityFor(tok, 'byd.read');
-      Map_set(pluginBydReadCache, pid, ok);
-      return ok;
-    }
-    if (!native || typeof native.privilegeStatus !== 'function') {
+    if (!tok) {
       Map_set(pluginBydReadCache, pid, false);
+      Map_set(pluginMusicReadCache, pid, false);
+      Map_set(pluginAiProviderCache, pid, false);
       return false;
     }
-    const st = safeJsonParse(native.privilegeStatus(tok || pid), createNullRecord());
-    const grantedArr = st && Object_hasOwn(st, 'granted') && Array_isArray(st.granted) ? st.granted : [];
-    let allowed = false;
-    for (let i = 0; i < grantedArr.length; i++) {
-      if (grantedArr[i] === 'byd.read') {
-        allowed = true;
-        break;
-      }
+    const canBydRead = hasHostDomain(tok, 'byd.read');
+    const canCarProvider = hasHostDomain(tok, 'car.provider');
+    const canSysControl = hasHostDomain(tok, 'sys.control');
+    const canBydWrite = hasHostDomain(tok, 'byd.write');
+    Map_set(pluginBydReadCache, pid, canBydRead);
+    Map_set(pluginMusicReadCache, pid, canCarProvider || canSysControl);
+    Map_set(pluginAiProviderCache, pid, canSysControl || canBydWrite);
+    return canBydRead;
+  }
+
+  function refreshPluginBydReadGrant(pluginId, tokenOverride) {
+    return refreshPluginCapabilityCaches(pluginId, tokenOverride);
+  }
+
+  function getDashboardKv(k, def) {
+    const fallback = def == null ? '' : String(def);
+    if (!dashboardToken || !native || typeof native.getKvFor !== 'function') return fallback;
+    return native.getKvFor(dashboardToken, String(k || ''), fallback);
+  }
+
+  function getDashboardConfig() {
+    return safeJsonParse(
+      dashboardToken && native && typeof native.getConfigFor === 'function'
+        ? native.getConfigFor(dashboardToken)
+        : '{}',
+      createNullRecord()
+    );
+  }
+
+  function listHostPluginsInternal() {
+    if (!runtimeSecret || !native || typeof native.hostPluginsList !== 'function') return [];
+    const parsed = safeJsonParse(native.hostPluginsList(runtimeSecret), []);
+    return Array_isArray(parsed) ? parsed : [];
+  }
+
+  function readHostPluginFileInternal(id, file) {
+    if (!runtimeSecret || !native || typeof native.hostPluginRead !== 'function') return '';
+    return String(native.hostPluginRead(runtimeSecret, String(id || ''), String(file || 'plugin.js')) || '');
+  }
+
+  function canPluginReadKvEvent(pluginId, data) {
+    const key = (data && typeof data === 'object' && Object_hasOwn(data, 'key')) ? String(data.key || '') : '';
+    if (!key) return false;
+    const tok = String(Map_get(pluginTokenMap, pluginId) || '');
+    if (!tok || !native || typeof native.canReadKvFor !== 'function') return false;
+    return !!native.canReadKvFor(tok, key);
+  }
+
+  function canDeliverEventToPlugin(pluginId, evType, data) {
+    if (!pluginId || !Set_has(activePluginIds, pluginId)) return false;
+    if (Set_has(BYD_READ_EVENTS, evType) && Map_get(pluginBydReadCache, pluginId) !== true) {
+      return false;
     }
-    Map_set(pluginBydReadCache, pid, allowed);
-    return allowed;
+    if (evType === 'music.state' && Map_get(pluginMusicReadCache, pluginId) !== true) {
+      return false;
+    }
+    if (evType === 'kv.changed' && !canPluginReadKvEvent(pluginId, data)) {
+      return false;
+    }
+    return true;
   }
 
   function cloneFrozenMetadata(raw) {
@@ -475,11 +639,9 @@
         try { fn(data); } catch (e) { console.error('[EventErr]', evType, e); }
       });
     }
-    const needBydRead = Set_has(BYD_READ_EVENTS, evType);
     Map_forEach(mountedPlugins, (entry) => {
       const pid = (entry && entry.manifest && Object_hasOwn(entry.manifest, 'id')) ? String(entry.manifest.id || '') : '';
-      if (!pid || !Set_has(activePluginIds, pid)) return;
-      if (needBydRead && Map_get(pluginBydReadCache, pid) !== true) return;
+      if (!canDeliverEventToPlugin(pid, evType, data)) return;
       if (entry.instance && typeof entry.instance.onEvent === 'function') {
         try { inOwner(pid, () => entry.instance.onEvent(evType, data))(); } catch (e) { console.error('[PluginEventErr]', pid, e); }
       }
@@ -518,10 +680,8 @@
     if (!owner || !Set_has(activePluginIds, owner) || !evType || evType === 'rpc.result' || typeof fn !== 'function') {
       return noopDispose;
     }
-    const needBydRead = Set_has(BYD_READ_EVENTS, evType);
     const wrapped = (data) => {
-      if (!Set_has(activePluginIds, owner)) return;
-      if (needBydRead && Map_get(pluginBydReadCache, owner) !== true) return;
+      if (!canDeliverEventToPlugin(owner, evType, data)) return;
       try { inOwner(owner, () => fn(data))(); } catch (e) { console.error('[PluginEventErr]', owner, evType, e); }
     };
     const dispose = onInternal(evType, wrapped);
@@ -589,9 +749,10 @@
     return makeRpcFor(currentId, invoker);
   }
 
-  function readFileAsyncFor(ownerId, id, file) {
+  function readFileAsyncFor(ownerId, contextToken, id, file) {
     const owner = String(ownerId || currentId || '');
-    if (owner && !Set_has(activePluginIds, owner)) {
+    const tok = String(contextToken || '');
+    if (!tok || (owner && !Set_has(activePluginIds, owner))) {
       return sealSafePromise(Promise_reject(new Error('插件已卸载')));
     }
     if (owner && !Map_has(timers, owner)) Map_set(timers, owner, new Set_Ctor());
@@ -618,8 +779,8 @@
         }
       });
       try {
-        if (!native || typeof native.readPluginAsync !== 'function') throw new Error('当前宿主不支持异步读取插件');
-        native.readPluginAsync(reqId, String(id || ''), file || 'plugin.js');
+        if (!native || typeof native.readPluginForAsync !== 'function') throw new Error('当前宿主不支持异步读取插件');
+        native.readPluginForAsync(reqId, tok, String(id || ''), file || 'plugin.js');
       } catch (e) {
         clearTimeout_fn(timer);
         if (owner && Map_has(timers, owner)) Set_delete(Map_get(timers, owner), timer);
@@ -708,7 +869,7 @@
 
   function getActiveThemeObj() {
     const list = getThemesList();
-    const rawSlot = CarOS.kv.get('theme.slot', '5');
+    const rawSlot = getDashboardKv('theme.slot', '5');
     const slotId = Math.max(0, Math.min(list.length - 1, parseInt(rawSlot, 10) || 0));
     return list[slotId] || list[0] || {
       id: 5, name: '北欧森林', wallpaper: '../themes/wp_5.jpg', iconDir: '../themes/t5', darkTheme: false,
@@ -744,9 +905,9 @@
   }
 
   function syncSystemTheme() {
-    if(!native || !native.nightMode || CarOS.kv.get('ui.view_mode','manual')!=='follow') return;
+    if(!native || !native.nightMode || getDashboardKv('ui.view_mode','manual')!=='follow') return;
     const mode=native.nightMode()?'dark':'light';
-    if(CarOS.config.get().theme_mode!==mode) setDashboardUiConfig('theme_mode',mode);
+    if(getDashboardConfig().theme_mode!==mode) setDashboardUiConfig('theme_mode',mode);
   }
   onInternal('ai.voice_state',event=>{
     if(native && typeof native.voiceConversationActiveFor === 'function') {
@@ -785,7 +946,7 @@
     if(e.key==='ui.anim_on') document.body.classList.toggle('no-motion',e.value==='false');
   });
   function applyThemeFromConfig() {
-    const cfg = CarOS.config.get();
+    const cfg = getDashboardConfig();
     const theme = getActiveThemeObj();
     const isNightMode = cfg.theme_mode === 'dark';
     const isDarkSurface = isNightMode || !!theme.darkTheme;
@@ -840,7 +1001,7 @@
   }
 
   function applyVirtualNavBarFromKv(callerTok) {
-    const enabled = CarOS.kv.get('ui.virtual_navbar', '1') !== '0';
+    const enabled = getDashboardKv('ui.virtual_navbar', '1') !== '0';
     const stage = document.getElementById('root-stage');
     if (stage) stage.classList.toggle('no-vbar', !enabled);
     const tok = String(callerTok || dashboardToken || '');
@@ -962,8 +1123,16 @@
     if (!contextToken) return '';
     const list = categoryAppsFor(contextToken, kind);
     if (Object_hasOwn(list, 'denied') && list.denied === true) return '';
-    const saved = CarOS.kv.get('apps.default.'+kind,'');
-    const type = kind==='nav' ? (CarOS.config.get().nav_map || 'baidu') : '';
+    const saved = native && typeof native.getKvFor === 'function'
+      ? native.getKvFor(String(contextToken), 'apps.default.'+kind, '')
+      : '';
+    const cfg = safeJsonParse(
+      native && typeof native.getConfigFor === 'function'
+        ? native.getConfigFor(String(contextToken))
+        : '{}',
+      createNullRecord()
+    );
+    const type = kind==='nav' ? (cfg.nav_map || 'baidu') : '';
     const valid = Array_filter(list, a=>!type || mapApps[a.pkg]===type);
     if (Array_some(valid, a=>a.pkg===saved)) return saved;
     if (type==='baidu' && Array_some(valid, a=>a.pkg==='com.baidu.naviauto')) return 'com.baidu.naviauto';
@@ -1024,7 +1193,7 @@
     theme: defineFrozenRecord({
       list: getThemesList,
       current: () => {
-        const cfg = CarOS.config.get();
+        const cfg = getDashboardConfig();
         const t = getActiveThemeObj();
         const nightMode = cfg.theme_mode === 'dark';
         return defineFrozenRecord({
@@ -1051,7 +1220,7 @@
       learn: () => false,
       nav: () => false,
       setVirtualNavBar: unboundDeniedSync,
-      isVirtualNavBarEnabled: () => CarOS.kv.get('ui.virtual_navbar', '1') !== '0',
+      isVirtualNavBarEnabled: () => getDashboardKv('ui.virtual_navbar', '1') !== '0',
       status: unboundDeniedSync,
       openPage: () => false,
       oneClickAuthorize: unboundDeniedAsync,
@@ -1060,13 +1229,18 @@
       rebootApp: () => false
     }),
     config: defineFrozenRecord({
-      get: () => safeJsonParse(native ? native.getConfig() : '{}', createNullRecord()),
+      get: () => safeJsonParse(native && typeof native.getConfigFor === 'function' ? native.getConfigFor('') : '{}', createNullRecord()),
       set: unboundDeniedSync,
       saveAiApi: unboundDeniedAsync,
       fetchLlmModels: unboundDeniedAsync
     }),
     kv: defineFrozenRecord({
-      get: (k, def) => native ? native.getKv(String(k), def == null ? '' : String(def)) : (def || ''),
+      get: (k, def) => {
+        const fallback = def == null ? '' : String(def);
+        return native && typeof native.getKvFor === 'function'
+          ? native.getKvFor('', String(k || ''), fallback)
+          : fallback;
+      },
       set: unboundDeniedSync
     }),
     byd: defineFrozenRecord({
@@ -1079,7 +1253,7 @@
       searchFids: () => makeDeniedFrozenArray('byd.read')
     }),
     privilege: defineFrozenRecord({
-      status: () => safeJsonParse(native && native.privilegeStatus ? native.privilegeStatus('__dashboard__') : '{}', defineFrozenRecord({ ok: false })),
+      status: unboundDeniedSync,
       matrix: unboundDeniedSync,
       setPermission: unboundDeniedSync,
       getProp: unboundDeniedSync,
@@ -1090,10 +1264,10 @@
       exec: unboundDeniedAsync
     }),
     music: defineFrozenRecord({
-      state: () => safeJsonParse(native ? native.musicState() : '{}', createNullRecord()),
+      state: unboundDeniedSync,
       play: unboundDeniedSync,
       control: () => false,
-      volume: stream => native ? native.mediaVolume(stream) : -1,
+      volume: () => -1,
       setVolume: () => -1
     }),
     pip: defineFrozenRecord({
@@ -1121,8 +1295,8 @@
     launchApp: () => false,
     getLocation: unboundDeniedSync,
     plugins: defineFrozenRecord({
-      list: () => safeJsonParse(native ? native.pluginsList() : '[]', []),
-      readFile: (id, file) => native ? native.pluginRead(id, file || 'plugin.js') : '',
+      list: () => makeDeniedFrozenArray('plugin.manage'),
+      readFile: () => '',
       readFileAsync: unboundDeniedAsync,
       writeFileAsync: unboundDeniedAsync,
       writeFile: unboundDeniedSync,
@@ -1142,11 +1316,15 @@
     getAiTools: () => {
       const arr = [];
       Map_forEach(aiTools, (entry) => {
+        const ownerId = entry && entry.pluginId ? String(entry.pluginId) : '';
+        if (!ownerId || !Set_has(activePluginIds, ownerId) || Map_get(pluginAiProviderCache, ownerId) !== true) {
+          return;
+        }
         Array_push(arr, defineFrozenRecord({
           name: entry.name,
           description: entry.description,
           parameters: cloneFrozenMetadata(entry.parameters),
-          pluginId: entry.pluginId
+          pluginId: ownerId
         }));
       });
       defineOwnDataProp(arr, 'then', undefined, false, false, false);
@@ -1271,11 +1449,23 @@
   }
   function createScopedKv(contextToken) {
     return defineFrozenRecord(CarOS.kv, {
+      get: (k, def) => {
+        const fallback = def == null ? '' : String(def);
+        return native && typeof native.getKvFor === 'function'
+          ? native.getKvFor(contextToken, String(k || ''), fallback)
+          : fallback;
+      },
       set: (k, v) => setScopedKv(contextToken, k, v)
     });
   }
   function createScopedMusic(contextToken) {
     return defineFrozenRecord(CarOS.music, {
+      state: () => safeJsonParse(
+        native && typeof native.musicStateFor === 'function'
+          ? native.musicStateFor(contextToken)
+          : '{"ok":false,"denied":true}',
+        defineFrozenRecord({ ok: false, denied: true })
+      ),
       play: (q, artist, mode) => safeJsonParse(
         native && typeof native.musicPlayFor === 'function'
           ? native.musicPlayFor(contextToken, String(q || ''), String(artist || ''), String(mode || 'search'))
@@ -1283,11 +1473,18 @@
         defineFrozenRecord({ ok: false, denied: true })
       ),
       control: (cmd) => native && typeof native.musicControlFor === 'function' ? !!native.musicControlFor(contextToken, String(cmd || 'play_pause')) : false,
+      volume: (stream) => native && typeof native.mediaVolumeFor === 'function' ? native.mediaVolumeFor(contextToken, Number(stream)) : -1,
       setVolume: (stream, vol) => native && typeof native.setVolumeFor === 'function' ? native.setVolumeFor(contextToken, Number(stream), Number(vol)) : -1
     });
   }
   function createScopedConfig(contextToken, pluginId) {
     return defineFrozenRecord(CarOS.config, {
+      get: () => safeJsonParse(
+        native && typeof native.getConfigFor === 'function'
+          ? native.getConfigFor(contextToken)
+          : '{}',
+        createNullRecord()
+      ),
       set: (k, v) => {
         const keyStr = String(k || '');
         const valStr = String(v == null ? '' : v);
@@ -1385,19 +1582,69 @@
   }
   function createScopedPlugins(contextToken, pluginId, priv) {
     return defineFrozenRecord(CarOS.plugins, {
-      readFileAsync: (id, file) => readFileAsyncFor(pluginId, id, file),
+      list: () => {
+        const res = safeJsonParse(
+          native && typeof native.pluginsListFor === 'function'
+            ? native.pluginsListFor(contextToken)
+            : '{"ok":false,"denied":true}',
+          null
+        );
+        if (!Array_isArray(res)) return makeDeniedFrozenArray('plugin.manage');
+        defineOwnDataProp(res, 'then', undefined, false, false, false);
+        return Object_freeze(res);
+      },
+      readFile: (id, file) => native && typeof native.pluginReadFor === 'function'
+        ? String(native.pluginReadFor(contextToken, String(id || pluginId), file || 'plugin.js') || '')
+        : '',
+      readFileAsync: (id, file) => readFileAsyncFor(pluginId, contextToken, String(id || pluginId), file),
       writeFileAsync: (id, file, content) => sealSafePromise(Promise_then(makeRpcFor(pluginId, (reqId) => native.writePluginForAsync(reqId, contextToken, String(id || ''), file || 'plugin.js', content || '')), x => toNullProtoClone(x && Object_hasOwn(x, 'data') && x.data ? x.data : x))),
       writeFile: (id, file, content) => safeJsonParse(native && native.pluginWriteFor ? native.pluginWriteFor(contextToken, String(id || ''), file || 'plugin.js', content || '') : '{"ok":false}', defineFrozenRecord({ ok: false })),
       create: (spec) => safeJsonParse(native && native.pluginCreateFor ? native.pluginCreateFor(contextToken, safeJsonStringify(spec || createNullRecord())) : '{"ok":false}', defineFrozenRecord({ ok: false })),
-      setEnabled: (id, en) => safeJsonParse(native && native.pluginSetEnabledFor ? native.pluginSetEnabledFor(contextToken, String(id || ''), !!en) : '{"ok":false}', defineFrozenRecord({ ok: false })),
+      setEnabled: (id, en) => {
+        const target = String_trim(String(id || ''));
+        const flag = !!en;
+        const res = safeJsonParse(
+          native && native.pluginSetEnabledFor
+            ? native.pluginSetEnabledFor(contextToken, target, flag)
+            : '{"ok":false}',
+          defineFrozenRecord({ ok: false })
+        );
+        if (isResultOk(res) && target) {
+          if (!flag) {
+            unmountPlugin(target);
+            emitInternal('plugins.changed', defineFrozenRecord({ id: target, action: 'disabled', enabled: false, ok: true }));
+          } else {
+            hotReloadPlugin(target);
+          }
+        }
+        return res;
+      },
       rollback: (id) => safeJsonParse(native && native.pluginRollbackFor ? native.pluginRollbackFor(contextToken, String(id || '')) : '{"ok":false}', defineFrozenRecord({ ok: false })),
       resetBuiltin: (id) => safeJsonParse(native && native.pluginResetBuiltinFor ? native.pluginResetBuiltinFor(contextToken, String(id || '')) : '{"ok":false}', defineFrozenRecord({ ok: false })),
-      remove: (id) => safeJsonParse(native && native.pluginDeleteFor ? native.pluginDeleteFor(contextToken, String(id || '')) : '{"ok":false}', defineFrozenRecord({ ok: false })),
+      remove: (id) => {
+        const target = String_trim(String(id || ''));
+        const res = safeJsonParse(
+          native && native.pluginDeleteFor
+            ? native.pluginDeleteFor(contextToken, target)
+            : '{"ok":false}',
+          defineFrozenRecord({ ok: false })
+        );
+        if (isResultOk(res) && target) {
+          unmountPlugin(target);
+          emitInternal('plugins.changed', defineFrozenRecord({ id: target, action: 'removed', removed: true, ok: true }));
+        }
+        return res;
+      },
       installZipUrl: (url) => makeRpcFor(pluginId, (reqId) => native.pluginInstallZipUrlForAsync(reqId, contextToken, String(url || ''))),
       hotReload: (id) => reloadScopedPlugin(contextToken, pluginId, id),
       hotReloadAsync: (id) => sealSafePromise(Promise_resolve(reloadScopedPlugin(contextToken, pluginId, id))),
       reloadAll: () => reloadAllScopedPlugins(contextToken),
-      permissions: (targetId) => safeJsonParse(native && native.privilegeStatus ? native.privilegeStatus(String(targetId || pluginId)) : '{}', defineFrozenRecord({ ok: false })),
+      permissions: (targetId) => safeJsonParse(
+        native && typeof native.privilegeStatusFor === 'function'
+          ? native.privilegeStatusFor(contextToken, String(targetId || pluginId))
+          : '{"ok":false,"denied":true}',
+        defineFrozenRecord({ ok: false, denied: true })
+      ),
       matrix: priv.matrix,
       setPermission: priv.setPermission
     });
@@ -1548,6 +1795,8 @@
     Set_delete(activePluginIds, id);
     Map_delete(pluginTokenMap, id);
     Map_delete(pluginBydReadCache, id);
+    Map_delete(pluginMusicReadCache, id);
+    Map_delete(pluginAiProviderCache, id);
     if (native && typeof native.revokePluginContext === 'function') {
       try { native.revokePluginContext(runtimeSecret, id); } catch (_) {}
     }
@@ -1625,7 +1874,7 @@
       button.id = 'b-map-link';
       button.className = 'act-btn';
       button.textContent = '连接与授权';
-      button.onclick = () => native.configureMapLinkFor(contextToken, CarOS.config.get().nav_map || 'baidu');
+      button.onclick = () => native.configureMapLinkFor(contextToken, getDashboardConfig().nav_map || 'baidu');
       row.appendChild(title);
       row.appendChild(button);
       anchor.insertAdjacentElement('afterend', row);
@@ -1648,8 +1897,8 @@
       const entryName = (Object_hasOwn(manifest, 'entry') && manifest.entry) ? String(manifest.entry) : 'plugin.js';
       const styleName = (Object_hasOwn(manifest, 'style') && manifest.style) ? String(manifest.style) : '';
       const slotName = (Object_hasOwn(manifest, 'slot') && manifest.slot) ? String(manifest.slot) : '';
-      const code=CarOS.plugins.readFile(id,entryName);
-      const css=styleName ? CarOS.plugins.readFile(id,styleName) : '';
+      const code=readHostPluginFileInternal(id,entryName);
+      const css=styleName ? readHostPluginFileInternal(id,styleName) : '';
       if(!String_trim(String(code || ''))) throw new Error('插件入口为空');
       const bindRes=safeJsonParse(native && typeof native.bindPluginContext==='function' ? native.bindPluginContext(runtimeSecret,id) : '{}', defineFrozenRecord({ok:false}));
       if(!isResultOk(bindRes) || !Object_hasOwn(bindRes, 'contextToken') || !bindRes.contextToken) {
@@ -1673,8 +1922,13 @@
         registerAiTool:(name,description,parameters,handler)=>{
           const toolName = String_trim(String(name || ''));
           if (!toolName || typeof handler !== 'function') return false;
+          if (!Set_has(activePluginIds, id) || Map_get(pluginAiProviderCache, id) !== true) return false;
+          const isCallerBuiltin = Set_has(CORE_BUILTIN_ID_SET, id);
           const existing = Map_get(aiTools, toolName);
-          if (existing && existing.pluginId !== id) return false;
+          if (existing && existing.pluginId !== id) {
+            const existingIsBuiltin = Set_has(CORE_BUILTIN_ID_SET, existing.pluginId);
+            if (existingIsBuiltin || !isCallerBuiltin) return false;
+          }
           Map_set(aiTools, toolName, defineFrozenRecord({
             name: toolName,
             description: String(description || ''),
@@ -1705,6 +1959,8 @@
       Set_delete(activePluginIds, id);
       Map_delete(pluginTokenMap, id);
       Map_delete(pluginBydReadCache, id);
+      Map_delete(pluginMusicReadCache, id);
+      Map_delete(pluginAiProviderCache, id);
       if (native && typeof native.revokePluginContext === 'function') {
         try { native.revokePluginContext(runtimeSecret, id); } catch (_) {}
       }
@@ -1730,7 +1986,7 @@
       if(allowAutoRollback){
         const rb=safeJsonParse(native && typeof native.hostRollbackPluginOnMountError==='function' ? native.hostRollbackPluginOnMountError(runtimeSecret,id) : '{"ok":false}', defineFrozenRecord({ok:false}));
         if(isResultOk(rb)){
-          const refreshed=Array_find(CarOS.plugins.list(), p=>p && Object_hasOwn(p, 'id') && p.id===id);
+          const refreshed=Array_find(listHostPluginsInternal(), p=>p && Object_hasOwn(p, 'id') && p.id===id);
           const restored=refreshed && mountFor(refreshed,false);
           return defineFrozenRecord({ok:false,id,error:String(err),rolledBack:isResultOk(restored)});
         }
@@ -1740,7 +1996,7 @@
   }
 
   function hotReloadPlugin(id) {
-    const list = CarOS.plugins.list();
+    const list = listHostPluginsInternal();
     const manifest = Array_find(list, (p) => p && Object_hasOwn(p, 'id') && p.id === id);
     if (!manifest) {
       unmountPlugin(id);
@@ -1780,8 +2036,19 @@
     for (let i = 0; i < mountedIds.length; i++) {
       unmountPlugin(mountedIds[i]);
     }
-    const list = CarOS.plugins.list();
-    if (Array_isArray(list)) {
+    const rawList = listHostPluginsInternal();
+    if (Array_isArray(rawList)) {
+      const list = [];
+      for (let i = 0; i < rawList.length; i++) {
+        const m = rawList[i];
+        const mid = (m && Object_hasOwn(m, 'id')) ? String(m.id || '') : '';
+        if (mid && Set_has(CORE_BUILTIN_ID_SET, mid)) Array_push(list, m);
+      }
+      for (let i = 0; i < rawList.length; i++) {
+        const m = rawList[i];
+        const mid = (m && Object_hasOwn(m, 'id')) ? String(m.id || '') : '';
+        if (mid && !Set_has(CORE_BUILTIN_ID_SET, mid)) Array_push(list, m);
+      }
       for (let i = 0; i < list.length; i++) {
         const m = list[i];
         if (m && Object_hasOwn(m, 'id') && m.id) {
@@ -1798,7 +2065,7 @@
     const style=document.createElement('style');
     style.textContent='body.no-motion *,body.no-motion *::before,body.no-motion *::after{animation:none!important;transition:none!important}';
     document.head.appendChild(style);
-    document.body.classList.toggle('no-motion',CarOS.kv.get('ui.anim_on','true')==='false');
+    document.body.classList.toggle('no-motion',getDashboardKv('ui.anim_on','true')==='false');
     syncSystemTheme();
     applyVirtualNavBarFromKv();
     applyThemeFromConfig();
@@ -1806,13 +2073,13 @@
     // 由宿主引导层统一接管导航画中画冷启动，不依赖语音插件启停状态。
     window.__carosPipAutoBooted = true;
     bootAllPlugins();
-    if (CarOS.kv.get('nav.auto_pip', 'true') === 'true') {
+    if (getDashboardKv('nav.auto_pip', 'true') === 'true') {
       const openMap = (retry) => {
-        if(CarOS.kv.get('nav.auto_pip','true')!=='true') return;
+        if(getDashboardKv('nav.auto_pip','true')!=='true') return;
         const preferred=preferredAppFor(dashboardToken, 'nav');
         if(!preferred)return;
         const type=mapApps[preferred];
-        if(type!==CarOS.config.get().nav_map)setDashboardUiConfig('nav_map',type);
+        if(type!==getDashboardConfig().nav_map)setDashboardUiConfig('nav_map',type);
         const r = safeJsonParse(
           native && typeof native.pipOpenFor === 'function'
             ? native.pipOpenFor(dashboardToken, type || 'baidu')

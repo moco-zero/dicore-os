@@ -104,7 +104,7 @@ pub(crate) fn plugin_reset_builtin_for_in_runtime(
     rt.plugin_manager.reset_builtin(target_id, stock_files, now)
 }
 
-/// 经 `plugin.manage` 网关鉴权后删除第三方插件。
+/// 经 `plugin.manage` 网关鉴权后删除第三方插件，并同步清理其在权限网关中的残留覆盖记录。
 pub(crate) fn plugin_delete_for_in_runtime(
     rt: &mut DiCoreRuntime,
     caller: &str,
@@ -114,7 +114,9 @@ pub(crate) fn plugin_delete_for_in_runtime(
         return Ok(denied);
     }
     let now = rt.now_system_ms();
-    rt.plugin_manager.delete_plugin(target_id, now)
+    let res = rt.plugin_manager.delete_plugin(target_id, now)?;
+    let _ = rt.gateway.purge_deleted_plugin(target_id);
+    Ok(res)
 }
 
 /// JNI 出口：带 `callerPluginId` 强制校验 `plugin.manage` 的插件文件原子写入。

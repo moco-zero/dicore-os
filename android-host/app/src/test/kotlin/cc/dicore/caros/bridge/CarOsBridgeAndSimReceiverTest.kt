@@ -78,7 +78,8 @@ class CarOsBridgeAndSimReceiverTest {
             emitter = emitter
         )
 
-        // 1. getConfig / saveAiApiSettings 密钥脱敏与 setConfig 明文密钥硬拒绝校验
+        // 1. getConfig / getConfigFor / saveAiApiSettings 密钥脱敏、读侧隐私分层与 setConfig 明文密钥硬拒绝校验
+        val settingsToken = bridge.issueHostPluginContext("core-settings-studio")
         assertFalse(JSONObject(bridge.setConfig("api_key", "sk-directBlocked")).optBoolean("ok", true))
         assertTrue(
             JSONObject(
@@ -87,20 +88,24 @@ class CarOsBridgeAndSimReceiverTest {
                 )
             ).optBoolean("ok", false)
         )
-        val cfgText = bridge.getConfig()
+        val unboundCfg = JSONObject(bridge.getConfig())
+        assertFalse("未绑定 getConfig 严禁暴露网关地址或密钥配置态", unboundCfg.has("base_url") || unboundCfg.has("api_key_set"))
+        assertEquals("https://api.deepseek.com", unboundCfg.optString("default_base_url"))
+
+        val cfgText = bridge.getConfigFor(settingsToken)
         val cfg = JSONObject(cfgText)
         assertEquals("https://api.deepseek.com", cfg.optString("base_url"))
         assertTrue(cfg.optBoolean("api_key_set"))
-        assertFalse("getConfig 严禁回传明文 API Key", cfgText.contains("sk-testSecretKeyShouldNotLeak"))
+        assertFalse("getConfigFor 严禁回传明文 API Key", cfgText.contains("sk-testSecretKeyShouldNotLeak"))
 
-        // 2. getKv / setKvFor 默认主题与横屏策略校验（未绑定旧版 setKv 硬拒绝）
-        val settingsToken = bridge.issueHostPluginContext("core-settings-studio")
-        assertEquals("5", bridge.getKv("theme.slot", "0"))
-        assertEquals("true", bridge.getKv("ui.force_land", "false"))
+        // 2. getKv / getKvFor / setKvFor 默认主题与横屏策略校验（未绑定旧版 getKv 返回默认值，setKv 硬拒绝）
+        assertEquals("0", bridge.getKv("theme.slot", "0"))
+        assertEquals("5", bridge.getKvFor(settingsToken, "theme.slot", "0"))
+        assertEquals("true", bridge.getKvFor(settingsToken, "ui.force_land", "false"))
         assertTrue("未绑定旧 setKv 必须被硬拒绝", JSONObject(bridge.setKv("theme.slot", "9")).optBoolean("forgedCaller", false))
-        assertEquals("5", bridge.getKv("theme.slot", "0"))
+        assertEquals("5", bridge.getKvFor(settingsToken, "theme.slot", "0"))
         assertTrue(JSONObject(bridge.setKvFor(settingsToken, "theme.slot", "9")).optBoolean("ok", false))
-        assertEquals("9", bridge.getKv("theme.slot", "5"))
+        assertEquals("9", bridge.getKvFor(settingsToken, "theme.slot", "5"))
 
         // 3. bydTelemetryFor 45+ 标准字段与胎压单位契约校验（未绑定旧版 bydTelemetry 硬拒绝）
         assertTrue(JSONObject(bridge.bydTelemetry()).optBoolean("forgedCaller", false))
@@ -111,19 +116,21 @@ class CarOsBridgeAndSimReceiverTest {
         assertEquals("face", tel.optString("acWindMode"))
         assertTrue("标准遥测字段数必须 >= 45", tel.length() >= 45)
 
-        // 4. pluginsList 解包全部 14 个原版 core-* 内置插件与品牌白名单校验
-        val pluginsArr = JSONArray(bridge.pluginsList())
+        // 4. pluginsListFor 解包全部 14 个原版 core-* 内置插件与品牌白名单校验（未绑定旧入口硬拒绝）
+        assertTrue(JSONObject(bridge.pluginsList()).optBoolean("forgedCaller", false))
+        assertEquals("", bridge.pluginRead("core-settings-studio", "plugin.js"))
+        val pluginsArr = JSONArray(bridge.pluginsListFor(settingsToken))
         assertEquals("必须完整解包全部 14 个核心内置插件", 14, pluginsArr.length())
         val unpackedIds = (0 until pluginsArr.length())
             .map { pluginsArr.getJSONObject(it).getString("id") }
             .toSet()
         assertEquals(PluginAssetUnpacker.CORE_BUILTIN_IDS.toSet(), unpackedIds)
 
-        val settingsJs = bridge.pluginRead("core-settings-studio", "plugin.js")
+        val settingsJs = bridge.pluginReadFor(settingsToken, "core-settings-studio", "plugin.js")
         assertTrue(settingsJs.contains("DiCore / 迪核 CarOS"))
         assertTrue(settingsJs.contains("cc.dicore.caros"))
 
-        val steeringJs = bridge.pluginRead("core-steering-keys", "plugin.js")
+        val steeringJs = bridge.pluginReadFor(settingsToken, "core-steering-keys", "plugin.js")
         assertTrue(steeringJs.contains("api.launchApp('cc.dicore.caros')"))
 
         // 5. setMapHoleRectFor CSS 像素转物理像素与 setMapPassThroughFor(false) 防穿透锁（未绑定旧入口硬拒绝）
@@ -407,9 +414,10 @@ class CarOsBridgeAndSimReceiverTest {
             val dashTok = bridge.issueHostPluginContext("__dashboard__")
             val settingsTok = bridge.issueHostPluginContext("core-settings-studio")
 
-            // 1. setKvFor 分层命名空间隔离：0 权限插件仅允许写 plugin.tp-zero-card.*，严禁写宿主/核心命名空间或其他插件前缀
+            // 1. setKvFor / getKvFor 分层命名空间隔离：0 权限插件仅允许读写 plugin.tp-zero-card.*，严禁读写宿主/核心命名空间或其他插件前缀
             assertTrue(JSONObject(bridge.setKvFor(zeroTok, "plugin.tp-zero-card.city", "深圳")).optBoolean("ok", false))
-            assertEquals("深圳", bridge.getKv("plugin.tp-zero-card.city", ""))
+            assertEquals("fallback", bridge.getKv("plugin.tp-zero-card.city", "fallback"))
+            assertEquals("深圳", bridge.getKvFor(zeroTok, "plugin.tp-zero-card.city", ""))
 
             val blockedHostKeys = listOf(
                 "keys.bindings", "linkage.custom_rules", "nav.intercept_oem_home",
