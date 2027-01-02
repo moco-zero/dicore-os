@@ -30,8 +30,9 @@ class BydBridgeDelegate(
         RustCoreBridge.searchBydFids(keyword, limit)
 
     private fun dispatchImmediateRealTelemetryDelta() {
+        if (!emitter.isTelemetryDispatchActive()) return
         val delta = bydRawBridge.sampleRealTelemetryDeltaOnWorker(force = true)
-        if (delta != null) {
+        if (delta != null && emitter.isTelemetryDispatchActive()) {
             emitter.dispatchEventToJs("car.telemetry", delta.telemetryJson)
             if (delta.peripheralChanged) {
                 emitter.dispatchEventToJs("car.peripherals", delta.telemetryJson)

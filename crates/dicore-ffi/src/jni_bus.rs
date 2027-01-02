@@ -30,9 +30,7 @@ pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeGetBydTelem
             snap.ts = now;
             snap.trip_seconds = now.saturating_sub(boot) / 1000;
             snap.feature_count = rt.feature_index.len();
-            serde_json::to_value(&*snap).map_err(|e| DiCoreError::InvalidPayload {
-                reason: format!("遥测序列化失败: {e}"),
-            })
+            snap.to_frontend_value()
         })
     });
     into_jstring(&env, &out)
@@ -65,17 +63,17 @@ pub(crate) fn build_byd_capabilities_in_runtime(rt: &DiCoreRuntime, priv_val: &V
         .values()
         .any(|st| st.trim() == "可读" || st.trim() == "无有效值");
     let sdk_control_ready = !snap.control_restricted;
+    // LocalADB 仅在 BydAutoController::readFeature 提供 dumpsys auto 只读回退，无车控写入通道；
+    // 因此 uid2000_ready 仅可提升 genericReadReady，严禁在 snap.control_restricted == true 时虚报 genericWriteReady 或清除 controlRestricted。
     let generic_read_ready = !byd_sdk || uid2000_ready || sdk_control_ready || has_any_read_channel;
-    let generic_write_ready = !byd_sdk || uid2000_ready || sdk_control_ready;
+    let generic_write_ready = !byd_sdk || sdk_control_ready;
     let control_restricted = if byd_sdk {
-        snap.control_restricted && !uid2000_ready
+        snap.control_restricted
     } else {
         false
     };
     let control_channel = if !byd_sdk {
         "Sim"
-    } else if snap.control_restricted && uid2000_ready {
-        "LocalADB"
     } else {
         snap.control_channel.as_str()
     };
@@ -265,9 +263,7 @@ pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeApplyRealSi
         })?;
         with_global_runtime(|rt| {
             rt.merge_real_signals_patch(&patch);
-            serde_json::to_value(rt.sim_car.snapshot()).map_err(|e| DiCoreError::InvalidPayload {
-                reason: format!("序列化真车快照失败: {e}"),
-            })
+            rt.sim_car.snapshot().to_frontend_value()
         })
     });
     into_jstring(&env, &out)

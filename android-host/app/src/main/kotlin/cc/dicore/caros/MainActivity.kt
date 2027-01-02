@@ -518,6 +518,8 @@ class MainActivity : Activity(), HostEventEmitter {
         studioWindow.updateThemeJson(themeJson)
     }
 
+    override fun isTelemetryDispatchActive(): Boolean = telemetryLoopActive
+
     override fun onVehicleControlDispatched() {
         restoreFastRealCarPollingOnWakeup()
         if (!::bydRawBridge.isInitialized) return

@@ -1,6 +1,6 @@
 //! 100% 对齐原版 `car.telemetry` / `SimCar` 的 50+ 项标准驼峰车况遥测 JSON 契约模型。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -45,11 +45,11 @@ impl ControlAccessSnapshot {
         !(self.ac || self.setting || self.charging || self.vehicle)
     }
 
-    /// 根据真车 `auto` 服务分组读取状态表派生四域车控权限（严禁在 `"无服务"` / `"未授权"` 下产生假阳）。
+    /// 根据真车 `auto` 服务分组读取状态表派生四域车控权限（显式白名单：仅 `"可读"` / `"无有效值"` 视为通道有效响应，严禁在 `"响应无效"` / `"读取失败"` / `"未授权"` / `"无服务"` 下产生假阳）。
     pub fn from_real_channels(channels: &BTreeMap<String, String>) -> Self {
         Self {
             ac: is_channel_domain_authorized(channels, &["climate"]),
-            setting: is_channel_domain_authorized(channels, &["seats", "headlight"]),
+            setting: is_setting_domain_authorized(channels),
             charging: is_channel_domain_authorized(channels, &["energy"]),
             vehicle: is_channel_domain_authorized(channels, &["doors", "light", "drive"]),
         }
@@ -62,20 +62,49 @@ impl Default for ControlAccessSnapshot {
     }
 }
 
+#[inline]
+fn is_hard_denied_channel_state(st: &str) -> bool {
+    matches!(st, "未授权" | "无服务" | "无接口")
+}
+
+#[inline]
+fn is_valid_sampled_channel_state(st: &str) -> bool {
+    matches!(st, "可读" | "无有效值")
+}
+
 fn is_channel_domain_authorized(channels: &BTreeMap<String, String>, groups: &[&str]) -> bool {
-    let mut has_polled_group = false;
+    let mut has_valid_group = false;
     for &grp in groups {
         if let Some(raw) = channels.get(grp) {
             let st = raw.trim();
-            if matches!(st, "未授权" | "无服务" | "无接口") {
+            if is_hard_denied_channel_state(st) {
                 return false;
             }
-            if !st.is_empty() && !matches!(st, "无字段" | "等待读取" | "模拟车机") {
-                has_polled_group = true;
+            if is_valid_sampled_channel_state(st) {
+                has_valid_group = true;
             }
         }
     }
-    has_polled_group
+    has_valid_group
+}
+
+fn is_setting_domain_authorized(channels: &BTreeMap<String, String>) -> bool {
+    let seats = channels.get("seats").map_or("", |s| s.trim());
+    let headlight = channels.get("headlight").map_or("", |s| s.trim());
+    if is_hard_denied_channel_state(seats) || is_hard_denied_channel_state(headlight) {
+        return false;
+    }
+    if is_valid_sampled_channel_state(seats) || is_valid_sampled_channel_state(headlight) {
+        return true;
+    }
+    if (seats.is_empty() || seats == "无字段") && (headlight.is_empty() || headlight == "无字段")
+    {
+        let energy = channels.get("energy").map_or("", |s| s.trim());
+        if !is_hard_denied_channel_state(energy) && energy == "可读" {
+            return true;
+        }
+    }
+    false
 }
 
 /// 面向前端 14 个内置插件（`CarOS.byd.telemetry()` 与 `car.telemetry` 事件）的标准全量车况快照。
@@ -255,6 +284,9 @@ pub struct TelemetrySnapshot {
     pub heading_deg: Option<f64>,
     /// 各车辆子系统采样通道状态表。
     pub channel_status: BTreeMap<String, String>,
+    /// 真车模式（`byd_sdk == true`）下已由硬件真实采样或真实行程源派生的字段集合（不直接输出至 JSON）。
+    #[serde(skip)]
+    pub real_observed_fields: BTreeSet<String>,
 }
 
 impl Default for TelemetrySnapshot {
@@ -358,22 +390,34 @@ impl Default for TelemetrySnapshot {
             altitude_m: None,
             heading_deg: None,
             channel_status,
+            real_observed_fields: BTreeSet::new(),
         }
     }
 }
 
 impl TelemetrySnapshot {
-    /// 按硬件模式（模拟态 vs 真车反射态）初始化车控权限态与默认通道状态，确保真车冷启动未采样前零假阳。
+    /// 按硬件模式（模拟态 vs 真车反射态）初始化车控权限态、空占位值与观测掩码，确保真车冷启动零 `SimCar` 假数据污染。
     pub fn configure_hardware_mode(&mut self, byd_sdk: bool) {
         self.byd_sdk = byd_sdk;
+        self.real_observed_fields.clear();
         if byd_sdk {
+            self.tyre_fl = "--".to_string();
+            self.tyre_fr = "--".to_string();
+            self.tyre_rl = "--".to_string();
+            self.tyre_rr = "--".to_string();
+            self.trip_km = 0.0;
+            self.trip_hev_km = 0.0;
+            self.trip_elec_kwh = 0.0;
+            self.trip_fuel_l = 0.0;
+            self.trip_source = "等待读取".to_string();
             self.control_channel = "SDK".to_string();
             self.control_access = ControlAccessSnapshot::all_denied();
             self.control_restricted = true;
+            self.mem_used_pct = None;
+            self.altitude_m = None;
+            self.heading_deg = None;
             for val in self.channel_status.values_mut() {
-                if val == "模拟车机" {
-                    *val = "等待读取".to_string();
-                }
+                *val = "等待读取".to_string();
             }
         } else {
             self.control_channel = "Sim".to_string();

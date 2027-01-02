@@ -877,13 +877,16 @@ fn test_l2_real_car_control_access_capabilities_and_env_altitude_heading() {
     assert_eq!(active_caps.get("genericWriteReady"), Some(&json!(true)));
     assert_eq!(active_caps.get("controlChannel"), Some(&json!("SDK")));
 
-    // 3. 若 autoService == null 全组无服务，但 uid2000Ready == true 时，capabilities 回退 LocalADB 特权读写就绪
+    // 3. 若 autoService == null 全组无服务，即使 uid2000Ready == true，也仅可提升只读 genericReadReady，严禁虚报 genericWriteReady 或清除 controlRestricted
     rt.merge_real_signals_patch(&json!({
         "controlAccess": {"ac": false, "setting": false, "charging": false, "vehicle": false},
         "channelStatus": {
             "climate": "无服务",
             "seats": "无服务",
+            "headlight": "无服务",
             "energy": "无服务",
+            "doors": "无服务",
+            "light": "无服务",
             "drive": "无服务"
         }
     }));
@@ -894,6 +897,10 @@ fn test_l2_real_car_control_access_capabilities_and_env_altitude_heading() {
         Some(&json!(true))
     );
     assert_eq!(
+        restricted_no_adb.get("genericReadReady"),
+        Some(&json!(false))
+    );
+    assert_eq!(
         restricted_no_adb.get("genericWriteReady"),
         Some(&json!(false))
     );
@@ -901,15 +908,69 @@ fn test_l2_real_car_control_access_capabilities_and_env_altitude_heading() {
     let restricted_with_adb =
         build_byd_capabilities_in_runtime(&rt, &json!({"uid2000Ready": true}));
     assert_eq!(
-        restricted_with_adb.get("controlRestricted"),
-        Some(&json!(false))
+        restricted_with_adb.get("genericReadReady"),
+        Some(&json!(true))
     );
     assert_eq!(
         restricted_with_adb.get("genericWriteReady"),
+        Some(&json!(false)),
+        "LocalADB 无车控写通道，严禁在 controlRestricted=true 时虚报 genericWriteReady=true"
+    );
+    assert_eq!(
+        restricted_with_adb.get("controlRestricted"),
         Some(&json!(true))
     );
     assert_eq!(
         restricted_with_adb.get("controlChannel"),
-        Some(&json!("LocalADB"))
+        Some(&json!("SDK"))
     );
+
+    // 4. P1-CAR2: 验证磁盘存在 sim_car.json 模拟存档时，切入真车模式绝不混入模拟假数据，且首拍未读里程绝不造成后续跳变
+    let tmp_dir = env::temp_dir().join("dicore_test_p1_car2_zero_fake");
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).expect("创建临时目录应成功");
+    fs::write(
+        tmp_dir.join("sim_car.json"),
+        r#"{"totalKm":66729.0,"soc":78,"maintRemainKm":5265,"tyreFL":"2.15bar"}"#,
+    )
+    .expect("写入模拟存档应成功");
+
+    rt.init_with_options(KernelInitOptions {
+        use_mock_source: false,
+        files_dir: Some(tmp_dir.to_string_lossy().to_string()),
+        ..KernelInitOptions::default()
+    });
+    let cold_json = rt
+        .sim_car
+        .snapshot()
+        .to_frontend_value()
+        .expect("真车冷启动快照序列化应成功");
+    assert_eq!(cold_json.get("tyreFL"), Some(&json!("--")));
+    assert!(cold_json.get("totalKm").is_none());
+    assert!(cold_json.get("soc").is_none());
+    assert!(cold_json.get("maintRemainKm").is_none());
+
+    // 首拍仅上报车速 0 与挡位 P（恰好与结构体初值一致），必须因 real_observed_fields 翻转立即产出增量帧，且不锁假里程基线
+    let first_delta = rt
+        .apply_real_signals_patch_delta(&json!({"speed": 0, "gear": "P"}), false)
+        .expect("首拍增量计算应成功")
+        .expect("首次观测到 speed=0/gear=P 必须触发增量推送");
+    let first_parsed: serde_json::Value =
+        serde_json::from_str(&first_delta.telemetry_json).expect("解析增量 JSON 应成功");
+    assert_eq!(first_parsed.get("speed"), Some(&json!(0)));
+    assert_eq!(first_parsed.get("gear"), Some(&json!("P")));
+    assert!(first_parsed.get("totalKm").is_none());
+
+    // 第 2 拍真实总里程 42_000.0 km（< 66729）到达，第 3 拍 42_003.6 km -> tripKm 必须精确等于 3.6 km（零跳变、零死锁）
+    let _ = rt.apply_real_signals_patch_delta(&json!({"totalKm": 42_000.0}), false);
+    let third_delta = rt
+        .apply_real_signals_patch_delta(&json!({"totalKm": 42_003.6}), false)
+        .expect("第 3 拍增量计算应成功")
+        .expect("总里程推进 3.6km 必须产出增量帧");
+    let third_parsed: serde_json::Value =
+        serde_json::from_str(&third_delta.telemetry_json).expect("解析第 3 拍 JSON 应成功");
+    assert_eq!(third_parsed.get("tripKm"), Some(&json!(3.6)));
+    assert_eq!(third_parsed.get("tripSource"), Some(&json!("原车里程")));
+
+    let _ = fs::remove_dir_all(&tmp_dir);
 }

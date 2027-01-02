@@ -119,6 +119,7 @@ impl TelemetrySnapshot {
             altitude_m,
             heading_deg,
             channel_status,
+            real_observed_fields,
         } = self;
         let _ = ts;
 
@@ -204,6 +205,7 @@ impl TelemetrySnapshot {
             k.hash(&mut h);
             v.hash(&mut h);
         }
+        real_observed_fields.hash(&mut h);
         h.finish()
     }
 
@@ -288,5 +290,6 @@ impl TelemetrySnapshot {
             && self.altitude_m.map(normalize_f64_bits) == other.altitude_m.map(normalize_f64_bits)
             && self.heading_deg.map(normalize_f64_bits) == other.heading_deg.map(normalize_f64_bits)
             && self.channel_status == other.channel_status
+            && self.real_observed_fields == other.real_observed_fields
     }
 }

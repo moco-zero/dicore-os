@@ -28,6 +28,28 @@ internal object JvmFallbackState {
     )
     private val TRUSTED_DASHBOARD_DOMAINS = setOf("byd.read", "byd.write", "car.provider", "net.access")
     private val DEFAULT_READONLY_DOMAINS = setOf("byd.read", "car.provider")
+    private val ALWAYS_EMITTED_REAL_CAR_FIELDS = setOf(
+        "bydSdk",
+        "controlChannel",
+        "controlRestricted",
+        "controlAccess",
+        "featureCount",
+        "ts",
+        "tripId",
+        "tripSeconds",
+        "tripSource",
+        "wifiSsid",
+        "brightnessPct",
+        "memUsedPct",
+        "altitudeM",
+        "headingDeg",
+        "channelStatus",
+        "screenOn",
+        "tyreFL",
+        "tyreFR",
+        "tyreRL",
+        "tyreRR"
+    )
 
     @Volatile
     var telemetryActive: Boolean = true
@@ -45,9 +67,17 @@ internal object JvmFallbackState {
     private var speechKeySecret: String = ""
     private var speechKeyOrigin: String = ""
     private var simTelemetry = buildDefaultTelemetry()
+    private val realObservedFields = HashSet<String>()
     private val permOverrides = ConcurrentHashMap<String, String>()
     private val reflectedFids = ConcurrentHashMap<String, Int>()
     private var sessionBaseTotalKm: Double? = null
+    private var sessionBaseHevKm: Double? = null
+    private var sessionBaseElecKwh: Double? = null
+    private var sessionBaseFuelL: Double? = null
+    private var prevObservedSoc: Double? = null
+    private var accumSocDropPct: Double = 0.0
+    private var prevObservedFuelPct: Double? = null
+    private var accumFuelDropPct: Double = 0.0
     private var lastPushedSemanticSig: String? = null
     private var lastPushedPeripheralSig: String = ""
 
@@ -65,7 +95,8 @@ internal object JvmFallbackState {
             dir.mkdirs()
             boundFilesDir = dir
             val simFile = File(dir, "sim_car.json")
-            if (simFile.isFile) {
+            // 真车模式严禁混入磁盘 sim_car.json 模拟假数据存档
+            if (mock && simFile.isFile) {
                 runCatching {
                     val disk = JSONObject(simFile.readText(Charsets.UTF_8))
                     val keys = disk.keys()
@@ -144,8 +175,29 @@ internal object JvmFallbackState {
     }
 
     private fun configureTelemetryHardwareModeLocked(bydSdk: Boolean) {
+        realObservedFields.clear()
+        sessionBaseTotalKm = null
+        sessionBaseHevKm = null
+        sessionBaseElecKwh = null
+        sessionBaseFuelL = null
+        prevObservedSoc = null
+        accumSocDropPct = 0.0
+        prevObservedFuelPct = null
+        accumFuelDropPct = 0.0
         simTelemetry.put("bydSdk", bydSdk)
         if (bydSdk) {
+            simTelemetry.put("tyreFL", "--")
+            simTelemetry.put("tyreFR", "--")
+            simTelemetry.put("tyreRL", "--")
+            simTelemetry.put("tyreRR", "--")
+            simTelemetry.put("tripKm", 0.0)
+            simTelemetry.put("tripHevKm", 0.0)
+            simTelemetry.put("tripElecKwh", 0.0)
+            simTelemetry.put("tripFuelL", 0.0)
+            simTelemetry.put("tripSource", "等待读取")
+            simTelemetry.remove("memUsedPct")
+            simTelemetry.remove("altitudeM")
+            simTelemetry.remove("headingDeg")
             simTelemetry.put("controlChannel", "SDK")
             simTelemetry.put("controlRestricted", true)
             simTelemetry.put(
@@ -263,14 +315,11 @@ internal object JvmFallbackState {
             }
         }
         val sdkControlReady = !snapRestricted
+        // LocalADB 仅支持 readFeature 只读回退，严禁在 snapRestricted == true 时虚报 genericWriteReady 或清除 controlRestricted
         val genericReadReady = !bydSdk || uid2000Ready || sdkControlReady || hasAnyReadChannel
-        val genericWriteReady = !bydSdk || uid2000Ready || sdkControlReady
-        val controlRestricted = if (bydSdk) snapRestricted && !uid2000Ready else false
-        val controlChannel = when {
-            !bydSdk -> "Sim"
-            snapRestricted && uid2000Ready -> "LocalADB"
-            else -> simTelemetry.optString("controlChannel", "SDK")
-        }
+        val genericWriteReady = !bydSdk || sdkControlReady
+        val controlRestricted = if (bydSdk) snapRestricted else false
+        val controlChannel = if (!bydSdk) "Sim" else simTelemetry.optString("controlChannel", "SDK")
         return JSONObject()
             .put("bydSdk", bydSdk)
             .put("featureCount", simTelemetry.optInt("featureCount", 66))
@@ -294,7 +343,18 @@ internal object JvmFallbackState {
     @Synchronized
     fun getTelemetryJson(): String {
         simTelemetry.put("ts", System.currentTimeMillis())
-        return simTelemetry.toString()
+        if (!simTelemetry.optBoolean("bydSdk", false)) {
+            return simTelemetry.toString()
+        }
+        val filtered = JSONObject()
+        val it = simTelemetry.keys()
+        while (it.hasNext()) {
+            val k = it.next()
+            if (k in ALWAYS_EMITTED_REAL_CAR_FIELDS || k in realObservedFields) {
+                filtered.put(k, simTelemetry.get(k))
+            }
+        }
+        return filtered.toString()
     }
 
     @Synchronized
@@ -324,8 +384,12 @@ internal object JvmFallbackState {
     private fun buildSemanticTelemetrySignature(t: JSONObject): String {
         val isParkedIdle = t.optString("gear").equals("P", ignoreCase = true) &&
             t.optInt("speed", 0) == 0
-        val keys = t.keys().asSequence().filter { it != "ts" }.sorted().toList()
-        val sb = StringBuilder(256)
+        val bydSdk = t.optBoolean("bydSdk", false)
+        val keys = t.keys().asSequence()
+            .filter { k -> k != "ts" && (!bydSdk || k in ALWAYS_EMITTED_REAL_CAR_FIELDS || k in realObservedFields) }
+            .sorted()
+            .toList()
+        val sb = StringBuilder(320)
         for (k in keys) {
             sb.append(k).append('=')
             if (k == "tripSeconds" && isParkedIdle) {
@@ -334,6 +398,9 @@ internal object JvmFallbackState {
                 sb.append(t.opt(k)?.toString().orEmpty())
             }
             sb.append(';')
+        }
+        if (bydSdk) {
+            sb.append("#obs=").append(realObservedFields.sorted().joinToString(","))
         }
         return sb.toString()
     }
@@ -406,6 +473,17 @@ internal object JvmFallbackState {
         return getTelemetryJson()
     }
 
+    private fun markRealFieldObservedLocked(key: String) {
+        val trimmed = key.trim()
+        if (trimmed.isEmpty()) return
+        if (trimmed !in ALWAYS_EMITTED_REAL_CAR_FIELDS || trimmed.startsWith("tyre")) {
+            realObservedFields.add(trimmed)
+        }
+        if (trimmed in setOf("doorFL", "doorFR", "doorRL", "doorRR")) {
+            realObservedFields.add("doorOpen")
+        }
+    }
+
     private fun mergeRealSignalsIntoState(signalsJson: String) {
         var hasExplicitChannel = false
         var hasExplicitAccess = false
@@ -422,9 +500,18 @@ internal object JvmFallbackState {
                 when {
                     k == "channelStatus" && raw is JSONObject -> simTelemetry.put("channelStatus", raw)
                     k == "controlAccess" && raw is JSONObject -> applyControlAccessField(raw)
-                    k == "windows" && raw is JSONArray -> simTelemetry.put("windows", raw)
-                    k == "memUsedPct" -> raw.toString().toIntOrNull()?.let { v -> simTelemetry.put("memUsedPct", v) }
-                    else -> applyCoercedField(k, raw)
+                    k == "windows" && raw is JSONArray && raw.length() == 4 -> {
+                        simTelemetry.put("windows", raw)
+                        markRealFieldObservedLocked("windows")
+                    }
+                    k == "memUsedPct" -> raw.toString().toIntOrNull()?.takeIf { it in 1..99 }?.let { v ->
+                        simTelemetry.put("memUsedPct", v)
+                    }
+                    else -> {
+                        if (applyCoercedField(k, raw)) {
+                            markRealFieldObservedLocked(k)
+                        }
+                    }
                 }
             }
         }
@@ -444,36 +531,113 @@ internal object JvmFallbackState {
         if (reflectedFids.isNotEmpty()) {
             simTelemetry.put("featureCount", reflectedFids.size)
         }
+
+        val evCap = kvMap["car.ev_capacity"]?.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 } ?: 18.3
+        val fuelCap = kvMap["car.fuel_capacity"]?.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 } ?: 48.0
+
+        if ("soc" in realObservedFields) {
+            val socNow = simTelemetry.optInt("soc", -1).toDouble()
+            if (socNow in 0.0..100.0) {
+                prevObservedSoc?.let { prev -> if (socNow < prev) accumSocDropPct += (prev - socNow) }
+                prevObservedSoc = socNow
+            }
+        }
+        if ("fuelPercent" in realObservedFields) {
+            val fuelNow = simTelemetry.optInt("fuelPercent", -1).toDouble()
+            if (fuelNow in 0.0..100.0) {
+                prevObservedFuelPct?.let { prev -> if (fuelNow < prev) accumFuelDropPct += (prev - fuelNow) }
+                prevObservedFuelPct = fuelNow
+            }
+        }
+
+        val totalObserved = "totalKm" in realObservedFields
+        val journeyObserved = "journeyKm" in realObservedFields
         val totalKm = simTelemetry.optDouble("totalKm", Double.NaN)
         val journeyKm = simTelemetry.optDouble("journeyKm", 0.0)
-        if (totalKm.isFinite() && totalKm >= 0.0) {
+        if (totalObserved && totalKm.isFinite() && totalKm >= 0.0) {
             val base = sessionBaseTotalKm ?: totalKm.also { sessionBaseTotalKm = it }
             val delta = (totalKm - base).coerceAtLeast(0.0)
             if (delta >= 0.1) {
                 simTelemetry.put("tripKm", kotlin.math.round(delta * 10.0) / 10.0)
                 simTelemetry.put("tripSource", "原车里程")
-            } else if (journeyKm > 0.0) {
+            } else if (journeyObserved && journeyKm > 0.0) {
                 simTelemetry.put("tripKm", kotlin.math.round(journeyKm * 10.0) / 10.0)
                 simTelemetry.put("tripSource", "仪表行程")
             } else {
+                simTelemetry.put("tripKm", 0.0)
                 simTelemetry.put("tripSource", "原车里程")
             }
+            markRealFieldObservedLocked("tripKm")
+        } else if (journeyObserved && journeyKm > 0.0) {
+            simTelemetry.put("tripKm", kotlin.math.round(journeyKm * 10.0) / 10.0)
+            simTelemetry.put("tripSource", "仪表行程")
+            markRealFieldObservedLocked("tripKm")
+        }
+
+        if ("hevKm" in realObservedFields) {
+            val hevNow = simTelemetry.optInt("hevKm", -1).toDouble()
+            if (hevNow >= 0.0) {
+                val baseHev = sessionBaseHevKm ?: hevNow.also { sessionBaseHevKm = it }
+                simTelemetry.put("tripHevKm", kotlin.math.round((hevNow - baseHev).coerceAtLeast(0.0) * 10.0) / 10.0)
+                markRealFieldObservedLocked("tripHevKm")
+            }
+        }
+        if ("totalElecKwh" in realObservedFields) {
+            val elecNow = simTelemetry.optDouble("totalElecKwh", Double.NaN)
+            if (elecNow.isFinite() && elecNow >= 0.0) {
+                val baseE = sessionBaseElecKwh ?: elecNow.also { sessionBaseElecKwh = it }
+                val diff = (elecNow - baseE).coerceAtLeast(0.0)
+                val valKwh = if (diff > 0.0) diff else if (accumSocDropPct > 0.0) accumSocDropPct / 100.0 * evCap else 0.0
+                simTelemetry.put("tripElecKwh", kotlin.math.round(valKwh * 100.0) / 100.0)
+                markRealFieldObservedLocked("tripElecKwh")
+            }
+        } else if ("soc" in realObservedFields && prevObservedSoc != null) {
+            val valKwh = if (accumSocDropPct > 0.0) accumSocDropPct / 100.0 * evCap else 0.0
+            simTelemetry.put("tripElecKwh", kotlin.math.round(valKwh * 100.0) / 100.0)
+            markRealFieldObservedLocked("tripElecKwh")
+        }
+        if ("totalFuelL" in realObservedFields) {
+            val fuelNow = simTelemetry.optDouble("totalFuelL", Double.NaN)
+            if (fuelNow.isFinite() && fuelNow >= 0.0) {
+                val baseF = sessionBaseFuelL ?: fuelNow.also { sessionBaseFuelL = it }
+                val diff = (fuelNow - baseF).coerceAtLeast(0.0)
+                val valL = if (diff > 0.0) diff else if (accumFuelDropPct > 0.0) accumFuelDropPct / 100.0 * fuelCap else 0.0
+                simTelemetry.put("tripFuelL", kotlin.math.round(valL * 100.0) / 100.0)
+                markRealFieldObservedLocked("tripFuelL")
+            }
+        } else if ("fuelPercent" in realObservedFields && prevObservedFuelPct != null) {
+            val valL = if (accumFuelDropPct > 0.0) accumFuelDropPct / 100.0 * fuelCap else 0.0
+            simTelemetry.put("tripFuelL", kotlin.math.round(valL * 100.0) / 100.0)
+            markRealFieldObservedLocked("tripFuelL")
         }
     }
 
     private fun deriveRealControlAccessLocked() {
         val ch = simTelemetry.optJSONObject("channelStatus") ?: JSONObject()
+        fun isHardDenied(st: String): Boolean = st == "未授权" || st == "无服务" || st == "无接口"
+        fun isValidSampled(st: String): Boolean = st == "可读" || st == "无有效值"
         fun domainOk(groups: List<String>): Boolean {
-            var polled = false
+            var valid = false
             for (g in groups) {
                 val st = ch.optString(g, "").trim()
-                if (st == "未授权" || st == "无服务" || st == "无接口") return false
-                if (st.isNotEmpty() && st != "无字段" && st != "等待读取" && st != "模拟车机") polled = true
+                if (isHardDenied(st)) return false
+                if (isValidSampled(st)) valid = true
             }
-            return polled
+            return valid
+        }
+        fun settingOk(): Boolean {
+            val seats = ch.optString("seats", "").trim()
+            val headlight = ch.optString("headlight", "").trim()
+            if (isHardDenied(seats) || isHardDenied(headlight)) return false
+            if (isValidSampled(seats) || isValidSampled(headlight)) return true
+            if ((seats.isEmpty() || seats == "无字段") && (headlight.isEmpty() || headlight == "无字段")) {
+                val energy = ch.optString("energy", "").trim()
+                if (!isHardDenied(energy) && energy == "可读") return true
+            }
+            return false
         }
         val ac = domainOk(listOf("climate"))
-        val setting = domainOk(listOf("seats", "headlight"))
+        val setting = settingOk()
         val charging = domainOk(listOf("energy"))
         val vehicle = domainOk(listOf("doors", "light", "drive"))
         simTelemetry.put(
@@ -498,55 +662,77 @@ internal object JvmFallbackState {
         )
     }
 
-    private fun applyCoercedField(key: String, raw: Any?) {
-        if (raw == null) return
+    private fun applyCoercedField(key: String, raw: Any?): Boolean {
+        if (raw == null || raw === JSONObject.NULL) return false
         when (key) {
             "altitudeM" -> {
-                raw.toString().trim().toDoubleOrNull()
+                val v = raw.toString().trim().toDoubleOrNull()
                     ?.takeIf { it.isFinite() && it in -500.0..10_000.0 }
-                    ?.let { simTelemetry.put("altitudeM", kotlin.math.round(it * 2.0) / 2.0) }
-                return
+                    ?: return false
+                simTelemetry.put("altitudeM", kotlin.math.round(v * 2.0) / 2.0)
+                return true
             }
             "headingDeg" -> {
-                raw.toString().trim().toDoubleOrNull()
+                val v = raw.toString().trim().toDoubleOrNull()
                     ?.takeIf { it.isFinite() && it in 0.0..360.0 }
-                    ?.let { simTelemetry.put("headingDeg", ((kotlin.math.round(it) % 360.0) + 360.0) % 360.0) }
-                return
+                    ?: return false
+                simTelemetry.put("headingDeg", ((kotlin.math.round(v) % 360.0) + 360.0) % 360.0)
+                return true
             }
             "controlChannel" -> {
                 val ch = raw.toString().trim()
                 if (ch in setOf("Sim", "SDK", "Shizuku", "LocalADB")) {
                     simTelemetry.put("controlChannel", ch)
+                    return true
                 }
-                return
+                return false
             }
             "controlAccess" -> {
                 val obj = when (raw) {
                     is JSONObject -> raw
                     else -> runCatching { JSONObject(raw.toString()) }.getOrNull()
-                }
-                if (obj != null) applyControlAccessField(obj)
-                return
+                } ?: return false
+                applyControlAccessField(obj)
+                return true
             }
         }
-        if (!simTelemetry.has(key)) return
+        if (!simTelemetry.has(key)) return false
         val cur = simTelemetry.opt(key)
+        var updated = false
         when (cur) {
-            is Int -> raw.toString().trim().toDoubleOrNull()?.toInt()?.let { simTelemetry.put(key, it) }
-            is Double -> raw.toString().trim().toDoubleOrNull()?.let { simTelemetry.put(key, it) }
+            is Int -> raw.toString().trim().toDoubleOrNull()?.takeIf { it.isFinite() }?.toInt()?.let {
+                simTelemetry.put(key, it)
+                updated = true
+            }
+            is Double -> raw.toString().trim().toDoubleOrNull()?.takeIf { it.isFinite() }?.let {
+                simTelemetry.put(key, it)
+                updated = true
+            }
             is Boolean -> {
                 val s = raw.toString().trim().lowercase()
-                if (s == "true" || s == "1") simTelemetry.put(key, true)
-                else if (s == "false" || s == "0") simTelemetry.put(key, false)
+                if (s == "true" || s == "1") {
+                    simTelemetry.put(key, true)
+                    updated = true
+                } else if (s == "false" || s == "0") {
+                    simTelemetry.put(key, false)
+                    updated = true
+                }
             }
-            is String -> simTelemetry.put(key, raw.toString().trim())
-            else -> simTelemetry.put(key, raw)
+            is String -> {
+                simTelemetry.put(key, raw.toString().trim())
+                updated = true
+            }
+            else -> {
+                simTelemetry.put(key, raw)
+                updated = true
+            }
         }
-        if (key.startsWith("door") && key != "doorOpen") {
+        if (updated && key.startsWith("door") && key != "doorOpen") {
             val anyOpen = simTelemetry.optBoolean("doorFL") || simTelemetry.optBoolean("doorFR") ||
                 simTelemetry.optBoolean("doorRL") || simTelemetry.optBoolean("doorRR")
             simTelemetry.put("doorOpen", anyOpen)
         }
+        return updated
     }
 
     @Synchronized

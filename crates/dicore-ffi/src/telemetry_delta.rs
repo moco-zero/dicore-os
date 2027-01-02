@@ -86,7 +86,10 @@ impl DiCoreRuntime {
             has_explicit_access = obj.contains_key("controlAccess");
             has_explicit_restricted = obj.contains_key("controlRestricted");
             for (k, v) in obj {
-                let _ = coerce_and_apply(self.sim_car.snapshot_mut(), k, v);
+                let snap = self.sim_car.snapshot_mut();
+                if coerce_and_apply(snap, k, v) {
+                    snap.mark_real_field_observed(k);
+                }
             }
         }
         let feat_count = self.feature_index.len();
@@ -128,9 +131,7 @@ impl DiCoreRuntime {
             self.last_pushed_peripheral_sig = periph_sig;
         }
 
-        let json_str = serde_json::to_string(current).map_err(|e| DiCoreError::InvalidPayload {
-            reason: format!("序列化增量遥测快照失败: {e}"),
-        })?;
+        let json_str = current.to_frontend_json_string()?;
         self.last_pushed_telemetry = Some(current.clone());
 
         Ok(Some(TelemetryDeltaFrame {

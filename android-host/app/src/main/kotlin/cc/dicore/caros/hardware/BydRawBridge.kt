@@ -58,6 +58,8 @@ class BydRawBridge(
         private set
 
     private val featureIdMap = LinkedHashMap<String, Int>()
+    /** 串行化 `ioExecutor`（车控后即时补采样）与 `telemetryWorker`（后台定时采样）的并发批次读取与微内核合并，杜绝旧批次乱序覆写新状态。 */
+    private val realTelemetrySampleLock = Any()
 
     @Volatile
     private var lastKnownGear: String = "P"
@@ -148,11 +150,13 @@ class BydRawBridge(
             syncParkedIdleFromSnapshotJson(snapJson)
             return snapJson
         }
-        val autoSvc = runCatching { autoServiceProvider() }.getOrNull()
-        val patchObj = poller.pollBatchSignals(autoSvc, elapsedMs, controller.snapshotWriteDeniedDomains())
-        val mergedJson = RustCoreBridge.applyRealSignalsPatch(patchObj.toString())
-        syncParkedIdleState(patchObj, mergedJson)
-        return mergedJson
+        return synchronized(realTelemetrySampleLock) {
+            val autoSvc = runCatching { autoServiceProvider() }.getOrNull()
+            val patchObj = poller.pollBatchSignals(autoSvc, elapsedMs, controller.snapshotWriteDeniedDomains())
+            val mergedJson = RustCoreBridge.applyRealSignalsPatch(patchObj.toString())
+            syncParkedIdleState(patchObj, mergedJson)
+            mergedJson
+        }
     }
 
     /**
@@ -169,11 +173,13 @@ class BydRawBridge(
             }
             return mockDelta
         }
-        val autoSvc = runCatching { autoServiceProvider() }.getOrNull()
-        val patchObj = poller.pollBatchSignals(autoSvc, elapsedMs, controller.snapshotWriteDeniedDomains())
-        val delta = RustCoreBridge.applyRealSignalsPatchIfChanged(patchObj.toString(), force)
-        syncParkedIdleState(patchObj, delta?.telemetryJson)
-        return delta
+        return synchronized(realTelemetrySampleLock) {
+            val autoSvc = runCatching { autoServiceProvider() }.getOrNull()
+            val patchObj = poller.pollBatchSignals(autoSvc, elapsedMs, controller.snapshotWriteDeniedDomains())
+            val delta = RustCoreBridge.applyRealSignalsPatchIfChanged(patchObj.toString(), force)
+            syncParkedIdleState(patchObj, delta?.telemetryJson)
+            delta
+        }
     }
 
     /**

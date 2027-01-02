@@ -8,6 +8,7 @@ pub mod command;
 pub mod error;
 pub mod event;
 pub mod feature_id;
+pub mod real_mask;
 pub mod redaction;
 pub mod rpc;
 pub mod telemetry;

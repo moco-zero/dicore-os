@@ -457,11 +457,20 @@ class BydRealAutoPollerAndControllerTest {
 
         val restrictedCaps = JSONObject(cc.dicore.caros.ffi.RustCoreBridge.getBydCapabilities("""{"uid2000Ready":false}"""))
         assertTrue(restrictedCaps.getBoolean("controlRestricted"))
+        assertFalse(restrictedCaps.getBoolean("genericReadReady"))
         assertFalse(restrictedCaps.getBoolean("genericWriteReady"))
         val adbFallbackCaps = JSONObject(cc.dicore.caros.ffi.RustCoreBridge.getBydCapabilities("""{"uid2000Ready":true}"""))
-        assertFalse(adbFallbackCaps.getBoolean("controlRestricted"))
-        assertTrue(adbFallbackCaps.getBoolean("genericWriteReady"))
-        assertEquals("LocalADB", adbFallbackCaps.getString("controlChannel"))
+        assertTrue("LocalADB 仅提供只读 dumpsys 回退，不得在 controlRestricted=true 时虚报解除限制", adbFallbackCaps.getBoolean("controlRestricted"))
+        assertTrue(adbFallbackCaps.getBoolean("genericReadReady"))
+        assertFalse(adbFallbackCaps.getBoolean("genericWriteReady"))
+        assertEquals("SDK", adbFallbackCaps.getString("controlChannel"))
+
+        // P1-CAR2: autoService == null 未采样时严禁泄露 SimCar 默认假数据（66729.0 / 5265 / 78% / 2.15bar）
+        assertEquals("--", noSvcSnap.getString("tyreFL"))
+        assertEquals("等待读取", noSvcSnap.getString("tripSource"))
+        for (absentKey in listOf("totalKm", "soc", "maintRemainKm", "maintRemainHevKm", "maintRemainDays", "acTemp", "speed")) {
+            assertFalse("真车未采样时严禁向前端回显模拟假字段: $absentKey", noSvcSnap.has(absentKey))
+        }
 
         // 2. autoService 恢复在线后四域正常放行，且执行车控写入触发 onVehicleControlDispatched 高频唤醒
         currentAutoSvc = autoWithToggle403
@@ -510,6 +519,113 @@ class BydRealAutoPollerAndControllerTest {
             assertFalse(after403Snap.getBoolean("controlRestricted"))
         } finally {
             bridge.shutdown()
+        }
+    }
+
+    @Test
+    fun testP1Car2ZeroFakeDataTripBaselineInvalidResponseRejectAndConcurrentPollSerialization() {
+        val context: Context = RuntimeEnvironment.getApplication()
+        java.io.File(context.filesDir, "sim_car.json").writeText(
+            """{"totalKm":66729.0,"soc":78,"maintRemainKm":5265,"tyreFL":"2.15bar"}""",
+            Charsets.UTF_8
+        )
+
+        // 1. 构造一个首拍返回错误数组长度("响应无效")且未提供 distance 里程的 auto 服务
+        val inFlight = java.util.concurrent.atomic.AtomicInteger(0)
+        val maxConcurrent = java.util.concurrent.atomic.AtomicInteger(0)
+        val returnInvalidLength = java.util.concurrent.atomic.AtomicBoolean(true)
+        val reportMileage = java.util.concurrent.atomic.AtomicBoolean(false)
+        val rawMileageTenths = java.util.concurrent.atomic.AtomicInteger(420000) // 42000.0 km (< 66729.0)
+
+        val stagedAutoSvc = object {
+            @Suppress("unused")
+            fun getIntArray(@Suppress("UNUSED_PARAMETER") deviceType: Int, keys: IntArray): IntArray {
+                val cur = inFlight.incrementAndGet()
+                maxConcurrent.updateAndGet { prev -> maxOf(prev, cur) }
+                try {
+                    Thread.sleep(6L)
+                    if (returnInvalidLength.get()) return IntArray(0) // 触发 "响应无效"
+                    return IntArray(keys.size) { idx ->
+                        when (keys[idx]) {
+                            FakeBydFeatureIds.AC_POWER_STATE -> 1
+                            FakeBydFeatureIds.AC_TEMP_MAIN -> 24
+                            FakeBydFeatureIds.GEARBOX_AUTO_MODE_TYPE -> 1 // "P"
+                            FakeBydFeatureIds.STATISTIC_TOTAL_MILEAGE -> if (reportMileage.get()) rawMileageTenths.get() else 65535
+                            else -> 65535
+                        }
+                    }
+                } finally {
+                    inFlight.decrementAndGet()
+                }
+            }
+
+            @Suppress("unused")
+            fun getFloatArray(@Suppress("UNUSED_PARAMETER") deviceType: Int, keys: IntArray): FloatArray {
+                if (returnInvalidLength.get()) return FloatArray(0)
+                return FloatArray(keys.size) { idx ->
+                    when (keys[idx]) {
+                        FakeBydFeatureIds.SPEED_AUTO_SPEED -> 0.0f
+                        else -> Float.NaN
+                    }
+                }
+            }
+        }
+
+        val rawBridge = BydRawBridge(
+            appContext = context,
+            autoServiceProvider = { stagedAutoSvc },
+            classResolver = { clsName ->
+                if (clsName == BydRawBridge.BYD_FEATURE_IDS_CLASS) FakeBydFeatureIds::class.java
+                else throw ClassNotFoundException(clsName)
+            }
+        )
+        assertEquals(BridgeOperatingMode.BYD_HARDWARE_REFLECTION, rawBridge.initialize())
+
+        // 阶段 A："响应无效" 时严禁产生 controlAccess 假阳，且严禁读入磁盘 sim_car.json 的 66729.0km / 5265km
+        val invalidSnap = JSONObject(rawBridge.sampleRealTelemetryOnWorker(elapsedMs = 1_000L))
+        assertTrue("响应无效时 controlRestricted 必须保持 true", invalidSnap.getBoolean("controlRestricted"))
+        val invalidCa = invalidSnap.getJSONObject("controlAccess")
+        assertFalse(invalidCa.getBoolean("ac"))
+        assertFalse(invalidCa.getBoolean("setting"))
+        assertFalse(invalidCa.getBoolean("charging"))
+        assertFalse(invalidCa.getBoolean("vehicle"))
+        assertFalse(invalidSnap.has("totalKm"))
+        assertFalse(invalidSnap.has("maintRemainKm"))
+        assertEquals("--", invalidSnap.getString("tyreFL"))
+
+        // 阶段 B：恢复正常数组长度但首拍仍无里程（仅 speed=0, gear=P, acTemp=24）-> 产出增量帧且不锁定 66729 假基线
+        returnInvalidLength.set(false)
+        val firstValidDelta = rawBridge.sampleRealTelemetryDeltaOnWorker(elapsedMs = 2_000L, force = false)
+        assertTrue("首次观测到 speed=0/gear=P/acTemp=24 必须触发增量推送", firstValidDelta != null)
+        val firstObj = JSONObject(firstValidDelta!!.telemetryJson)
+        assertEquals(0, firstObj.getInt("speed"))
+        assertEquals("P", firstObj.getString("gear"))
+        assertEquals(24, firstObj.getInt("acTemp"))
+        assertFalse(firstObj.has("totalKm"))
+        assertFalse(firstObj.has("tripKm"))
+
+        // 阶段 C：真实总里程 42000.0 km 到达后推进至 42005.2 km -> tripKm 精确等于 5.2 km（零 13271km 暴增、零 <66729 死锁）
+        reportMileage.set(true)
+        rawBridge.sampleRealTelemetryDeltaOnWorker(elapsedMs = 3_000L, force = false)
+        rawMileageTenths.set(420052)
+        val movedDelta = rawBridge.sampleRealTelemetryDeltaOnWorker(elapsedMs = 4_000L, force = false)
+        assertTrue(movedDelta != null)
+        val movedObj = JSONObject(movedDelta!!.telemetryJson)
+        assertEquals(42005.2, movedObj.getDouble("totalKm"), 0.01)
+        assertEquals(5.2, movedObj.getDouble("tripKm"), 0.01)
+        assertEquals("原车里程", movedObj.getString("tripSource"))
+
+        // 阶段 D：双线程并发触发 sampleRealTelemetryOnWorker 与 sampleRealTelemetryDeltaOnWorker -> 必须严格串行（maxConcurrent == 1）
+        maxConcurrent.set(0)
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(2)
+        try {
+            val f1 = pool.submit { repeat(4) { rawBridge.sampleRealTelemetryOnWorker(elapsedMs = 5_000L + it) } }
+            val f2 = pool.submit { repeat(4) { rawBridge.sampleRealTelemetryDeltaOnWorker(elapsedMs = 6_000L + it, force = true) } }
+            f1.get(5, java.util.concurrent.TimeUnit.SECONDS)
+            f2.get(5, java.util.concurrent.TimeUnit.SECONDS)
+            assertEquals("ioExecutor 与 telemetryWorker 并发采样必须经 realTelemetrySampleLock 严格串行化", 1, maxConcurrent.get())
+        } finally {
+            pool.shutdownNow()
         }
     }
 }

@@ -165,12 +165,25 @@ fn test_l1_feature_search_and_quick_actions_and_trip_meter() {
     );
     assert!(!blocked.ok);
 
-    // 会话行程增量计算
+    // 会话行程增量计算（含 P1-CAR2 真车冷启动首拍未观测到 totalKm 时严禁锁定 66729.0 假基线）
     let mut meter = SessionTripMeter::new(1_000);
     let mut snap = sim.snapshot().clone();
+    snap.configure_hardware_mode(true);
+    // 首拍：distance 分组尚未返回有效值，不得锁定 66729.0 km 或 soc=78 假基线
     meter.apply_to_real_snapshot(&mut snap, 2_000, 18.3, 48.0);
-    assert!((snap.trip_km - 0.0).abs() < 1e-6);
+    assert!(!snap.is_real_field_observed("tripKm"));
+    assert_eq!(snap.trip_source, "等待读取");
 
+    // 第 2 拍：真车真实总里程 80_000.0 km（> 66729）首次到达，必须锁定 80_000.0 为基线（绝不暴增 13271 km）
+    snap.total_km = 80_000.0;
+    snap.total_elec_kwh = 3_100.0;
+    snap.mark_real_field_observed("totalKm");
+    snap.mark_real_field_observed("totalElecKwh");
+    meter.apply_to_real_snapshot(&mut snap, 5_000, 18.3, 48.0);
+    assert!((snap.trip_km - 0.0).abs() < 1e-6);
+    assert!(snap.is_real_field_observed("tripKm"));
+
+    // 第 3 拍：行驶 12.4 km，消耗 1.85 kWh
     snap.total_km += 12.4;
     snap.total_elec_kwh += 1.85;
     meter.apply_to_real_snapshot(&mut snap, 62_000, 18.3, 48.0);

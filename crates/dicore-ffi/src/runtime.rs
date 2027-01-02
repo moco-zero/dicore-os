@@ -147,6 +147,8 @@ impl DiCoreRuntime {
         self.last_pushed_telemetry = None;
         self.last_pushed_peripheral_sig.clear();
         self.pending_actions.clear();
+        // 真车模式下先彻底重置为全新内存快照，绝不混入上次仿真遗留的 sim_car.json 存档
+        self.sim_car = SimCar::new();
 
         if let Some(ref raw_dir) = opts.files_dir {
             let trimmed = raw_dir.trim();
@@ -169,9 +171,13 @@ impl DiCoreRuntime {
         })
     }
 
-    /// 将微内核下属全部持久化存储统一挂载至指定根目录（如 Android `<filesDir>`）。
+    /// 将微内核下属全部持久化存储统一挂载至指定根目录（如 Android `<filesDir>`；仅模拟态挂载 `sim_car.json`）。
     pub fn bind_files_dir(&mut self, root: PathBuf) {
-        self.sim_car.set_storage_path(root.join("sim_car.json"));
+        if self.use_mock_source {
+            self.sim_car.set_storage_path(root.join("sim_car.json"));
+        } else {
+            self.sim_car = SimCar::new();
+        }
         self.plugin_manager = PluginManager::new(root.join("plugins"));
         self.gateway
             .set_overrides_storage_path(root.join("plugin_permissions.json"));

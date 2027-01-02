@@ -155,7 +155,8 @@ class BydAutoPoller(
     }
 
     /**
-     * 基于真实 `autoService` 存活态、分组读取授权状态与 [BydAutoController] `-403` 写拒绝记录派生四域车控权限（严禁无服务假阳）。
+     * 基于真实 `autoService` 存活态、分组读取授权显式白名单（仅 `"可读"` / `"无有效值"` 有效，排除 `"响应无效"` / `"读取失败"`）
+     * 与 [BydAutoController] `-403` 写拒绝记录派生四域车控权限。
      */
     private fun deriveRealControlAccess(
         autoService: Any?,
@@ -170,22 +171,32 @@ class BydAutoPoller(
                 .put("vehicle", false)
             return allFalse to true
         }
+        fun isHardDenied(st: String): Boolean = st == "未授权" || st == "无服务" || st == "无接口"
+        fun isValidSampled(st: String): Boolean = st == "可读" || st == "无有效值"
         fun isDomainWritable(domain: String, groups: List<String>): Boolean {
             if (domain in writeDeniedDomains) return false
-            var hasPolledGroup = false
+            var hasValidGroup = false
             for (grp in groups) {
                 val st = status[grp]?.trim().orEmpty()
-                if (st == "未授权" || st == "无服务" || st == "无接口") {
-                    return false
-                }
-                if (st.isNotEmpty() && st != "无字段" && st != "等待读取" && st != "模拟车机") {
-                    hasPolledGroup = true
-                }
+                if (isHardDenied(st)) return false
+                if (isValidSampled(st)) hasValidGroup = true
             }
-            return hasPolledGroup
+            return hasValidGroup
+        }
+        fun isSettingWritable(): Boolean {
+            if ("setting" in writeDeniedDomains) return false
+            val seats = status["seats"]?.trim().orEmpty()
+            val headlight = status["headlight"]?.trim().orEmpty()
+            if (isHardDenied(seats) || isHardDenied(headlight)) return false
+            if (isValidSampled(seats) || isValidSampled(headlight)) return true
+            if ((seats.isEmpty() || seats == "无字段") && (headlight.isEmpty() || headlight == "无字段")) {
+                val energy = status["energy"]?.trim().orEmpty()
+                if (!isHardDenied(energy) && energy == "可读") return true
+            }
+            return false
         }
         val ac = isDomainWritable("ac", listOf("climate"))
-        val setting = isDomainWritable("setting", listOf("seats", "headlight"))
+        val setting = isSettingWritable()
         val charging = isDomainWritable("charging", listOf("energy"))
         val vehicle = isDomainWritable("vehicle", listOf("doors", "light", "drive"))
         val restricted = !(ac || setting || charging || vehicle)

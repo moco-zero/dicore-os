@@ -187,4 +187,81 @@ fn test_real_car_control_access_derivation_and_env_fingerprint() {
     let json_with_env = serde_json::to_string(&with_env).unwrap_or_default();
     assert!(json_with_env.contains("\"altitudeM\":412.5"));
     assert!(json_with_env.contains("\"headingDeg\":278.0"));
+
+    // P1-CAR2: "响应无效" / "读取失败" 严禁产生 controlAccess 假阳；真车前端序列化严禁泄露未采样假值
+    let mut err_ch = TelemetrySnapshot::default();
+    err_ch.configure_hardware_mode(true);
+    for grp in [
+        "climate",
+        "seats",
+        "headlight",
+        "energy",
+        "doors",
+        "light",
+        "drive",
+    ] {
+        err_ch
+            .channel_status
+            .insert(grp.to_string(), "响应无效".to_string());
+    }
+    err_ch.derive_real_control_access();
+    assert!(err_ch.control_restricted);
+    assert!(err_ch.control_access.is_all_restricted());
+
+    // seats/headlight 均为 "无字段" 但 energy 为 "可读" 时，setting 允许参考 energy；任一关联组 "未授权" 立即阻断
+    err_ch
+        .channel_status
+        .insert("seats".to_string(), "无字段".to_string());
+    err_ch
+        .channel_status
+        .insert("headlight".to_string(), "无字段".to_string());
+    err_ch
+        .channel_status
+        .insert("energy".to_string(), "可读".to_string());
+    err_ch.derive_real_control_access();
+    assert!(err_ch.control_access.setting && err_ch.control_access.charging);
+    err_ch
+        .channel_status
+        .insert("headlight".to_string(), "未授权".to_string());
+    err_ch.derive_real_control_access();
+    assert!(!err_ch.control_access.setting);
+
+    // 真车未采样时 to_frontend_value 必须省略 totalKm/maintRemainKm/soc 等模拟假值，胎压保持 "--"
+    let cold_front = err_ch.to_frontend_value().expect("真车前端序列化应成功");
+    let cold_obj = cold_front.as_object().expect("应为对象");
+    assert_eq!(cold_obj.get("tyreFL"), Some(&serde_json::json!("--")));
+    assert_eq!(
+        cold_obj.get("tripSource"),
+        Some(&serde_json::json!("等待读取"))
+    );
+    for absent in [
+        "totalKm",
+        "hevKm",
+        "soc",
+        "maintRemainKm",
+        "maintRemainHevKm",
+        "maintRemainDays",
+        "innerTemp",
+        "acTemp",
+        "speed",
+        "gear",
+    ] {
+        assert!(
+            !cold_obj.contains_key(absent),
+            "真车未采样字段 {absent} 严禁回显 SimCar 默认假值"
+        );
+    }
+
+    // 当真车首次观测到与默认初值相同的 speed=0 / gear="P" 时，real_observed_fields 变化必须驱动语义指纹翻转
+    let fp_unobserved = err_ch.semantic_fingerprint();
+    let mut observed_same_val = err_ch.clone();
+    observed_same_val.mark_real_field_observed("speed");
+    observed_same_val.mark_real_field_observed("gear");
+    assert_ne!(fp_unobserved, observed_same_val.semantic_fingerprint());
+    assert!(!err_ch.semantically_eq(&observed_same_val));
+    let obs_front = observed_same_val
+        .to_frontend_value()
+        .expect("观测后前端序列化应成功");
+    assert_eq!(obs_front.get("speed"), Some(&serde_json::json!(0)));
+    assert_eq!(obs_front.get("gear"), Some(&serde_json::json!("P")));
 }

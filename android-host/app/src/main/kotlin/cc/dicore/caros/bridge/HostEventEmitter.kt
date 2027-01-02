@@ -52,4 +52,7 @@ interface HostEventEmitter {
 
     /** 真车车控指令成功下发后的高频轮询唤醒钩子（默认空实现以保持既有单测替身 100% 兼容）。 */
     fun onVehicleControlDispatched() {}
+
+    /** 查询宿主当前是否处于前台活跃遥测派发期（`onStop` 进入后台或 STR 待机后返回 `false`，阻断后台延迟补采样继续注入 WebView）。 */
+    fun isTelemetryDispatchActive(): Boolean = true
 }
