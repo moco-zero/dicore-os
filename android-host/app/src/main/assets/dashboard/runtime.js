@@ -641,8 +641,25 @@
   });
   onInternal('system.appearance',syncSystemTheme);
   onInternal('host.resumed',syncSystemTheme);
+  function setScopedKv(contextToken, k, v) {
+    const keyStr = String(k || '');
+    const valStr = v == null ? '' : String(v);
+    const res = safeJsonParse(
+      native && typeof native.setKvFor === 'function'
+        ? native.setKvFor(String(contextToken || ''), keyStr, valStr)
+        : '{"ok":false,"denied":true}',
+      defineFrozenRecord({ ok: false, denied: true })
+    );
+    if (isResultOk(res)) {
+      if (keyStr === 'theme.slot') applyThemeFromConfig();
+      const ev = defineFrozenRecord({ key: keyStr, value: valStr });
+      setTimeout_fn(() => emitInternal('kv.changed', ev), 0);
+    }
+    return res;
+  }
+
   onInternal('kv.changed',e=>{
-    if(e.key==='ui.force_land') CarOS.system.nav('orientation');
+    if(e.key==='ui.force_land' && native && typeof native.performSystemNavFor === 'function') native.performSystemNavFor(dashboardToken, 'orientation');
     if(e.key==='ui.view_mode') syncSystemTheme();
     if(e.key==='ui.anim_on') document.body.classList.toggle('no-motion',e.value==='false');
   });
@@ -695,16 +712,19 @@
     });
     emitInternal('theme.changed', themePayload);
     try {
-      if (native && typeof native.setStudioTheme === 'function') native.setStudioTheme(safeJsonStringify(themePayload));
+      if (native && typeof native.setStudioThemeFor === 'function') {
+        native.setStudioThemeFor(dashboardToken, safeJsonStringify(themePayload));
+      }
     } catch (_) {}
   }
 
-  function applyVirtualNavBarFromKv() {
+  function applyVirtualNavBarFromKv(callerTok) {
     const enabled = CarOS.kv.get('ui.virtual_navbar', '1') !== '0';
     const stage = document.getElementById('root-stage');
     if (stage) stage.classList.toggle('no-vbar', !enabled);
-    if (native && typeof native.setImmersiveNavHidden === 'function') {
-      native.setImmersiveNavHidden(enabled);
+    const tok = String(callerTok || dashboardToken || '');
+    if (native && typeof native.setImmersiveNavHiddenFor === 'function') {
+      native.setImmersiveNavHiddenFor(tok, enabled);
     }
     setTimeout_fn(syncMapHole, 80);
   }
@@ -755,10 +775,19 @@
         !mapApps[a.pkg] && RegExp_test(categoryRules[kind], (a.name || '')+' '+a.pkg);
     }), a => defineFrozenRecord({pkg:a.pkg,name:a.name||a.pkg,label:a.name||a.pkg,icon:a.icon||''}));
   }
-  function chooseApp(kind,pkg) {
-    if (!Array_some(categoryApps(kind), a => a.pkg === pkg)) return false;
-    CarOS.kv.set('apps.default.'+kind,pkg);
-    if (kind === 'nav') setDashboardUiConfig('nav_map',mapApps[pkg]);
+  function chooseAppFor(contextToken, kind, pkg) {
+    if (!contextToken || !Array_some(categoryApps(kind), a => a.pkg === pkg)) return false;
+    const kvRes = setScopedKv(contextToken, 'apps.default.' + kind, pkg);
+    if (!isResultOk(kvRes)) return false;
+    if (kind === 'nav') {
+      const cfgRes = safeJsonParse(
+        native && typeof native.setConfigFor === 'function'
+          ? native.setConfigFor(contextToken, 'nav_map', mapApps[pkg])
+          : '{"ok":false,"denied":true}',
+        defineFrozenRecord({ ok: false, denied: true })
+      );
+      if (!isResultOk(cfgRes)) return false;
+    }
     return true;
   }
   function preferredApp(kind) {
@@ -769,11 +798,36 @@
     if (type==='baidu' && Array_some(valid, a=>a.pkg==='com.baidu.naviauto')) return 'com.baidu.naviauto';
     return (valid[0]||list[0]||createNullRecord()).pkg || '';
   }
-  function openCategory(kind) {
-    const pkg=preferredApp(kind);
+  function openCategoryFor(contextToken, kind) {
+    if (!contextToken) return false;
+    const pkg = preferredApp(kind);
     if (!pkg) return false;
-    if (kind==='nav') return isResultOk(CarOS.pip.open(mapApps[pkg]));
-    return CarOS.launchApp(pkg);
+    if (kind === 'nav') {
+      const r = safeJsonParse(
+        native && typeof native.pipOpenFor === 'function'
+          ? native.pipOpenFor(contextToken, mapApps[pkg] || 'baidu')
+          : '{"ok":false}',
+        defineFrozenRecord({ ok: false })
+      );
+      return isResultOk(r);
+    }
+    return native && typeof native.launchAppFor === 'function' ? !!native.launchAppFor(contextToken, pkg) : false;
+  }
+  function setThemeForToken(contextToken, slotIdOrName) {
+    if (!contextToken) return null;
+    const list = getThemesList();
+    let target = null;
+    if (typeof slotIdOrName === 'number' || RegExp_test(/^\d+$/, String(slotIdOrName))) {
+      const idx = parseInt(String(slotIdOrName), 10);
+      target = Array_find(list, (t) => t.id === idx);
+    } else {
+      const kw = String_toLowerCase(String(slotIdOrName || ''));
+      target = Array_find(list, (t) => String_indexOf(String_toLowerCase(String(t.name || '')), kw) >= 0 || String_indexOf(String_toLowerCase(String(t.slug || '')), kw) >= 0);
+    }
+    if (!target) return null;
+    const kvRes = setScopedKv(contextToken, 'theme.slot', String(target.id));
+    if (!isResultOk(kvRes)) return null;
+    return target;
   }
   const studioFacade = defineFrozenRecord({open: () => native && native.openStudio()});
   const settingsUiFacade = defineFrozenRecord({
@@ -808,20 +862,7 @@
           palette: nightMode ? (t.night || t.day) : (t.day || t.night)
         });
       },
-      set: (slotIdOrName) => {
-        const list = getThemesList();
-        let target = null;
-        if (typeof slotIdOrName === 'number' || RegExp_test(/^\d+$/, String(slotIdOrName))) {
-          const idx = parseInt(String(slotIdOrName), 10);
-          target = Array_find(list, (t) => t.id === idx);
-        } else {
-          const kw = String_toLowerCase(String(slotIdOrName || ''));
-          target = Array_find(list, (t) => String_indexOf(String_toLowerCase(String(t.name || '')), kw) >= 0 || String_indexOf(String_toLowerCase(String(t.slug || '')), kw) >= 0);
-        }
-        if (!target) return null;
-        CarOS.kv.set('theme.slot', String(target.id));
-        return target;
-      },
+      set: () => null,
       icon: (fileName) => {
         const t = getActiveThemeObj();
         if (Set_has(THEMED_ICON_SET, fileName) && t && t.iconDir) {
@@ -831,21 +872,21 @@
       }
     }),
     system: defineFrozenRecord({
-      categoryApps, chooseApp, preferredApp, openCategory,
+      categoryApps,
+      chooseApp: () => false,
+      preferredApp,
+      openCategory: () => false,
       oemVoice: text => safeJsonParse(native && native.oemVoice ? native.oemVoice(String(text || '')) : '{}', defineFrozenRecord({handled:false})),
-      learn: active => native && native.learnButton(!!active),
-      nav: (action) => native && native.performSystemNav && native.performSystemNav(action),
-      setVirtualNavBar: (enabled) => {
-        CarOS.kv.set('ui.virtual_navbar', enabled ? '1' : '0');
-        applyVirtualNavBarFromKv();
-      },
+      learn: () => false,
+      nav: () => false,
+      setVirtualNavBar: unboundDeniedSync,
       isVirtualNavBarEnabled: () => CarOS.kv.get('ui.virtual_navbar', '1') !== '0',
       status: () => safeJsonParse(native && native.getSystemStatus ? native.getSystemStatus() : '{}', createNullRecord()),
-      openPage: (page) => native && native.openSystemPage ? !!native.openSystemPage(page) : false,
+      openPage: () => false,
       oneClickAuthorize: unboundDeniedAsync,
       toggleAdb: unboundDeniedAsync,
       collectLogs: unboundDeniedAsync,
-      rebootApp: () => native && native.rebootApp && native.rebootApp()
+      rebootApp: () => false
     }),
     config: defineFrozenRecord({
       get: () => safeJsonParse(native ? native.getConfig() : '{}', createNullRecord()),
@@ -855,12 +896,7 @@
     }),
     kv: defineFrozenRecord({
       get: (k, def) => native ? native.getKv(String(k), def == null ? '' : String(def)) : (def || ''),
-      set: (k, v) => {
-        if (native) native.setKv(String(k), v == null ? '' : String(v));
-        if (k === 'theme.slot') applyThemeFromConfig();
-        const ev = defineFrozenRecord({key:String(k),value:v == null ? '' : String(v)});
-        setTimeout_fn(()=>emitInternal('kv.changed',ev),0);
-      }
+      set: unboundDeniedSync
     }),
     byd: defineFrozenRecord({
       capabilities: () => safeJsonParse(native && native.bydCapabilities ? native.bydCapabilities() : '{}', createNullRecord()),
@@ -885,21 +921,15 @@
     music: defineFrozenRecord({
       state: () => safeJsonParse(native ? native.musicState() : '{}', createNullRecord()),
       play: (q, artist, mode) => safeJsonParse(native ? native.musicPlay(q || '', artist || '', mode || 'search') : '{"ok":false}', defineFrozenRecord({ ok: false })),
-      control: (cmd) => native && native.musicControl(cmd || 'play_pause'),
+      control: () => false,
       volume: stream => native ? native.mediaVolume(stream) : -1,
-      setVolume: (stream, vol) => native ? native.setVolume(Number(stream), Number(vol)) : -1
+      setVolume: () => -1
     }),
     pip: defineFrozenRecord({
-      open: (mapType) => {
-        const r = safeJsonParse(native ? native.pipOpen(mapType || 'baidu') : '{"ok":false}', defineFrozenRecord({ ok: false }));
-        return r;
-      },
-      openApp: pkg => safeJsonParse(native && native.pipOpenApp ? native.pipOpenApp(String(pkg)) : '{}', defineFrozenRecord({ok:false})),
-      navigate: (dest, lat, lng, mapType) => {
-        const r = safeJsonParse(native ? native.pipNavigate(dest || '', Number(lat || 0), Number(lng || 0), mapType || 'baidu') : '{"ok":false}', defineFrozenRecord({ ok: false }));
-        return r;
-      },
-      stop: (mapType) => safeJsonParse(native && native.pipStop ? native.pipStop(mapType || 'baidu') : '{"ok":false,"needOemFallback":true}', defineFrozenRecord({ ok: false, needOemFallback: true })),
+      open: unboundDeniedSync,
+      openApp: unboundDeniedSync,
+      navigate: unboundDeniedSync,
+      stop: unboundDeniedSync,
       location: () => makeRpc((id) => {
         if (!native || typeof native.pipLocationAsync !== 'function') throw new Error('当前宿主不支持实时定位接口');
         native.pipLocationAsync(id);
@@ -935,7 +965,7 @@
         String_indexOf(String_toLowerCase(String(a.pkg || '')), q) >= 0
       ));
     },
-    launchApp: (nameOrPkg) => native ? !!native.launchApp(nameOrPkg) : false,
+    launchApp: () => false,
     getLocation: () => safeJsonParse(native ? native.getLocation() : '{}', createNullRecord()),
     plugins: defineFrozenRecord({
       list: () => safeJsonParse(native ? native.pluginsList() : '[]', []),
@@ -1019,9 +1049,36 @@
   }
   function createScopedSystem(contextToken, pluginId) {
     return defineFrozenRecord(CarOS.system, {
+      chooseApp: (kind, pkg) => chooseAppFor(contextToken, kind, pkg),
+      openCategory: (kind) => openCategoryFor(contextToken, kind),
+      setVirtualNavBar: (enabled) => {
+        const res = setScopedKv(contextToken, 'ui.virtual_navbar', enabled ? '1' : '0');
+        if (isResultOk(res)) applyVirtualNavBarFromKv(contextToken);
+        return res;
+      },
+      learn: (active) => native && typeof native.learnButtonFor === 'function' ? !!native.learnButtonFor(contextToken, !!active) : false,
+      nav: (action) => native && typeof native.performSystemNavFor === 'function' ? !!native.performSystemNavFor(contextToken, String(action || '')) : false,
+      openPage: (page) => native && typeof native.openSystemPageFor === 'function' ? !!native.openSystemPageFor(contextToken, String(page || '')) : false,
       oneClickAuthorize: () => makeRpcFor(pluginId, (reqId) => native.oneClickAuthorizeForAsync(reqId, contextToken)),
       toggleAdb: (enable) => makeRpcFor(pluginId, (reqId) => native.toggleAdbForAsync(reqId, contextToken, !!enable)),
-      collectLogs: () => makeRpcFor(pluginId, (reqId) => native.collectLogsForAsync(reqId, contextToken))
+      collectLogs: () => makeRpcFor(pluginId, (reqId) => native.collectLogsForAsync(reqId, contextToken)),
+      rebootApp: () => native && typeof native.rebootAppFor === 'function' ? !!native.rebootAppFor(contextToken) : false
+    });
+  }
+  function createScopedTheme(contextToken) {
+    return defineFrozenRecord(CarOS.theme, {
+      set: (slotIdOrName) => setThemeForToken(contextToken, slotIdOrName)
+    });
+  }
+  function createScopedKv(contextToken) {
+    return defineFrozenRecord(CarOS.kv, {
+      set: (k, v) => setScopedKv(contextToken, k, v)
+    });
+  }
+  function createScopedMusic(contextToken) {
+    return defineFrozenRecord(CarOS.music, {
+      control: (cmd) => native && typeof native.musicControlFor === 'function' ? !!native.musicControlFor(contextToken, String(cmd || 'play_pause')) : false,
+      setVolume: (stream, vol) => native && typeof native.setVolumeFor === 'function' ? native.setVolumeFor(contextToken, Number(stream), Number(vol)) : -1
     });
   }
   function createScopedConfig(contextToken, pluginId) {
@@ -1051,8 +1108,12 @@
       })
     });
   }
-  function createScopedPip(pluginId) {
+  function createScopedPip(contextToken, pluginId) {
     return defineFrozenRecord(CarOS.pip, {
+      open: (mapType) => safeJsonParse(native && typeof native.pipOpenFor === 'function' ? native.pipOpenFor(contextToken, mapType || 'baidu') : '{"ok":false}', defineFrozenRecord({ ok: false })),
+      openApp: (pkg) => safeJsonParse(native && typeof native.pipOpenAppFor === 'function' ? native.pipOpenAppFor(contextToken, String(pkg || '')) : '{"ok":false}', defineFrozenRecord({ ok: false })),
+      navigate: (dest, lat, lng, mapType) => safeJsonParse(native && typeof native.pipNavigateFor === 'function' ? native.pipNavigateFor(contextToken, dest || '', Number(lat || 0), Number(lng || 0), mapType || 'baidu') : '{"ok":false}', defineFrozenRecord({ ok: false })),
+      stop: (mapType) => safeJsonParse(native && typeof native.pipStopFor === 'function' ? native.pipStopFor(contextToken, mapType || 'baidu') : '{"ok":false,"needOemFallback":true}', defineFrozenRecord({ ok: false, needOemFallback: true })),
       location: () => makeRpcFor(pluginId, (id) => {
         if (!native || typeof native.pipLocationAsync !== 'function') throw new Error('当前宿主不支持实时定位接口');
         native.pipLocationAsync(id);
@@ -1141,7 +1202,11 @@
     const scopedSystem = createScopedSystem(tok, pid);
     const scopedConfig = createScopedConfig(tok, pid);
     const scopedPlugins = createScopedPlugins(tok, pid, scopedPriv);
-    const scopedPip = createScopedPip(pid);
+    const scopedTheme = createScopedTheme(tok);
+    const scopedKv = createScopedKv(tok);
+    const scopedMusic = createScopedMusic(tok);
+    const scopedPip = createScopedPip(tok, pid);
+    const scopedLaunchApp = (nameOrPkg) => native && typeof native.launchAppFor === 'function' ? !!native.launchAppFor(tok, String(nameOrPkg || '')) : false;
     const scopedInvokeAiTool = createScopedInvokeAiTool(tok);
     const scopedLlmChat = (bodyObj) => makeRpcFor(pid, (reqId) => native.llmChatForAsync(reqId, tok, safeJsonStringify(bodyObj || createNullRecord())));
     const scopedWebSearch = (q) => makeRpcFor(pid, (reqId) => native.webSearchForAsync(reqId, tok, String(q || '')));
@@ -1164,11 +1229,11 @@
       {
         on:scopedOn, setTimeout:scopedSetTimeout, setModalOpen:scopedSetModalOpen,
         emit:scopedPluginEmit, applyTheme:applyThemeFromConfig, syncMapHole,
-        getCard1Rect:CarOS.getCard1Rect, getTopBarRect:CarOS.getTopBarRect, theme:CarOS.theme,
-        system:scopedSystem, config:scopedConfig, kv:CarOS.kv, byd:scopedByd, privilege:scopedPriv,
-        music:CarOS.music, pip:scopedPip, speech:CarOS.speech, llmChat:scopedLlmChat,
+        getCard1Rect:CarOS.getCard1Rect, getTopBarRect:CarOS.getTopBarRect, theme:scopedTheme,
+        system:scopedSystem, config:scopedConfig, kv:scopedKv, byd:scopedByd, privilege:scopedPriv,
+        music:scopedMusic, pip:scopedPip, speech:CarOS.speech, llmChat:scopedLlmChat,
         webSearch:scopedWebSearch, httpFetch:scopedHttpFetch, shellExec:scopedShell,
-        listApps:CarOS.listApps, launchApp:CarOS.launchApp, getLocation:CarOS.getLocation,
+        listApps:CarOS.listApps, launchApp:scopedLaunchApp, getLocation:CarOS.getLocation,
         plugins:scopedPlugins, studio:CarOS.studio, getAiTools:CarOS.getAiTools, invokeAiTool:scopedInvokeAiTool
       }
     ];
@@ -1474,7 +1539,12 @@
         if(!preferred)return;
         const type=mapApps[preferred];
         if(type!==CarOS.config.get().nav_map)setDashboardUiConfig('nav_map',type);
-        const r=CarOS.pip.open(type);
+        const r = safeJsonParse(
+          native && typeof native.pipOpenFor === 'function'
+            ? native.pipOpenFor(dashboardToken, type || 'baidu')
+            : '{"ok":false}',
+          defineFrozenRecord({ ok: false })
+        );
         if(!retry && r && !isResultOk(r) && RegExp_test(/尚未就绪/, String(r.error||'')))setTimeout_fn(()=>openMap(true),2500);
       };
       setTimeout_fn(openMap, 3000);

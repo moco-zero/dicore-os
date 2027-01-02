@@ -91,6 +91,10 @@ class StudioWindow(
     /** 查询当前是否已分配内部 Studio `WebView` 实例（供 L3 懒加载与回收单元测试断言）。 */
     internal fun hasAllocatedWebView(): Boolean = studioWebView != null
 
+    /** 仅供 L3 单元测试检查 `StudioWindow` 实际下发至 `evaluateJavascript` 的安全转义脚本。 */
+    @JvmSynthetic
+    internal fun peekStudioWebViewForTest(): WebView? = studioWebView
+
     /** 判断插件工作室当前是否处于可见展示态。 */
     fun isVisibleWindow(): Boolean = visibility == View.VISIBLE
 
@@ -259,14 +263,15 @@ class StudioWindow(
     @Volatile
     internal var studioJsObserverForTest: ((String, String) -> Unit)? = null
 
-    /** 向 `core-studio.js` 推送 `window.receive(type, data)` 回调。 */
+    /** 向 `core-studio.js` 推送 `window.receive(type, data)` 回调（强制经 `JSONObject.quote` + `JSON.parse` 隔离，杜绝跨 WebView 字面量拼接注入）。 */
     fun sendToStudioJs(type: String, payloadJson: String) {
         val safeJson = payloadJson.trim().ifEmpty { "{}" }
         studioJsObserverForTest?.invoke(type, safeJson)
         val quotedType = JSONObject.quote(type)
+        val quotedJson = JSONObject.quote(safeJson)
         runOnMain {
             studioWebView?.evaluateJavascript(
-                "window.receive && window.receive($quotedType, $safeJson);",
+                "window.receive && window.receive($quotedType, JSON.parse($quotedJson));",
                 null
             )
         }

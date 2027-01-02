@@ -367,14 +367,18 @@ fn test_l2_dashboard_trusted_subject_goes_through_gateway_without_string_bypass(
     assert_eq!(empty_write.get("ok"), Some(&json!(false)));
     assert_eq!(empty_write.get("denied"), Some(&json!(true)));
 
-    // 4. 在 CapabilityGateway 中显式吊销 `__dashboard__` 的 `byd.write` 后，车控动作与特征写入立即被拒（证明零字符串旁路）
+    // 4. P1-BRG1: `set_override` 硬拒绝对 `__dashboard__` 保留主体写入覆盖项；对普通内置插件（如 `core-quick-seats`）吊销 `byd.write` 后立即被拒
     assert!(rt
         .gateway
         .set_override("__dashboard__", "byd.write", "deny", false, &[])
+        .is_err());
+    assert!(rt
+        .gateway
+        .set_override("core-quick-seats", "byd.write", "deny", true, &[])
         .is_ok());
     let revoked_act = execute_byd_action_in_runtime(
         &mut rt,
-        "__dashboard__",
+        "core-quick-seats",
         "ac_temp",
         &json!({"value": 23}),
         false,
@@ -384,7 +388,7 @@ fn test_l2_dashboard_trusted_subject_goes_through_gateway_without_string_bypass(
 
     let revoked_write = check_byd_write_in_runtime(
         &mut rt,
-        "__dashboard__",
+        "core-quick-seats",
         "setting",
         "SET_DR_SOC_TARGET_SET",
         50,
@@ -803,11 +807,20 @@ fn test_l2_ffi_plugin_manage_for_entrypoints_enforce_gateway_and_block_builtin_h
             .expect("core-settings-studio 切换启用态应成功");
     assert_eq!(toggled.get("ok"), Some(&json!(true)));
 
+    // P1-BRG1: 禁止将 core-settings-studio 的 plugin.manage 设为 deny 造成自锁；对获授 plugin.manage 的普通插件吊销后立即阻断
     assert!(rt
         .gateway
         .set_override("core-settings-studio", "plugin.manage", "deny", true, &[])
+        .is_err());
+    assert!(rt
+        .gateway
+        .set_override("managed-card", "plugin.manage", "allow", false, &[])
         .is_ok());
-    let revoked_del = plugin_delete_for_in_runtime(&mut rt, "core-settings-studio", "managed-card")
+    assert!(rt
+        .gateway
+        .set_override("managed-card", "plugin.manage", "deny", false, &[])
+        .is_ok());
+    let revoked_del = plugin_delete_for_in_runtime(&mut rt, "managed-card", "managed-card")
         .expect("吊销 plugin.manage 后删除应被拒绝");
     assert_eq!(revoked_del.get("denied"), Some(&json!(true)));
 

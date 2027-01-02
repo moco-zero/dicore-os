@@ -201,9 +201,17 @@ class CarOSNativeBridge(
 
     @JavascriptInterface
     fun setStudioTheme(json: String?) {
-        val raw = json ?: return
-        if (raw.isEmpty() || raw.length > 20_000) return
-        emitter.syncStudioTheme(raw)
+        setStudioThemeFor("", json)
+    }
+
+    @JavascriptInterface
+    fun setStudioThemeFor(callerToken: String?, json: String?): Boolean {
+        val raw = json?.trim().orEmpty()
+        if (raw.isEmpty() || raw.length > 20_000) return false
+        if (!BridgeAccessGuard.verifyDashboardOrSysControl(contextRegistry, callerToken)) return false
+        val validatedJson = runCatching { JSONObject(raw).toString() }.getOrNull() ?: return false
+        emitter.syncStudioTheme(validatedJson)
+        return true
     }
 
     @JavascriptInterface
@@ -223,12 +231,34 @@ class CarOSNativeBridge(
 
     @JavascriptInterface
     fun setImmersiveNavHidden(hidden: Boolean) {
+        setImmersiveNavHiddenFor("", hidden)
+    }
+
+    @JavascriptInterface
+    fun setImmersiveNavHiddenFor(callerToken: String?, hidden: Boolean): Boolean {
+        if (!BridgeAccessGuard.verifyDashboardOrSysControl(contextRegistry, callerToken)) return false
         emitter.updateImmersiveNavHidden(hidden)
+        return true
     }
 
     @JavascriptInterface
     fun performSystemNav(action: String?) {
-        emitter.performSystemNav(action.orEmpty())
+        performSystemNavFor("", action)
+    }
+
+    @JavascriptInterface
+    fun performSystemNavFor(callerToken: String?, action: String?): Boolean {
+        val act = action?.trim().orEmpty()
+        if (act.isEmpty()) return false
+        val boundPluginId = contextRegistry.resolveBoundPluginId(callerToken) ?: return false
+        val allowed = if (boundPluginId == PluginContextRegistry.DASHBOARD_SUBJECT_ID) {
+            act.equals("orientation", ignoreCase = true)
+        } else {
+            BridgeAccessGuard.isDomainGranted(boundPluginId, "sys.control")
+        }
+        if (!allowed) return false
+        emitter.performSystemNav(act)
+        return true
     }
 
     @JavascriptInterface
@@ -244,7 +274,14 @@ class CarOSNativeBridge(
 
     @JavascriptInterface
     fun rebootApp() {
+        rebootAppFor("")
+    }
+
+    @JavascriptInterface
+    fun rebootAppFor(callerToken: String?): Boolean {
+        if (!BridgeAccessGuard.verifySysControl(contextRegistry, callerToken)) return false
         emitter.rebootHostApp()
+        return true
     }
 
     // ==================== 2. 核心配置、持久化 KV 与 AI API 设置 ====================
@@ -287,14 +324,12 @@ class CarOSNativeBridge(
         RustCoreBridge.getKv(key.orEmpty(), defVal.orEmpty())
 
     @JavascriptInterface
-    fun setKv(key: String?, value: String?) {
-        val k = key?.trim().orEmpty()
-        if (k.isEmpty()) return
-        RustCoreBridge.setKv(k, value.orEmpty())
-        if (k == "ui.force_land") {
-            emitter.performSystemNav("orientation")
-        }
-    }
+    fun setKv(key: String?, value: String?): String =
+        setKvFor("", key, value)
+
+    @JavascriptInterface
+    fun setKvFor(callerToken: String?, key: String?, value: String?): String =
+        BridgeAccessGuard.executeSetKvFor(contextRegistry, emitter, callerToken, key, value)
 
     @JavascriptInterface
     fun saveAiApiSettingsAsync(reqId: String?, payloadJson: String?) {
@@ -576,7 +611,13 @@ class CarOSNativeBridge(
     fun getSystemStatus(): String = systemDelegate.getSystemStatusJson()
 
     @JavascriptInterface
-    fun openSystemPage(page: String?): Boolean = systemDelegate.openSystemPage(page.orEmpty())
+    fun openSystemPage(page: String?): Boolean = openSystemPageFor("", page)
+
+    @JavascriptInterface
+    fun openSystemPageFor(callerToken: String?, page: String?): Boolean {
+        if (!BridgeAccessGuard.verifySysControl(contextRegistry, callerToken)) return false
+        return systemDelegate.openSystemPage(page.orEmpty())
+    }
 
     @JavascriptInterface
     fun oneClickAuthorizeAsync(reqId: String?) {
@@ -707,7 +748,13 @@ class CarOSNativeBridge(
     fun listApps(keyword: String?): String = systemDelegate.listInstalledAppsJson(keyword.orEmpty())
 
     @JavascriptInterface
-    fun launchApp(nameOrPkg: String?): Boolean = systemDelegate.launchApp(nameOrPkg.orEmpty())
+    fun launchApp(nameOrPkg: String?): Boolean = launchAppFor("", nameOrPkg)
+
+    @JavascriptInterface
+    fun launchAppFor(callerToken: String?, nameOrPkg: String?): Boolean {
+        if (!BridgeAccessGuard.verifySysControl(contextRegistry, callerToken)) return false
+        return systemDelegate.launchApp(nameOrPkg.orEmpty())
+    }
 
     @JavascriptInterface
     fun getLocation(): String = systemDelegate.getLastLocationJson().toString()
@@ -716,10 +763,25 @@ class CarOSNativeBridge(
     fun mediaVolume(stream: Int): Int = systemDelegate.getMediaVolume(stream)
 
     @JavascriptInterface
-    fun setVolume(stream: Int, vol: Int): Int = systemDelegate.setStreamVolume(stream, vol)
+    fun setVolume(stream: Int, vol: Int): Int = setVolumeFor("", stream, vol)
 
     @JavascriptInterface
-    fun learnButton(start: Boolean) = systemDelegate.setKeyLearnMode(start)
+    fun setVolumeFor(callerToken: String?, stream: Int, vol: Int): Int {
+        if (!BridgeAccessGuard.verifySysControl(contextRegistry, callerToken)) return -1
+        return systemDelegate.setStreamVolume(stream, vol)
+    }
+
+    @JavascriptInterface
+    fun learnButton(start: Boolean) {
+        learnButtonFor("", start)
+    }
+
+    @JavascriptInterface
+    fun learnButtonFor(callerToken: String?, start: Boolean): Boolean {
+        if (!BridgeAccessGuard.verifySysControl(contextRegistry, callerToken)) return false
+        systemDelegate.setKeyLearnMode(start)
+        return true
+    }
 
     @JavascriptInterface
     fun musicState(): String = systemDelegate.getMusicStateJson()
@@ -729,7 +791,16 @@ class CarOSNativeBridge(
         JSONObject().put("ok", true).put("query", query.orEmpty()).put("artist", artist.orEmpty()).put("mode", mode.orEmpty()).toString()
 
     @JavascriptInterface
-    fun musicControl(cmd: String?) = systemDelegate.sendMusicControl(cmd.orEmpty())
+    fun musicControl(cmd: String?) {
+        musicControlFor("", cmd)
+    }
+
+    @JavascriptInterface
+    fun musicControlFor(callerToken: String?, cmd: String?): Boolean {
+        if (!BridgeAccessGuard.verifySysControl(contextRegistry, callerToken)) return false
+        systemDelegate.sendMusicControl(cmd.orEmpty())
+        return true
+    }
 
     @JavascriptInterface
     fun configureMapLink(@Suppress("UNUSED_PARAMETER") type: String?) {
@@ -737,20 +808,45 @@ class CarOSNativeBridge(
     }
 
     @JavascriptInterface
-    fun pipOpen(mapType: String?): String =
-        (pipHostProvider()?.openMapByType(mapType.orEmpty()) ?: JSONObject().put("ok", false)).toString()
+    fun pipOpen(mapType: String?): String = pipOpenFor("", mapType)
 
     @JavascriptInterface
-    fun pipOpenApp(pkg: String?): String =
-        (pipHostProvider()?.openAppInPip(pkg.orEmpty()) ?: JSONObject().put("ok", false)).toString()
+    fun pipOpenFor(callerToken: String?, mapType: String?): String {
+        BridgeAccessGuard.checkSysControlOrDeniedJson(contextRegistry, callerToken, allowDashboard = true)
+            ?.let { return it }
+        return (pipHostProvider()?.openMapByType(mapType.orEmpty()) ?: JSONObject().put("ok", false)).toString()
+    }
+
+    @JavascriptInterface
+    fun pipOpenApp(pkg: String?): String = pipOpenAppFor("", pkg)
+
+    @JavascriptInterface
+    fun pipOpenAppFor(callerToken: String?, pkg: String?): String {
+        BridgeAccessGuard.checkSysControlOrDeniedJson(contextRegistry, callerToken)
+            ?.let { return it }
+        return (pipHostProvider()?.openAppInPip(pkg.orEmpty()) ?: JSONObject().put("ok", false)).toString()
+    }
 
     @JavascriptInterface
     fun pipNavigate(dest: String?, lat: Double, lng: Double, mapType: String?): String =
-        (pipHostProvider()?.navigateTo(dest.orEmpty(), lat, lng, mapType.orEmpty()) ?: JSONObject().put("ok", false)).toString()
+        pipNavigateFor("", dest, lat, lng, mapType)
 
     @JavascriptInterface
-    fun pipStop(mapType: String?): String =
-        (pipHostProvider()?.stopNavigation(mapType.orEmpty()) ?: JSONObject().put("ok", false)).toString()
+    fun pipNavigateFor(callerToken: String?, dest: String?, lat: Double, lng: Double, mapType: String?): String {
+        BridgeAccessGuard.checkSysControlOrDeniedJson(contextRegistry, callerToken)
+            ?.let { return it }
+        return (pipHostProvider()?.navigateTo(dest.orEmpty(), lat, lng, mapType.orEmpty()) ?: JSONObject().put("ok", false)).toString()
+    }
+
+    @JavascriptInterface
+    fun pipStop(mapType: String?): String = pipStopFor("", mapType)
+
+    @JavascriptInterface
+    fun pipStopFor(callerToken: String?, mapType: String?): String {
+        BridgeAccessGuard.checkSysControlOrDeniedJson(contextRegistry, callerToken)
+            ?.let { return it }
+        return (pipHostProvider()?.stopNavigation(mapType.orEmpty()) ?: JSONObject().put("ok", false)).toString()
+    }
 
     @JavascriptInterface
     fun pipLocationAsync(reqId: String?) {

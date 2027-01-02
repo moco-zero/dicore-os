@@ -601,16 +601,13 @@ class LlmEndpointRedirectRebindAndDomainTest {
             assertTrue(illegalGrant.optBoolean("denied", false))
             assertEquals("plugin.manage", illegalGrant.optString("permission"))
 
-            // 由真实绑定的 core-settings-studio 吊销 core-ai-voice 与 __dashboard__ 的 net.access 权限后，有参及旧无参入口全部立即阻断
+            // 由真实绑定的 core-settings-studio 吊销 core-ai-voice 的 net.access 权限后立即阻断；对保留主体 __dashboard__ 修改覆盖则被硬拒绝
             assertTrue(JSONObject(bridge.setPluginPermission(settingsToken, "core-ai-voice", "net.access", "deny")).optBoolean("ok"))
-            assertTrue(JSONObject(bridge.setPluginPermission(settingsToken, "__dashboard__", "net.access", "deny")).optBoolean("ok"))
+            assertFalse(JSONObject(bridge.setPluginPermission(settingsToken, "__dashboard__", "net.access", "deny")).optBoolean("ok", true))
 
             val countBeforeRevoked = networkExecCount.get()
             bridge.llmChatForAsync("revoked_voice_chat", voiceToken, """{"messages":[]}""")
             assertTrue(emitter.awaitRpc("revoked_voice_chat").optBoolean("denied", false))
-
-            bridge.llmChatForAsync("revoked_dash_chat", dashboardToken, """{"messages":[]}""")
-            assertTrue(emitter.awaitRpc("revoked_dash_chat").optBoolean("denied", false))
 
             bridge.llmChatAsync("revoked_legacy_chat", """{"messages":[]}""")
             assertTrue(emitter.awaitRpc("revoked_legacy_chat").optBoolean("denied", false))

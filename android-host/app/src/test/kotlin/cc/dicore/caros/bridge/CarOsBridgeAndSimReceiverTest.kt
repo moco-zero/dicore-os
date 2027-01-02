@@ -93,10 +93,13 @@ class CarOsBridgeAndSimReceiverTest {
         assertTrue(cfg.optBoolean("api_key_set"))
         assertFalse("getConfig 严禁回传明文 API Key", cfgText.contains("sk-testSecretKeyShouldNotLeak"))
 
-        // 2. getKv / setKv 默认主题与横屏策略校验
+        // 2. getKv / setKvFor 默认主题与横屏策略校验（未绑定旧版 setKv 硬拒绝）
+        val settingsToken = bridge.issueHostPluginContext("core-settings-studio")
         assertEquals("5", bridge.getKv("theme.slot", "0"))
         assertEquals("true", bridge.getKv("ui.force_land", "false"))
-        bridge.setKv("theme.slot", "9")
+        assertTrue("未绑定旧 setKv 必须被硬拒绝", JSONObject(bridge.setKv("theme.slot", "9")).optBoolean("forgedCaller", false))
+        assertEquals("5", bridge.getKv("theme.slot", "0"))
+        assertTrue(JSONObject(bridge.setKvFor(settingsToken, "theme.slot", "9")).optBoolean("ok", false))
         assertEquals("9", bridge.getKv("theme.slot", "5"))
 
         // 3. bydTelemetry 45+ 标准字段与胎压单位契约校验
@@ -262,14 +265,16 @@ class CarOsBridgeAndSimReceiverTest {
         assertEquals(64, decodedBmp.width)
         assertEquals(64, decodedBmp.height)
 
-        // 3. 校验 openSystemPage 16 项路由无异常且 byd_home/oem_home 绝不自我回环拉起 cc.dicore.caros
+        // 3. 校验 openSystemPageFor 16 项路由（未绑定 openSystemPage 硬拒绝，持 sys.control 句柄正常放行）且 byd_home/oem_home 绝不自我回环拉起 cc.dicore.caros
+        val settingsToken = bridge.issueHostPluginContext("core-settings-studio")
+        assertFalse("未绑定无句柄 openSystemPage 必须返回 false", bridge.openSystemPage("wifi"))
         val shadowApp = Shadows.shadowOf(RuntimeEnvironment.getApplication())
         for (page in listOf(
             "wifi", "date", "accessibility", "notification", "overlay",
             "write_settings", "default_home", "reset_home", "adb_settings",
             "running_services", "settings", "vehicle_read_access", "oem_home", "byd_home"
         )) {
-            assertTrue("openSystemPage('$page') 应成功处理", bridge.openSystemPage(page))
+            assertTrue("openSystemPageFor('$page') 应成功处理", bridge.openSystemPageFor(settingsToken, page))
         }
         val lastStarted = shadowApp.nextStartedActivity
         if (lastStarted != null) {
@@ -356,5 +361,103 @@ class CarOsBridgeAndSimReceiverTest {
         )
         assertTrue(delRes.getBoolean("ok"))
         assertTrue(delRes.getBoolean("removed"))
+    }
+
+    @Test
+    fun testP1Brg1SetKvNamespaceIsolationAndSystemControlForBridgeGuards() {
+        val context: Context = RuntimeEnvironment.getApplication()
+        RustCoreBridge.initKernel(useMockSource = true, filesDir = context.filesDir.absolutePath)
+        PluginAssetUnpacker.ensureAllBuiltinsExtracted(context)
+        RustCoreBridge.pluginWrite(
+            "tp-zero-card",
+            "manifest.json",
+            """{"id":"tp-zero-card","name":"零权限卡片","version":"1.0.0","enabled":true,"permissions":[]}"""
+        )
+
+        var rebootCalls = 0
+        val syncedThemes = mutableListOf<String>()
+        val navActions = mutableListOf<String>()
+        val emitter = object : HostEventEmitter {
+            override fun dispatchEventToJs(type: String, payloadJson: String) {}
+            override fun showToast(message: String) {}
+            override fun updateMapHoleCss(leftCss: Float, topCss: Float, rightCss: Float, bottomCss: Float) {}
+            override fun updateMapPassThrough(enabled: Boolean) {}
+            override fun updateImmersiveNavHidden(hidden: Boolean) {}
+            override fun performSystemNav(action: String) { navActions.add(action) }
+            override fun openStudioWindow() {}
+            override fun syncStudioTheme(themeJson: String) { syncedThemes.add(themeJson) }
+            override fun rebootHostApp() { rebootCalls++ }
+        }
+        val rawBridge = BydRawBridge(context)
+        rawBridge.initialize()
+        val bridge = CarOSNativeBridge(context, rawBridge, { null }, emitter)
+
+        try {
+            val zeroTok = bridge.issueHostPluginContext("tp-zero-card")
+            val dashTok = bridge.issueHostPluginContext("__dashboard__")
+            val settingsTok = bridge.issueHostPluginContext("core-settings-studio")
+
+            // 1. setKvFor 分层命名空间隔离：0 权限插件仅允许写 plugin.tp-zero-card.*，严禁写宿主/核心命名空间或其他插件前缀
+            assertTrue(JSONObject(bridge.setKvFor(zeroTok, "plugin.tp-zero-card.city", "深圳")).optBoolean("ok", false))
+            assertEquals("深圳", bridge.getKv("plugin.tp-zero-card.city", ""))
+
+            val blockedHostKeys = listOf(
+                "keys.bindings", "linkage.custom_rules", "nav.intercept_oem_home",
+                "launcher.boot", "voice.phone_memory", "theme.slot", "ui.force_land",
+                "reports.trips", "plugin.other-card.secret", "plugin.tp-zero-card."
+            )
+            for (k in blockedHostKeys) {
+                val denied = JSONObject(bridge.setKvFor(zeroTok, k, "hijack"))
+                assertFalse("0 权限插件严禁写入受保护 KV 键: $k", denied.optBoolean("ok", true))
+                assertTrue(denied.optBoolean("denied", false))
+                assertEquals("sys.control", denied.optString("permission"))
+            }
+
+            // dashboardToken 仅允许写桌面 UI 偏好白名单，禁止写 keys.bindings / launcher.boot / voice.phone_memory
+            assertTrue(JSONObject(bridge.setKvFor(dashTok, "theme.slot", "3")).optBoolean("ok", false))
+            assertTrue(JSONObject(bridge.setKvFor(dashTok, "apps.default.music", "com.kugou.android.auto")).optBoolean("ok", false))
+            assertFalse(JSONObject(bridge.setKvFor(dashTok, "keys.bindings", "{}")).optBoolean("ok", true))
+            assertFalse(JSONObject(bridge.setKvFor(dashTok, "voice.phone_memory", "[]")).optBoolean("ok", true))
+            assertTrue(JSONObject(bridge.setKvFor(settingsTok, "voice.phone_memory", "[]")).optBoolean("ok", false))
+
+            // 2. 系统控制桥接 *For 鉴权：未绑定旧入口与 0 权限句柄全部拒绝
+            bridge.rebootApp()
+            assertFalse(bridge.rebootAppFor(zeroTok))
+            assertFalse(bridge.rebootAppFor(dashTok))
+            assertEquals(0, rebootCalls)
+            assertTrue(bridge.rebootAppFor(settingsTok))
+            assertEquals(1, rebootCalls)
+
+            assertEquals(-1, bridge.setVolume(3, 10))
+            assertEquals(-1, bridge.setVolumeFor(zeroTok, 3, 10))
+            assertFalse(bridge.musicControlFor(zeroTok, "play_pause"))
+            assertFalse(bridge.launchApp("cc.dicore.caros"))
+            assertFalse(bridge.launchAppFor(zeroTok, "cc.dicore.caros"))
+            assertFalse(bridge.learnButtonFor(zeroTok, true))
+            assertFalse(bridge.openSystemPageFor(zeroTok, "wifi"))
+
+            // performSystemNavFor: dashboardToken 仅放行 orientation，拒绝 recent/home
+            assertFalse(bridge.performSystemNavFor(zeroTok, "orientation"))
+            assertTrue(bridge.performSystemNavFor(dashTok, "orientation"))
+            assertFalse(bridge.performSystemNavFor(dashTok, "recent"))
+            assertTrue(bridge.performSystemNavFor(settingsTok, "recent"))
+            assertEquals(listOf("orientation", "recent"), navActions)
+
+            // pipOpenFor / pipNavigateFor / pipStopFor / setStudioThemeFor
+            assertTrue(JSONObject(bridge.pipOpen("baidu")).optBoolean("forgedCaller", false))
+            assertTrue(JSONObject(bridge.pipOpenFor(zeroTok, "baidu")).optBoolean("denied", false))
+            assertFalse(JSONObject(bridge.pipOpenFor(dashTok, "baidu")).optBoolean("denied", false))
+            assertTrue(JSONObject(bridge.pipNavigateFor(zeroTok, "天安门", 0.0, 0.0, "baidu")).optBoolean("denied", false))
+            assertTrue(JSONObject(bridge.pipStopFor(zeroTok, "baidu")).optBoolean("denied", false))
+
+            bridge.setStudioTheme("""{"dark":true}""")
+            assertFalse(bridge.setStudioThemeFor(zeroTok, """{"dark":true}"""))
+            assertFalse("setStudioThemeFor 必须拒绝非合法 JSON 注入负载", bridge.setStudioThemeFor(dashTok, "1);window.PWN=1;//"))
+            assertEquals(0, syncedThemes.size)
+            assertTrue(bridge.setStudioThemeFor(dashTok, """{"dark":true}"""))
+            assertEquals(1, syncedThemes.size)
+        } finally {
+            bridge.shutdown()
+        }
     }
 }

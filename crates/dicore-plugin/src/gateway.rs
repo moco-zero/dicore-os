@@ -11,7 +11,8 @@ use serde_json::{json, Value};
 
 use crate::capability::{required_domain_for_command, CapabilityDomain, ALL_CAPABILITY_DOMAINS};
 use crate::manifest::{
-    is_bundled_core_plugin, is_trusted_dashboard_subject, PluginManifest, BUILTIN_CORE_PLUGIN_IDS,
+    is_bundled_core_plugin, is_trusted_dashboard_subject, sanitize_plugin_id, PluginManifest,
+    BUILTIN_CORE_PLUGIN_IDS,
 };
 
 /// 判定桌面宿主显式受信主体（`__dashboard__`）默认获授的最小能力集合。
@@ -364,6 +365,10 @@ impl CapabilityGateway {
     }
 
     /// 更新用户权限覆盖项（`mode`: `"allow"` | `"deny"` | `"default"`）并持久化。
+    ///
+    /// 安全约束：
+    /// 1. 强制经 `sanitize_plugin_id` 校验目标主体，硬拒绝空串、`__dashboard__` 与一切 `__*` 系统保留主体；
+    /// 2. 硬拒绝将 `core-settings-studio` 的 `plugin.manage` 设为 `"deny"`，防止权限管理面板永久自锁。
     pub fn set_override(
         &mut self,
         target_plugin_id: &str,
@@ -372,6 +377,7 @@ impl CapabilityGateway {
         is_bundled_builtin: bool,
         declared_permissions: &[String],
     ) -> Result<Value, DiCoreError> {
+        let safe_target = sanitize_plugin_id(target_plugin_id)?;
         let domain = CapabilityDomain::parse_strict(perm)?;
         let normalized_mode = match mode.trim().to_ascii_lowercase().as_str() {
             "allow" => "allow",
@@ -383,7 +389,16 @@ impl CapabilityGateway {
                 });
             }
         };
-        let key = override_key(target_plugin_id.trim(), domain);
+        if safe_target == "core-settings-studio"
+            && domain == CapabilityDomain::PluginManage
+            && normalized_mode == "deny"
+        {
+            return Err(DiCoreError::PermissionDenied {
+                plugin_id: safe_target,
+                required_domain: "plugin.manage.self_lock_guard".to_string(),
+            });
+        }
+        let key = override_key(&safe_target, domain);
         if normalized_mode == "default" {
             self.overrides.remove(&key);
         } else {
@@ -391,14 +406,14 @@ impl CapabilityGateway {
         }
         self.save_overrides_if_bound()?;
         let granted = self.is_domain_granted(
-            target_plugin_id,
+            &safe_target,
             is_bundled_builtin,
             declared_permissions,
             domain,
         );
         Ok(json!({
             "ok": true,
-            "id": target_plugin_id,
+            "id": safe_target,
             "permission": domain.as_str(),
             "mode": normalized_mode,
             "granted": granted,

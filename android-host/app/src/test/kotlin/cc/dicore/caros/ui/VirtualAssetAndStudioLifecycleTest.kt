@@ -219,9 +219,16 @@ class VirtualAssetAndStudioLifecycleTest {
         ShadowLooper.idleMainLooper(StudioWindow.IDLE_RECLAIM_DELAY_MS + 100L, TimeUnit.MILLISECONDS)
         assertFalse("关闭满 2 分钟空闲后必须自动销毁 Studio WebView 归还内存", studio.hasAllocatedWebView())
 
-        // 4. 再次呼出可重新按需创建，调用 releaseResources() 后立即归零
+        // 4. 再次呼出可重新按需创建，验证 sendToStudioJs 强制通过 JSON.parse(JSONObject.quote(...)) 安全隔离防止跨 WebView 代码拼接注入
         studio.showStudio()
         assertTrue(studio.hasAllocatedWebView())
+        val injectedPayload = """{"msg":"});window.__STUDIO_PWNED=1;//"}"""
+        studio.sendToStudioJs("tok_inject", injectedPayload)
+        val evaluated = org.robolectric.Shadows.shadowOf(studio.peekStudioWebViewForTest()!!).lastEvaluatedJavascript.orEmpty()
+        assertTrue(
+            "sendToStudioJs 必须通过 JSON.parse + JSONObject.quote 转义传入，严禁裸拼 JSON 字面量，实际: $evaluated",
+            evaluated.contains("JSON.parse(${org.json.JSONObject.quote(injectedPayload)})")
+        )
         studio.releaseResources()
         assertFalse("releaseResources() 后必须立即彻底销毁 Studio WebView", studio.hasAllocatedWebView())
     }

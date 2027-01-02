@@ -913,6 +913,8 @@ internal object JvmFallbackState {
             .toString()
     }
 
+    private val VALID_OVERRIDE_TARGET_ID_REGEX = Regex("^[A-Za-z0-9_-][A-Za-z0-9._-]{0,119}$")
+
     @Synchronized
     fun setPluginPermission(
         callerPluginId: String,
@@ -923,6 +925,20 @@ internal object JvmFallbackState {
         val chk = JSONObject(checkDomain(callerPluginId, "plugin.manage"))
         if (!chk.optBoolean("ok", false)) return chk.toString()
         val target = targetPluginId.trim()
+        if (target.isEmpty() || target.contains("..")) {
+            return JSONObject().put("ok", false).put("error", "非法插件或快照标识: '$targetPluginId'").toString()
+        }
+        if (target == TRUSTED_DASHBOARD_SUBJECT_ID || target.startsWith("__")) {
+            return JSONObject()
+                .put("ok", false)
+                .put("denied", true)
+                .put("permission", "plugin.id.reserved_subject")
+                .put("error", "安全沙箱禁止对系统保留主体设置权限覆盖: $target")
+                .toString()
+        }
+        if (!VALID_OVERRIDE_TARGET_ID_REGEX.matches(target)) {
+            return JSONObject().put("ok", false).put("error", "非法插件标识: '$target'").toString()
+        }
         val normPerm = perm.trim().lowercase()
         if (normPerm !in ALL_CAPABILITY_DOMAINS) {
             return JSONObject().put("ok", false).put("error", "未知权限域: $perm").toString()
@@ -932,6 +948,14 @@ internal object JvmFallbackState {
             "deny" -> "deny"
             "default", "" -> "default"
             else -> return JSONObject().put("ok", false).put("error", "不支持的权限覆盖模式: $mode").toString()
+        }
+        if (target == "core-settings-studio" && normPerm == "plugin.manage" && normMode == "deny") {
+            return JSONObject()
+                .put("ok", false)
+                .put("denied", true)
+                .put("permission", "plugin.manage.self_lock_guard")
+                .put("error", "禁止将 core-settings-studio 的 plugin.manage 设为 deny 以防权限管理面板永久自锁")
+                .toString()
         }
         val key = "$target::$normPerm"
         if (normMode == "default") permOverrides.remove(key) else permOverrides[key] = normMode

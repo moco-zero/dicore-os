@@ -362,22 +362,23 @@ fn test_l1_trusted_dashboard_subject_minimal_capability_and_empty_caller_isolati
     assert!(!gw.is_domain_granted("", false, &[], CapabilityDomain::BydWrite));
     assert!(!gw.is_domain_granted("   ", false, &[], CapabilityDomain::BydWrite));
 
-    // 4. 在网关层对 `__dashboard__` 显式配置 deny 覆盖后，可立即吊销其 `byd.write`
+    // 4. P1-BRG1: 权限覆盖矩阵硬拒绝篡改 `__dashboard__`、`__*` 保留主体与空主体，并防止将 core-settings-studio 的 plugin.manage 设为 deny 造成面板自锁
+    for reserved_or_empty in ["", "   ", TRUSTED_DASHBOARD_SUBJECT_ID, "__host_root"] {
+        assert!(
+            gw.set_override(reserved_or_empty, "byd.write", "deny", false, &[])
+                .is_err(),
+            "set_override 必须硬拒绝保留或空主体: '{reserved_or_empty}'"
+        );
+    }
+    assert!(
+        gw.set_override("core-settings-studio", "plugin.manage", "deny", true, &[])
+            .is_err(),
+        "set_override 必须硬拒绝将 core-settings-studio 的 plugin.manage 设为 deny 防自锁"
+    );
     assert!(gw
-        .set_override(
-            TRUSTED_DASHBOARD_SUBJECT_ID,
-            "byd.write",
-            "deny",
-            false,
-            &[]
-        )
+        .set_override("core-quick-seats", "byd.write", "deny", true, &[])
         .is_ok());
-    assert!(!gw.is_domain_granted(
-        TRUSTED_DASHBOARD_SUBJECT_ID,
-        false,
-        &[],
-        CapabilityDomain::BydWrite
-    ));
+    assert!(!gw.is_domain_granted("core-quick-seats", true, &[], CapabilityDomain::BydWrite));
 }
 
 #[test]

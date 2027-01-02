@@ -268,12 +268,18 @@ class BridgeSsrfZipAndMediaHardeningTest {
             assertTrue(JSONObject(bridge.bydWriteFor("", "setting", "SET_DR_SOC_TARGET_SET", 40)).optBoolean("denied", false))
             assertTrue(JSONObject(bridge.bydWriteFor(widgetToken, "setting", "SET_DR_SOC_TARGET_SET", 40)).optBoolean("denied", false))
 
-            // 4. 验证通过网关吊销 `__dashboard__` 的 `byd.write` 后，即使持有合法 dashboardToken 亦立即被拒（证明零字符串旁路）
-            val revokeRes = JSONObject(bridge.setPluginPermission(settingsToken, "__dashboard__", "byd.write", "deny"))
+            // 4. P1-BRG1: 权限矩阵硬拒绝对 `__dashboard__`、`__*` 保留主体或空主体设置覆盖，并禁止将 core-settings-studio 的 plugin.manage 设为 deny 自锁；普通内置插件吊销 byd.write 后立即阻断
+            assertFalse(JSONObject(bridge.setPluginPermission(settingsToken, "__dashboard__", "byd.write", "deny")).optBoolean("ok", true))
+            assertFalse(JSONObject(bridge.setPluginPermission(settingsToken, "__host", "byd.write", "deny")).optBoolean("ok", true))
+            assertFalse(JSONObject(bridge.setPluginPermission(settingsToken, "", "byd.write", "deny")).optBoolean("ok", true))
+            assertFalse(JSONObject(bridge.setPluginPermission(settingsToken, "core-settings-studio", "plugin.manage", "deny")).optBoolean("ok", true))
+
+            val seatsToken = bridge.issueHostPluginContext("core-quick-seats")
+            val revokeRes = JSONObject(bridge.setPluginPermission(settingsToken, "core-quick-seats", "byd.write", "deny"))
             assertTrue(revokeRes.optBoolean("ok", false))
             assertFalse(revokeRes.optBoolean("granted", true))
-            assertTrue(JSONObject(bridge.bydActionFor(dashboardToken, "ac_temp", """{"value":22}""")).optBoolean("denied", false))
-            assertTrue(JSONObject(bridge.bydWriteFor(dashboardToken, "setting", "SET_DR_SOC_TARGET_SET", 50)).optBoolean("denied", false))
+            assertTrue(JSONObject(bridge.bydActionFor(seatsToken, "ac_temp", """{"value":22}""")).optBoolean("denied", false))
+            assertTrue(JSONObject(bridge.bydWriteFor(seatsToken, "setting", "SET_DR_SOC_TARGET_SET", 50)).optBoolean("denied", false))
         } finally {
             bridge.shutdown()
         }

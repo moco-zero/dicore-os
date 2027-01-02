@@ -1,0 +1,125 @@
+package cc.dicore.caros.bridge
+
+import cc.dicore.caros.ffi.RustCoreBridge
+import org.json.JSONObject
+
+/**
+ * `CarOSNativeBridge` 持久化 KV 分层命名空间隔离与系统控制（`sys.control`）桥接鉴权守卫。
+ *
+ * 安全隔离契约（v0.2.4 P1-BRG1）：
+ * 1. `setKvFor` 分层命名空间隔离：
+ *    - 持有 `sys.control` 的已绑定插件（含全部 14 个 `core-*` 内置插件）：允许读写常规业务 KV（拒绝明文密钥键名）；
+ *    - `dashboardToken`（`__dashboard__`）：仅允许同步桌面顶层 UI 偏好键（[DASHBOARD_ALLOWED_KV_KEYS]）；
+ *    - 无 `sys.control` 的普通第三方插件：严格限制在自身专属命名空间 `plugin.<boundPluginId>.*`，硬拦截一切宿主/内置核心前缀与其他插件命名空间；
+ * 2. 系统导航、外部应用拉起、系统设置页跳转、按键学习、应用重启、音量/媒体控制、画中画及 Studio 主题同步统一核验真实绑定句柄。
+ */
+internal object BridgeAccessGuard {
+
+    /** 桌面顶层引导句柄（`__dashboard__`）唯一允许写入的桌面 UI 偏好 KV 白名单。 */
+    val DASHBOARD_ALLOWED_KV_KEYS: Set<String> = setOf(
+        "theme.slot",
+        "ui.virtual_navbar",
+        "apps.default.nav",
+        "apps.default.music",
+        "apps.default.weather",
+        "apps.default.radio"
+    )
+
+    private val FORBIDDEN_SECRET_KV_KEYS: Set<String> = setOf(
+        "api_key",
+        "volc_speech_key",
+        "studio_api_key"
+    )
+
+    /** 校验指定已绑定插件主体当前是否获授目标能力域。 */
+    fun isDomainGranted(boundPluginId: String, requiredDomain: String): Boolean = runCatching {
+        JSONObject(RustCoreBridge.checkPluginDomain(boundPluginId, requiredDomain)).optBoolean("ok", false)
+    }.getOrDefault(false)
+
+    /** 校验 `callerToken` 是否对应真实已绑定且获授 `sys.control` 权限域的插件。 */
+    fun verifySysControl(registry: PluginContextRegistry, callerToken: String?): Boolean {
+        val boundPluginId = registry.resolveBoundPluginId(callerToken) ?: return false
+        return isDomainGranted(boundPluginId, "sys.control")
+    }
+
+    /** 校验 `callerToken` 是否为桌面引导 `dashboardToken` 或已获授 `sys.control` 的插件。 */
+    fun verifyDashboardOrSysControl(registry: PluginContextRegistry, callerToken: String?): Boolean {
+        val boundPluginId = registry.resolveBoundPluginId(callerToken) ?: return false
+        if (boundPluginId == PluginContextRegistry.DASHBOARD_SUBJECT_ID) return true
+        return isDomainGranted(boundPluginId, "sys.control")
+    }
+
+    /** 校验 `callerToken` 是否获授 `sys.control`，失败时返回标准伪造/权限拒绝 JSON。 */
+    fun checkSysControlOrDeniedJson(
+        registry: PluginContextRegistry,
+        callerToken: String?,
+        allowDashboard: Boolean = false
+    ): String? {
+        val boundPluginId = registry.resolveBoundPluginId(callerToken)
+            ?: return registry.buildForgedCallerDeniedJson(callerToken, "sys.control")
+        if (allowDashboard && boundPluginId == PluginContextRegistry.DASHBOARD_SUBJECT_ID) {
+            return null
+        }
+        val chk = runCatching {
+            JSONObject(RustCoreBridge.checkPluginDomain(boundPluginId, "sys.control"))
+        }.getOrElse {
+            JSONObject().put("ok", false).put("denied", true).put("error", "权限网关校验异常")
+        }
+        return if (chk.optBoolean("ok", false)) null else chk.toString()
+    }
+
+    /**
+     * 执行带分层命名空间隔离与 `sys.control` 鉴权的 `setKvFor` 写入。
+     */
+    fun executeSetKvFor(
+        registry: PluginContextRegistry,
+        emitter: HostEventEmitter,
+        callerToken: String?,
+        rawKey: String?,
+        rawValue: String?
+    ): String {
+        val key = rawKey?.trim().orEmpty()
+        if (key.isEmpty()) {
+            return """{"ok":false,"error":"KV 键名不能为空"}"""
+        }
+        val boundPluginId = registry.resolveBoundPluginId(callerToken)
+            ?: return registry.buildForgedCallerDeniedJson(callerToken, "sys.control")
+
+        if (key.lowercase() in FORBIDDEN_SECRET_KV_KEYS) {
+            return JSONObject()
+                .put("ok", false)
+                .put("denied", true)
+                .put("key", key)
+                .put("permission", "kv.secret_forbidden")
+                .put("error", "安全沙箱禁止在通用 KV 中存储明文密钥字段: $key")
+                .toString()
+        }
+
+        val allowed = when {
+            boundPluginId == PluginContextRegistry.DASHBOARD_SUBJECT_ID ->
+                key in DASHBOARD_ALLOWED_KV_KEYS
+            isDomainGranted(boundPluginId, "sys.control") -> true
+            else -> {
+                val ownPrefix = "plugin.$boundPluginId."
+                key.startsWith(ownPrefix) && key.length > ownPrefix.length && !key.contains("..")
+            }
+        }
+
+        if (!allowed) {
+            return JSONObject()
+                .put("ok", false)
+                .put("denied", true)
+                .put("pluginId", boundPluginId)
+                .put("key", key)
+                .put("permission", "sys.control")
+                .put("error", "插件 [$boundPluginId] 无权写入受保护宿主 KV 命名空间 [$key]")
+                .toString()
+        }
+
+        RustCoreBridge.setKv(key, rawValue.orEmpty())
+        if (key == "ui.force_land") {
+            emitter.performSystemNav("orientation")
+        }
+        return JSONObject().put("ok", true).put("key", key).toString()
+    }
+}
