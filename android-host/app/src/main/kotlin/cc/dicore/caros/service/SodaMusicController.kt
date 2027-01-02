@@ -385,8 +385,9 @@ object SodaMusicController {
             // 若仅收到暂停/停止的 PlaybackState 变更而无新 Metadata，同步更新既有曲目的播放态
             if (playbackState != null && !isPlaybackStatePlaying(playbackState)) {
                 val cur = runCatching { JSONObject(MediaNotificationService.latestMusicStateJson()) }.getOrNull()
-                if (cur != null && cur.optString("pkg") == cleanPkg && cur.optString("title").isNotBlank() &&
-                    cur.optString("title") != "未在播放"
+                val curTitle = cur?.optString("title").orEmpty()
+                if (cur != null && cur.optString("pkg") == cleanPkg && curTitle.isNotBlank() &&
+                    curTitle != "等待播放音乐" && curTitle != "未在播放"
                 ) {
                     return ResolvedMediaSnapshot(
                         pkg = cleanPkg,

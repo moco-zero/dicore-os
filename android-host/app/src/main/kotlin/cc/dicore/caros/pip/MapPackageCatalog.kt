@@ -28,61 +28,101 @@ object MapPackageCatalog {
     const val MAP_TYPE_BAIDU = "baidu"
 
     /**
-     * 识别指定包名所属地图家族类型：返回 `"amap"`、`"baidu"` 或 `null`（非地图应用）。
+     * 识别指定包名（及可选应用展示标题）所属地图家族类型：返回 `"amap"`、`"baidu"` 或 `null`（非地图应用）。
+     *
+     * 覆盖全网酷安/车友群各类重打包高德/百度车机共存版：
+     * - 高德家族：`com.autonavi.*`、`com.amap.*`、`*amapauto*`、`com.byd.autonavi*` 以及标题含「高德」+（「地图」|「导航」|「车机」|「共存」）；
+     * - 百度家族：`com.baidu.navi*`、`com.baidu.baidumap*`、`*baidunavi*` 以及标题含「百度地图」|「百度导航」。
      */
-    fun classifyMapType(rawPkg: String?): String? {
+    @JvmOverloads
+    fun classifyMapType(rawPkg: String?, appLabel: String? = null): String? {
         val pkg = rawPkg?.trim().orEmpty()
         if (pkg.isEmpty()) return null
         val low = pkg.lowercase(Locale.ROOT)
-        return when {
+        if (low == "cc.dicore.caros") return null
+        when {
             low == AMAP_MOBILE_PKG ||
-                low.startsWith("com.autonavi.amapauto") ||
-                low.startsWith("com.byd.autonavi") -> MAP_TYPE_AMAP
-            low.startsWith("com.baidu.naviauto") ||
-                low.startsWith("com.baidu.baidumap") -> MAP_TYPE_BAIDU
-            else -> null
+                low.startsWith("com.autonavi.") ||
+                low.startsWith("com.amap.") ||
+                low.contains("amapauto") ||
+                low.startsWith("com.byd.autonavi") -> return MAP_TYPE_AMAP
+            low.startsWith("com.baidu.navi") ||
+                low.startsWith("com.baidu.baidumap") ||
+                low.contains("baidunavi") -> return MAP_TYPE_BAIDU
         }
+        val lbl = appLabel?.trim().orEmpty()
+        if (lbl.isNotEmpty()) {
+            if (lbl.contains("高德") &&
+                (lbl.contains("地图") || lbl.contains("导航") || lbl.contains("车机") || lbl.contains("共存"))
+            ) {
+                return MAP_TYPE_AMAP
+            }
+            if (lbl.contains("百度地图") ||
+                lbl.contains("百度导航") ||
+                (lbl.contains("百度") && lbl.contains("车机") && (lbl.contains("地图") || lbl.contains("导航")))
+            ) {
+                return MAP_TYPE_BAIDU
+            }
+        }
+        return null
     }
 
-    /** 判断指定包名是否属于高德或百度导航地图家族。 */
-    fun isMapPackage(rawPkg: String?): Boolean = classifyMapType(rawPkg) != null
+    /** 判断指定包名（或应用标题）是否属于高德或百度导航地图家族。 */
+    @JvmOverloads
+    fun isMapPackage(rawPkg: String?, appLabel: String? = null): Boolean =
+        classifyMapType(rawPkg, appLabel) != null
 
     /** 判断是否为高德地图移动版（需采用 `amapuri://` 而非 `androidauto://` 路线规划协议）。 */
     fun isMobileAmapPackage(rawPkg: String?): Boolean =
         rawPkg?.trim()?.equals(AMAP_MOBILE_PKG, ignoreCase = true) == true
 
-    /** 判断是否为高德地图车机版家族（支持接收 `AUTONAVI_STANDARD_BROADCAST_RECV` 日夜广播）。 */
-    fun isAmapAutoBroadcastSupported(rawPkg: String?): Boolean {
-        val low = rawPkg?.trim()?.lowercase(Locale.ROOT).orEmpty()
-        return low.startsWith("com.autonavi.amapauto") || low.startsWith("com.byd.autonavi")
+    /** 判断是否为高德地图车机版家族（含第三方改包共存版，支持接收 `AUTONAVI_STANDARD_BROADCAST_RECV` 广播）。 */
+    @JvmOverloads
+    fun isAmapAutoBroadcastSupported(rawPkg: String?, appLabel: String? = null): Boolean =
+        classifyMapType(rawPkg, appLabel) == MAP_TYPE_AMAP && !isMobileAmapPackage(rawPkg)
+
+    /** 安全提取已安装应用的显示名称（异常或未安装时返回 `null`）。 */
+    internal fun resolveInstalledAppLabelOrNull(pm: PackageManager?, rawPkg: String?): String? {
+        val pkg = rawPkg?.trim().orEmpty()
+        if (pm == null || pkg.isEmpty()) return null
+        val ai = runCatching { pm.getApplicationInfo(pkg, 0) }.getOrNull() ?: return null
+        return resolveInstalledAppLabelOrNull(pm, ai)
+    }
+
+    internal fun resolveInstalledAppLabelOrNull(pm: PackageManager?, ai: ApplicationInfo?): String? {
+        if (pm == null || ai == null) return null
+        return runCatching { pm.getApplicationLabel(ai).toString().trim() }.getOrNull()
+            ?.takeIf { it.isNotEmpty() }
     }
 
     /**
-     * 计算高德家族包名优选优先级（数值越小优先级越高）：
-     * `0` 自装高德车机共存版（如 `amapauto8` / `amapautolite`）
-     *  `< 1` 用户自装标准高德车机版（非系统分区的 `com.autonavi.amapauto`）
-     *  `< 2` 原车预装高德（系统分区 `com.autonavi.amapauto`、`com.autonavi.amapauto.byd`、`com.byd.autonavi*`）
-     *  `< 3` 移动版高德（`com.autonavi.minimap`）
+     * 计算高德/百度家族包名优选优先级（数值越小优先级越高）：
+     * - `0`：车主自装高德车机共存版（含 `amapauto8` / `amapautolite` 及酷安/车友群改包名共存版）
+     * - `1`：用户自装标准高德车机版（非系统分区的 `com.autonavi.amapauto`）
+     * - `2`：原车预装高德（系统分区 `com.autonavi.amapauto`、`*.byd`、`com.byd.autonavi*`）
+     * - `3`：移动版高德（`com.autonavi.minimap`）
      */
-    fun computeMapPriorityRank(pm: PackageManager?, rawPkg: String): Int {
+    @JvmOverloads
+    fun computeMapPriorityRank(pm: PackageManager?, rawPkg: String, appLabel: String? = null): Int {
         val clean = rawPkg.trim()
         val low = clean.lowercase(Locale.ROOT)
-        val type = classifyMapType(clean) ?: return 99
+        val label = appLabel ?: resolveInstalledAppLabelOrNull(pm, clean)
+        val type = classifyMapType(clean, label) ?: return 99
+        val isSys = isSystemPreinstalledApp(pm, clean)
         if (type == MAP_TYPE_BAIDU) {
             return when {
-                low == BAIDU_NAVI_STANDARD_PKG -> 0
-                low.startsWith("com.baidu.naviauto") -> 1
+                !isSys && (low.contains("naviauto") || low.contains("baidunavi")) && low != BAIDU_NAVI_STANDARD_PKG -> 0
+                low == BAIDU_NAVI_STANDARD_PKG -> if (isSys) 1 else 0
+                low.startsWith("com.baidu.navi") || low.contains("baidunavi") -> 1
                 else -> 2
             }
         }
         if (low == AMAP_MOBILE_PKG) return 3
         val isBydOemSlug = low.startsWith("com.byd.autonavi") || low.endsWith(".byd")
         if (isBydOemSlug) return 2
-        val isSys = isSystemPreinstalledApp(pm, clean)
-        if (low.startsWith("com.autonavi.amapauto") && low != AMAP_AUTO_STANDARD_PKG) {
+        if (low != AMAP_AUTO_STANDARD_PKG) {
             return if (isSys) 2 else 0
         }
-        // exact com.autonavi.amapauto
         return if (isSys) 2 else 1
     }
 
@@ -173,26 +213,31 @@ object MapPackageCatalog {
         } else {
             MAP_TYPE_BAIDU
         }
-        val candidates = listInstalledMapPackages(pm).filter { classifyMapType(it) == targetType }
+        val candidates = listInstalledMapPackages(pm).filter {
+            classifyMapType(it, resolveInstalledAppLabelOrNull(pm, it)) == targetType
+        }
         return candidates.minWithOrNull(
             compareBy<String> { computeMapPriorityRank(pm, it) }.thenBy { it }
         )
     }
 
-    /** 枚举当前已安装且支持车机标准日夜广播的全部高德车机版包名列表。 */
+    /** 枚举当前已安装且支持车机标准日夜/路线广播的全部高德车机版（含改包共存版）包名列表。 */
     fun listInstalledAmapAutoPackages(pm: PackageManager?): List<String> {
         if (pm == null) return emptyList()
-        return listInstalledMapPackages(pm).filter { isAmapAutoBroadcastSupported(it) }
+        return listInstalledMapPackages(pm).filter {
+            isAmapAutoBroadcastSupported(it, resolveInstalledAppLabelOrNull(pm, it))
+        }
     }
 
-    /** 扫描系统已安装（含无 `LAUNCHER` 的 OEM 预装地图）的全部高德/百度地图包名集合。 */
+    /** 扫描系统已安装（含无 `LAUNCHER` 的 OEM 预装地图与第三方改包名共存版）的全部高德/百度地图包名集合。 */
     fun listInstalledMapPackages(pm: PackageManager?): Set<String> {
         if (pm == null) return emptySet()
         val out = LinkedHashSet<String>()
         val installed = runCatching { pm.getInstalledApplications(0) }.getOrNull().orEmpty()
         for (ai in installed) {
             val pkg = ai.packageName?.trim().orEmpty()
-            if (classifyMapType(pkg) != null && resolveLaunchIntent(pm, pkg) != null) {
+            val lbl = resolveInstalledAppLabelOrNull(pm, ai)
+            if (classifyMapType(pkg, lbl) != null && resolveLaunchIntent(pm, pkg) != null) {
                 out.add(pkg)
             }
         }
@@ -201,7 +246,9 @@ object MapPackageCatalog {
             val acts = runCatching { pm.queryIntentActivities(probe, 0) }.getOrNull().orEmpty()
             for (ri in acts) {
                 val pkg = ri.activityInfo?.packageName?.trim().orEmpty()
-                if (classifyMapType(pkg) != null) {
+                val lbl = runCatching { ri.loadLabel(pm)?.toString()?.trim() }.getOrNull()
+                    ?: resolveInstalledAppLabelOrNull(pm, ri.activityInfo?.applicationInfo)
+                if (classifyMapType(pkg, lbl) != null) {
                     out.add(pkg)
                 }
             }
@@ -211,11 +258,6 @@ object MapPackageCatalog {
 
     /**
      * 为地图应用生成区分原车自带、自装共存版、标准车机版与移动版的友好中文展示名。
-     *
-     * 例如：
-     * - `高德地图（原车自带 · amapauto）`
-     * - `高德地图（自装共存版 · amapauto8）`
-     * - `高德地图（移动版 · minimap）`
      */
     fun formatDistinguishedMapLabel(
         pm: PackageManager?,
@@ -225,7 +267,7 @@ object MapPackageCatalog {
     ): String {
         val pkg = rawPkg.trim()
         val low = pkg.lowercase(Locale.ROOT)
-        val type = classifyMapType(pkg) ?: return baseLabel
+        val type = classifyMapType(pkg, baseLabel) ?: return baseLabel
         val shortSlug = extractShortPackageSlug(pkg)
         if (baseLabel.contains(shortSlug, ignoreCase = true)) {
             return baseLabel
@@ -236,26 +278,38 @@ object MapPackageCatalog {
             } else {
                 baseLabel
             }
+            val isSys = isSystemPreinstalledApp(pm, pkg)
             val roleTag = when {
                 low == AMAP_MOBILE_PKG -> "移动版"
                 low.startsWith("com.byd.autonavi") || low.endsWith(".byd") -> "原车自带"
-                low == AMAP_AUTO_STANDARD_PKG && isSystemPreinstalledApp(pm, pkg) -> "原车自带"
-                low.startsWith("com.autonavi.amapauto") && low != AMAP_AUTO_STANDARD_PKG -> "自装共存版"
-                installedMapPackages.count { classifyMapType(it) == MAP_TYPE_AMAP } > 1 -> "车机版"
+                low == AMAP_AUTO_STANDARD_PKG && isSys -> "原车自带"
+                low != AMAP_AUTO_STANDARD_PKG && !isSys -> "自装共存版"
+                installedMapPackages.count {
+                    classifyMapType(it, resolveInstalledAppLabelOrNull(pm, it)) == MAP_TYPE_AMAP
+                } > 1 -> "车机版"
                 else -> "车机版"
             }
             return "$cleanBase（$roleTag · $shortSlug）"
         }
 
-        // 百度家族：当车上存在多个百度地图包时自动追加区分后缀
-        val baiduCount = installedMapPackages.count { classifyMapType(it) == MAP_TYPE_BAIDU }
-        if (baiduCount <= 1) return baseLabel
+        // 百度家族：当车上存在多个百度地图包或自装改包共存版时自动追加区分后缀
+        val baiduCount = installedMapPackages.count {
+            classifyMapType(it, resolveInstalledAppLabelOrNull(pm, it)) == MAP_TYPE_BAIDU
+        }
+        if (baiduCount <= 1 && (low == BAIDU_NAVI_STANDARD_PKG || low.startsWith("com.baidu.baidumap"))) {
+            return baseLabel
+        }
         val cleanBase = if (baseLabel.isBlank() || baseLabel.equals(pkg, ignoreCase = true)) {
             "百度地图"
         } else {
             baseLabel
         }
-        val roleTag = if (low.startsWith("com.baidu.naviauto")) "车机版" else "移动版"
+        val roleTag = when {
+            !isSystemPreinstalledApp(pm, pkg) && low != BAIDU_NAVI_STANDARD_PKG &&
+                (low.contains("naviauto") || low.contains("baidunavi")) -> "自装共存版"
+            low.startsWith("com.baidu.navi") || low.contains("baidunavi") -> "车机版"
+            else -> "移动版"
+        }
         return "$cleanBase（$roleTag · $shortSlug）"
     }
 

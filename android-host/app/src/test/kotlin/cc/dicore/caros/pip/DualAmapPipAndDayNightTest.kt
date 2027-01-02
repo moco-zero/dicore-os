@@ -258,6 +258,124 @@ class DualAmapPipAndDayNightTest {
         }
     }
 
+    @Test
+    fun testP1Map1RepackagedAmapBroadcast10038ReleaseBeforeFullscreenClearTaskReembedAndViewModeLock() {
+        val app = RuntimeEnvironment.getApplication()
+        val context: Context = app
+        val shadowPm = Shadows.shadowOf(context.packageManager)
+        val shadowApp = Shadows.shadowOf(app)
+        while (shadowApp.nextStartedActivity != null) { /* 清空启动队列 */ }
+
+        // 1. 注册车友群/酷安深度改包名且移除了 androidauto:// Scheme 过滤器的高德共存版
+        val customCoexistPkg = "cn.coolapk.songplus.gdmap_v81"
+        registerMapApp(
+            shadowPm = shadowPm,
+            pkg = customCoexistPkg,
+            actName = "com.autonavi.auto.MainMapActivity",
+            label = "高德地图共存版",
+            isSystemApp = false,
+            hasLauncherCategory = true
+        )
+        registerMapApp(
+            shadowPm = shadowPm,
+            pkg = "com.amap.auto.lite",
+            actName = "com.autonavi.auto.MainMapActivity",
+            label = "高德车机版",
+            isSystemApp = false,
+            hasLauncherCategory = true
+        )
+
+        assertEquals("amap", MapPackageCatalog.classifyMapType(customCoexistPkg, "高德地图共存版"))
+        assertEquals("amap", MapPackageCatalog.classifyMapType("com.amap.auto.lite"))
+        assertEquals("baidu", MapPackageCatalog.classifyMapType("cn.carclub.baidunavi_car"))
+
+        val appsArr = JSONArray(AppCatalogHelper.listInstalledAppsJson(context, ""))
+        val customEntry = (0 until appsArr.length())
+            .map { appsArr.getJSONObject(it) }
+            .firstOrNull { it.getString("pkg") == customCoexistPkg }
+        assertNotNull("第三方改包名高德共存版必须被识别进应用列表", customEntry)
+        assertEquals("amap", customEntry!!.optString("mapType"))
+        assertTrue(customEntry.getString("name").contains("自装共存版 · gdmap_v81"))
+
+        // 2. 创建虚拟屏宿主，验证无 Scheme 过滤器的改包高德共存版导航自动回退至画中画 + 600ms KEY_TYPE=10038 路线广播
+        var nextDisplayId = 11
+        val pipHost = PipDisplayHost(
+            context = context,
+            sdkInt = 29,
+            virtualDisplayFactory = { _, _, _, _, _ ->
+                val assignedId = nextDisplayId++
+                object : ManagedVirtualDisplay {
+                    override val displayId: Int = assignedId
+                    override fun resize(widthPx: Int, heightPx: Int, densityDpi: Int) {}
+                    override fun release() {}
+                }
+            },
+            surfaceValidityChecker = { true }
+        )
+        pipHost.attachReadySurface(Surface(android.graphics.SurfaceTexture(0)), 1200, 720)
+
+        var uid2000MovedComp: android.content.ComponentName? = null
+        var uid2000MovedDisplayId = -1
+        pipHost.uid2000DisplayStarterForTest = { comp, dispId ->
+            uid2000MovedComp = comp
+            uid2000MovedDisplayId = dispId
+        }
+
+        RustCoreBridge.setKv("apps.default.nav", customCoexistPkg)
+        shadowApp.clearBroadcastIntents()
+        val navRes = pipHost.navigateTo("西安钟楼", 34.2594, 108.9470, "amap")
+        assertTrue(navRes.optBoolean("ok"))
+        assertEquals(customCoexistPkg, navRes.optString("pkg"))
+        assertEquals("autonavi_broadcast_10038", navRes.optString("method"))
+
+        org.robolectric.shadows.ShadowLooper.idleMainLooper(650, java.util.concurrent.TimeUnit.MILLISECONDS)
+        val routeBroadcast = shadowApp.broadcastIntents.firstOrNull {
+            it.action == MapDayNightSyncHelper.ACTION_AUTONAVI_STANDARD_BROADCAST &&
+                it.getIntExtra("KEY_TYPE", 0) == PipDisplayHost.KEY_TYPE_AUTONAVI_ROUTE_PLAN
+        }
+        assertNotNull("无 Scheme 过滤器时必须在 600ms 后定向派发高德 KEY_TYPE=10038 路线规划广播", routeBroadcast)
+        assertEquals(customCoexistPkg, routeBroadcast!!.`package`)
+        assertEquals("西安钟楼", routeBroadcast.getStringExtra("EXTRA_DNAME"))
+        assertEquals(34.2594, routeBroadcast.getDoubleExtra("EXTRA_DLAT", 0.0), 0.0001)
+        assertEquals(108.9470, routeBroadcast.getDoubleExtra("EXTRA_DLON", 0.0), 0.0001)
+        assertEquals(0, routeBroadcast.getIntExtra("EXTRA_DEV", -1))
+        assertEquals(0, routeBroadcast.getIntExtra("EXTRA_M", -1))
+
+        // 3. 验证点击「全屏 ↗」前先调用 releaseVirtualDisplay 解绑虚拟屏 singleTask 栈，回嵌时带 CLEAR_TOP | CLEAR_TASK 与 UID 2000 协同
+        assertTrue(pipHost.hasActiveVirtualDisplay())
+        val releaseBefore = pipHost.virtualDisplayReleaseCount
+        while (shadowApp.nextStartedActivity != null) { /* 清空历史启动项 */ }
+
+        val expandRes = pipHost.expandActiveMapFullscreen()
+        assertTrue(expandRes.optBoolean("ok"))
+        assertTrue(expandRes.optBoolean("virtualDisplayReleasedFirst"))
+        assertFalse("全屏展开后旧虚拟屏必须已释放解绑", pipHost.hasActiveVirtualDisplay())
+        assertEquals(releaseBefore + 1, pipHost.virtualDisplayReleaseCount)
+        assertNotNull(shadowApp.nextStartedActivity)
+
+        assertTrue(pipHost.reembedFromFullscreenIfNeeded())
+        assertFalse("reembedFromFullscreenIfNeeded 执行后 expandedToFullscreen 必须清零绝不重入", pipHost.expandedToFullscreen)
+        assertFalse("二次连续调用必须立即返回 false", pipHost.reembedFromFullscreenIfNeeded())
+        val reembedIntent = shadowApp.nextStartedActivity
+        assertNotNull(reembedIntent)
+        assertTrue("回嵌 Intent 必须附加 FLAG_ACTIVITY_CLEAR_TOP", (reembedIntent!!.flags and Intent.FLAG_ACTIVITY_CLEAR_TOP) != 0)
+        assertTrue("回嵌 Intent 必须附加 FLAG_ACTIVITY_CLEAR_TASK 防主屏任务栈反跳", (reembedIntent.flags and Intent.FLAG_ACTIVITY_CLEAR_TASK) != 0)
+        assertEquals(customCoexistPkg, uid2000MovedComp?.packageName)
+        assertTrue(uid2000MovedDisplayId >= 11)
+
+        // 4. 验证用户显式锁定 ui.view_mode = "white" 或 "black" 时，大灯 lowBeam 变化不会强行覆盖高德日夜模式
+        MapDayNightSyncHelper.resetForTest()
+        shadowApp.clearBroadcastIntents()
+        RustCoreBridge.setKv("ui.view_mode", "white")
+        assertEquals("锁定浅色模式时开大灯不得自动广播黑夜模式", 0, MapDayNightSyncHelper.onTelemetryUpdated(context, """{"lowBeam":true}"""))
+        RustCoreBridge.setKv("ui.view_mode", "black")
+        assertEquals("锁定深色模式时关大灯不得自动广播白昼模式", 0, MapDayNightSyncHelper.onTelemetryUpdated(context, """{"lowBeam":false}"""))
+
+        // 切回大灯联动 "light_link" 后立即恢复跟随 lowBeam
+        RustCoreBridge.setKv("ui.view_mode", "light_link")
+        assertTrue(MapDayNightSyncHelper.onTelemetryUpdated(context, """{"lowBeam":true}""") >= 2)
+    }
+
     @Suppress("DEPRECATION")
     private fun registerMapApp(
         shadowPm: org.robolectric.shadows.ShadowPackageManager,

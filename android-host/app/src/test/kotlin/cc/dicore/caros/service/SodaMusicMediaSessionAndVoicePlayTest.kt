@@ -66,8 +66,17 @@ class SodaMusicMediaSessionAndVoicePlayTest {
             assertEquals("汽水音乐", SodaMusicController.resolveMusicAppDisplayName(context, pkg))
         }
         val idleJson = JSONObject(MediaNotificationService.latestMusicStateJson())
+        assertEquals("等待播放音乐", idleJson.getString("title"))
         assertEquals("汽水音乐", idleJson.getString("artist"))
         assertFalse(idleJson.getBoolean("playing"))
+        assertEquals(
+            "迪核 | 0km/h P | 回桌面",
+            cc.dicore.caros.overlay.FloatingCapsuleView.formatSummaryText(
+                """{"speed":0,"gear":"P"}""",
+                idleJson.toString()
+            )
+        )
+        assertFalse("重打包高德共存版严禁被识别为音乐通知源", MediaNotificationService.isAllowedMediaSourcePackage("com.amap.auto.coexist"))
 
         // 2. 构造 512x512 专辑原图 + MediaMetadata + PlaybackState(STATE_PLAYING, pos=42s)
         val rawCover = Bitmap.createBitmap(512, 512, Bitmap.Config.ARGB_8888).apply {

@@ -2,7 +2,9 @@ package cc.dicore.caros.pip
 
 import android.content.Context
 import android.content.Intent
+import cc.dicore.caros.ffi.RustCoreBridge
 import org.json.JSONObject
+import java.util.Locale
 
 /**
  * 高德地图车机版大灯/主题昼夜模式同步广播协调器。
@@ -53,8 +55,11 @@ object MapDayNightSyncHelper {
 
     /**
      * 从最新遥测 JSON 中监听真车/模拟近光灯 `lowBeam` 状态边沿，发生日夜翻转时立即向高德车机版广播。
+     * 若用户已在 `ui.view_mode` 显式锁定纯浅色 (`"white"`) 或纯深色 (`"black"`)，则尊重人工锁定跳过大灯自动覆盖。
      */
     fun onTelemetryUpdated(context: Context, telemetryJson: String): Int {
+        val viewMode = RustCoreBridge.getKv("ui.view_mode", "").trim().lowercase(Locale.ROOT)
+        if (viewMode == "white" || viewMode == "black") return 0
         if (!telemetryJson.contains("\"lowBeam\"")) return 0
         val obj = runCatching { JSONObject(telemetryJson) }.getOrNull() ?: return 0
         if (!obj.has("lowBeam") || obj.isNull("lowBeam")) return 0

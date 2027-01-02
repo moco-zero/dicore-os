@@ -11,6 +11,7 @@ import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import cc.dicore.caros.MainActivity
 import cc.dicore.caros.ffi.RustCoreBridge
+import cc.dicore.caros.pip.MapPackageCatalog
 import org.json.JSONObject
 import java.util.Locale
 
@@ -80,7 +81,7 @@ class MediaNotificationService : NotificationListenerService() {
         private fun buildIdleMusicStateJson(context: Context?): String =
             JSONObject()
                 .put("pkg", "")
-                .put("title", "未在播放")
+                .put("title", "等待播放音乐")
                 .put("artist", SodaMusicController.resolveMusicAppDisplayName(context, null))
                 .put("cover", "")
                 .put("lyric", "")
@@ -111,12 +112,13 @@ class MediaNotificationService : NotificationListenerService() {
             latestMusicState = buildIdleMusicStateJson(null)
         }
 
-        /** 判断指定包名是否允许作为车载音乐媒体会话/通知来源（排除宿主与高德/百度全系导航包）。 */
+        /** 判断指定包名是否允许作为车载音乐媒体会话/通知来源（排除宿主与高德/百度全系及改包共存版导航）。 */
         internal fun isAllowedMediaSourcePackage(rawPkg: String): Boolean {
             val clean = rawPkg.trim()
             if (clean.isEmpty()) return false
             val low = clean.lowercase(Locale.ROOT)
             if (low in BLOCKED_NON_MEDIA_PACKAGES) return false
+            if (MapPackageCatalog.isMapPackage(clean)) return false
             if (low.startsWith("com.autonavi.") || low.startsWith("com.byd.autonavi") || low.startsWith("com.baidu.")) {
                 return false
             }
@@ -165,7 +167,7 @@ class MediaNotificationService : NotificationListenerService() {
             }
             val snap = SodaMusicController.ResolvedMediaSnapshot(
                 pkg = cleanPkg,
-                title = cur.optString("title", "未在播放"),
+                title = cur.optString("title", "等待播放音乐"),
                 artist = cur.optString("artist", SodaMusicController.resolveMusicAppDisplayName(context, cleanPkg)),
                 lyricPrev = cur.optString("lyricPrev", ""),
                 lyricCurr = cur.optString("lyricCurr", ""),

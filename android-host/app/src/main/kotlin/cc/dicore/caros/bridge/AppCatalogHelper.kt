@@ -90,11 +90,12 @@ object AppCatalogHelper {
         val seen = LinkedHashSet<String>()
         val result = JSONArray()
 
-        // 1. 优先扫描 PackageManager.getInstalledApplications（覆盖标准启动应用及无 LAUNCHER 的预装地图）
+        // 1. 优先扫描 PackageManager.getInstalledApplications（覆盖标准启动应用、无 LAUNCHER 的预装地图及改包共存版）
         val installedApps = runCatching { pm.getInstalledApplications(0) }.getOrNull().orEmpty()
         for (ai in installedApps) {
             val pkg = ai.packageName ?: continue
-            val mapType = MapPackageCatalog.classifyMapType(pkg)
+            val rawLabel = MapPackageCatalog.resolveInstalledAppLabelOrNull(pm, ai).orEmpty()
+            val mapType = MapPackageCatalog.classifyMapType(pkg, rawLabel)
             val launchable = pm.getLaunchIntentForPackage(pkg) != null ||
                 (mapType != null && MapPackageCatalog.resolveLaunchIntent(pm, pkg) != null)
             if (!launchable) continue
@@ -114,16 +115,16 @@ object AppCatalogHelper {
             for (ri in activities) {
                 val ai = ri.activityInfo?.applicationInfo
                 val pkg = ri.activityInfo?.packageName ?: ai?.packageName ?: continue
-                val mapType = MapPackageCatalog.classifyMapType(pkg)
-                // 非 LAUNCHER 类别仅兜底补充地图家族应用，避免将系统内部普通 DEFAULT Activity 误混入应用抽屉
-                if (cat != Intent.CATEGORY_LAUNCHER && mapType == null) continue
-                if (!seen.add(pkg)) continue
                 val labelOverride = runCatching { ri.loadLabel(pm)?.toString()?.trim() }.getOrNull()
-                val iconDrawable = runCatching { ri.loadIcon(pm) }.getOrNull()
-                    ?: ai?.let { runCatching { pm.getApplicationIcon(it) }.getOrNull() }
                 val rawLabel = labelOverride.takeUnless { it.isNullOrEmpty() }
                     ?: ai?.let { runCatching { pm.getApplicationLabel(it).toString().trim() }.getOrNull() }
                     ?: pkg
+                val mapType = MapPackageCatalog.classifyMapType(pkg, rawLabel)
+                // 非 LAUNCHER 类别仅兜底补充地图家族应用，避免将系统内部普通 DEFAULT Activity 误混入应用抽屉
+                if (cat != Intent.CATEGORY_LAUNCHER && mapType == null) continue
+                if (!seen.add(pkg)) continue
+                val iconDrawable = runCatching { ri.loadIcon(pm) }.getOrNull()
+                    ?: ai?.let { runCatching { pm.getApplicationIcon(it) }.getOrNull() }
                 val displayLabel = if (mapType != null) {
                     MapPackageCatalog.formatDistinguishedMapLabel(pm, pkg, rawLabel, installedMapPkgs)
                 } else {
@@ -187,20 +188,24 @@ object AppCatalogHelper {
         val target = nameOrPkg.trim()
         if (target.isEmpty()) return false
 
-        if (MapPackageCatalog.isMapPackage(target)) {
+        val pm = context.packageManager
+        val directLabel = MapPackageCatalog.resolveInstalledAppLabelOrNull(pm, target)
+        if (MapPackageCatalog.isMapPackage(target, directLabel)) {
             if (pipHost != null && pipHost.openAppInPip(target).optBoolean("ok", false)) {
                 return true
             }
         }
 
-        val pm = context.packageManager ?: return false
+        if (pm == null) return false
         var intent = MapPackageCatalog.resolveLaunchIntent(pm, target)
         if (intent == null) {
             val matches = JSONArray(listInstalledAppsJson(context, target))
             if (matches.length() > 0) {
-                val matchedPkg = matches.optJSONObject(0)?.optString("pkg", "").orEmpty()
+                val matchedObj = matches.optJSONObject(0)
+                val matchedPkg = matchedObj?.optString("pkg", "").orEmpty()
+                val matchedName = matchedObj?.optString("name", "").orEmpty()
                 if (matchedPkg.isNotEmpty()) {
-                    if (MapPackageCatalog.isMapPackage(matchedPkg) &&
+                    if (MapPackageCatalog.isMapPackage(matchedPkg, matchedName) &&
                         pipHost != null &&
                         pipHost.openAppInPip(matchedPkg).optBoolean("ok", false)
                     ) {

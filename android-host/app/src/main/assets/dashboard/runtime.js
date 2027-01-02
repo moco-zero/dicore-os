@@ -1086,16 +1086,35 @@
     return true;
   }
 
-  function resolveMapFamily(rawPkg, explicitType) {
+  function resolveMapFamily(rawPkg, explicitType, appName) {
     const exp = String_trim(String_toLowerCase(String(explicitType || '')));
     if (exp === 'amap' || exp === 'baidu') return exp;
     const low = String_trim(String_toLowerCase(String(rawPkg || '')));
-    if (!low) return '';
-    if (low === 'com.autonavi.minimap' || String_startsWith(low, 'com.autonavi.amapauto') || String_startsWith(low, 'com.byd.autonavi')) {
-      return 'amap';
+    if (low === 'cc.dicore.caros') return '';
+    if (low) {
+      if (low === 'com.autonavi.minimap' ||
+          String_startsWith(low, 'com.autonavi.') ||
+          String_startsWith(low, 'com.amap.') ||
+          String_indexOf(low, 'amapauto') >= 0 ||
+          String_startsWith(low, 'com.byd.autonavi')) {
+        return 'amap';
+      }
+      if (String_startsWith(low, 'com.baidu.navi') ||
+          String_startsWith(low, 'com.baidu.baidumap') ||
+          String_indexOf(low, 'baidunavi') >= 0) {
+        return 'baidu';
+      }
     }
-    if (String_startsWith(low, 'com.baidu.naviauto') || String_startsWith(low, 'com.baidu.baidumap')) {
-      return 'baidu';
+    const nm = String_trim(String(appName || ''));
+    if (nm) {
+      if (String_indexOf(nm, '高德') >= 0 && RegExp_test(/地图|导航|车机|共存/, nm)) {
+        return 'amap';
+      }
+      if (String_indexOf(nm, '百度地图') >= 0 ||
+          String_indexOf(nm, '百度导航') >= 0 ||
+          (String_indexOf(nm, '百度') >= 0 && String_indexOf(nm, '车机') >= 0 && RegExp_test(/地图|导航/, nm))) {
+        return 'baidu';
+      }
     }
     return '';
   }
@@ -1103,18 +1122,19 @@
   function computeMapPackageRank(rawPkg, rawName) {
     const low = String_trim(String_toLowerCase(String(rawPkg || '')));
     const nm = String(rawName || '');
-    const fam = resolveMapFamily(low, '');
+    const fam = resolveMapFamily(low, '', nm);
     if (fam === 'baidu') {
+      if (String_indexOf(nm, '自装共存版') >= 0) return 0;
       if (low === 'com.baidu.naviauto') return 0;
-      if (String_startsWith(low, 'com.baidu.naviauto')) return 1;
+      if (String_startsWith(low, 'com.baidu.navi') || String_indexOf(low, 'baidunavi') >= 0) return 1;
       return 2;
     }
     if (fam === 'amap') {
-      if (low === 'com.autonavi.minimap') return 3;
+      if (low === 'com.autonavi.minimap' || String_indexOf(nm, '移动版') >= 0) return 3;
       if (String_startsWith(low, 'com.byd.autonavi') || RegExp_test(/\.byd$/i, low) || String_indexOf(nm, '原车自带') >= 0) {
         return 2;
       }
-      if (String_startsWith(low, 'com.autonavi.amapauto') && low !== 'com.autonavi.amapauto') {
+      if (low !== 'com.autonavi.amapauto') {
         return 0;
       }
       return 1;
@@ -1179,11 +1199,12 @@
       const a = matched[i];
       if (a && typeof a === 'object') {
         const pkgStr = String(a.pkg || '');
-        const fam = resolveMapFamily(pkgStr, Object_hasOwn(a, 'mapType') ? a.mapType : '');
+        const nameStr = String(a.name || pkgStr);
+        const fam = resolveMapFamily(pkgStr, Object_hasOwn(a, 'mapType') ? a.mapType : '', nameStr);
         const rec = {
           pkg: pkgStr,
-          name: String(a.name || pkgStr),
-          label: String(a.label || a.name || pkgStr),
+          name: nameStr,
+          label: String(a.label || nameStr),
           icon: String(a.icon || '')
         };
         if (fam) rec.mapType = fam;
@@ -1199,12 +1220,12 @@
     if (Object_hasOwn(apps, 'denied') && apps.denied === true) return apps;
     const filtered = Array_map(Array_filter(apps, a => {
       if (!a || !a.pkg) return false;
-      const fam = resolveMapFamily(a.pkg, a.mapType);
+      const fam = resolveMapFamily(a.pkg, a.mapType, a.name);
       if (kind === 'nav') return !!fam;
       return Object_hasOwn(categoryRules, kind) &&
         !fam && RegExp_test(categoryRules[kind], (a.name || '')+' '+a.pkg);
     }), a => {
-      const fam = resolveMapFamily(a.pkg, a.mapType);
+      const fam = resolveMapFamily(a.pkg, a.mapType, a.name);
       const rec = { pkg: a.pkg, name: a.name || a.pkg, label: a.name || a.pkg, icon: a.icon || '' };
       if (fam) rec.mapType = fam;
       return defineFrozenRecord(rec);
@@ -1219,7 +1240,7 @@
     const kvRes = setScopedKv(contextToken, 'apps.default.' + kind, pkg);
     if (!isResultOk(kvRes)) return false;
     if (kind === 'nav') {
-      const fam = resolveMapFamily(pkg, chosen.mapType) || 'baidu';
+      const fam = resolveMapFamily(pkg, chosen.mapType, chosen.name) || 'baidu';
       const cfgRes = safeJsonParse(
         native && typeof native.setConfigFor === 'function'
           ? native.setConfigFor(contextToken, 'nav_map', fam)
@@ -1242,7 +1263,21 @@
       ? native.getKvFor(String(contextToken), 'apps.default.'+kind, '')
       : '';
     if (kind !== 'nav') {
-      if (Array_some(list, a => a.pkg === saved)) return saved;
+      if (saved && Array_some(list, a => a && a.pkg === saved)) return saved;
+      if (kind === 'music') {
+        const mState = safeJsonParse(
+          native && typeof native.musicStateFor === 'function'
+            ? native.musicStateFor(String(contextToken))
+            : '{}',
+          createNullRecord()
+        );
+        const activeMusicPkg = mState && typeof mState.pkg === 'string' ? String_trim(mState.pkg) : '';
+        if (activeMusicPkg && Array_some(list, a => a && a.pkg === activeMusicPkg)) {
+          return activeMusicPkg;
+        }
+        const sodaApp = Array_find(list, a => a && RegExp_test(/^(?:com\.luna\.music|com\.ss\.android\.soda)(?:$|\.)/i, String(a.pkg || '')));
+        if (sodaApp && sodaApp.pkg) return sodaApp.pkg;
+      }
       return (list[0] || createNullRecord()).pkg || '';
     }
     const cfg = safeJsonParse(
@@ -1252,7 +1287,7 @@
       createNullRecord()
     );
     const type = cfg.nav_map === 'amap' ? 'amap' : 'baidu';
-    const valid = Array_filter(list, a => resolveMapFamily(a.pkg, a.mapType) === type);
+    const valid = Array_filter(list, a => resolveMapFamily(a.pkg, a.mapType, a.name) === type);
     if (valid.length > 0) {
       return selectBestMapPackageFromList(valid, saved);
     }
@@ -1268,7 +1303,9 @@
         const appRes = safeJsonParse(native.pipOpenAppFor(contextToken, pkg), defineFrozenRecord({ ok: false }));
         if (isResultOk(appRes)) return true;
       }
-      const fam = resolveMapFamily(pkg, '') || 'baidu';
+      const navList = categoryAppsFor(contextToken, 'nav');
+      const matchedItem = Array_isArray(navList) ? Array_find(navList, x => x && x.pkg === pkg) : null;
+      const fam = resolveMapFamily(pkg, matchedItem && matchedItem.mapType, matchedItem && matchedItem.name) || 'baidu';
       const r = safeJsonParse(
         native && typeof native.pipOpenFor === 'function'
           ? native.pipOpenFor(contextToken, fam)
@@ -1643,7 +1680,7 @@
             const targetFam = valStr === 'amap' ? 'amap' : 'baidu';
             const navList = categoryAppsFor(contextToken, 'nav');
             if (Array_isArray(navList) && !(Object_hasOwn(navList, 'denied') && navList.denied === true)) {
-              const matching = Array_filter(navList, a => a && resolveMapFamily(a.pkg, a.mapType) === targetFam);
+              const matching = Array_filter(navList, a => a && resolveMapFamily(a.pkg, a.mapType, a.name) === targetFam);
               const curSaved = native && typeof native.getKvFor === 'function'
                 ? native.getKvFor(contextToken, 'apps.default.nav', '')
                 : '';
