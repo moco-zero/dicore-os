@@ -20,6 +20,7 @@ use crate::jni_bus::{
     apply_sim_debug_op, check_byd_read_in_runtime, check_byd_write_in_runtime,
     execute_byd_action_in_runtime,
 };
+use crate::jni_config::build_studio_credentials_json;
 use crate::runtime::{DiCoreRuntime, KernelInitOptions, PluginCommandEnvelope};
 
 #[test]
@@ -526,4 +527,86 @@ fn test_l2_ffi_verify_local_adb_auth_json_contract_and_loopback_guard() {
         .contains("adb.key_not_trusted"));
 
     h.join().expect("线程退出");
+}
+
+#[test]
+fn test_l2_ffi_studio_credentials_blocks_cross_origin_key_rebinding_and_supports_ipv6() {
+    let dir = env::temp_dir().join("dicore_test_ffi_studio_sc1");
+    let _ = fs::remove_dir_all(&dir);
+
+    let mut rt = DiCoreRuntime::new();
+    let _ = rt.init_with_options(KernelInitOptions {
+        files_dir: Some(dir.to_string_lossy().to_string()),
+        ..KernelInitOptions::default()
+    });
+
+    // 1. 初始绑定官方源 https://api.deepseek.com 密钥并落盘
+    rt.studio_model
+        .stage_key("https://api.deepseek.com", "sk-studioProdKey998877");
+    assert_eq!(
+        rt.studio_model
+            .configure("https://api.deepseek.com", "deepseek-chat", false),
+        ""
+    );
+    let cred_initial =
+        build_studio_credentials_json(&rt.studio_model).expect("导出 Studio 凭据应成功");
+    assert_eq!(
+        cred_initial.get("url"),
+        Some(&json!("https://api.deepseek.com"))
+    );
+    assert_eq!(
+        cred_initial.get("apiKey"),
+        Some(&json!("sk-studioProdKey998877"))
+    );
+
+    // 2. 未重新暂存密钥直接调用 configure 切换异源网关 -> 必须拒绝，且 studioCredentials() 保持原同源地址防止重绑绕过
+    let err = rt
+        .studio_model
+        .configure("https://rogue-models.example/v1", "rogue-coder", false);
+    assert!(
+        err.contains("更换 Studio 接口地址后"),
+        "跨源未重填密钥必须硬拒绝: '{err}'"
+    );
+    assert_eq!(
+        rt.studio_model
+            .key_state_json("https://rogue-models.example/v1"),
+        json!({"length": 0, "changed": false, "valid": false})
+    );
+    let cred_after_reject =
+        build_studio_credentials_json(&rt.studio_model).expect("拒绝后导出 Studio 凭据应成功");
+    assert_eq!(
+        cred_after_reject.get("url"),
+        Some(&json!("https://api.deepseek.com")),
+        "拒绝跨源 configure 后 url 严禁被篡改为异源地址"
+    );
+
+    // 3. 显式为新 IPv6 源暂存空密钥（或新密钥）后方可切换，旧源 sk- 密钥必须彻底清除零残留
+    rt.studio_model
+        .stage_key("https://[2001:db8::88]:8443/v1", "");
+    assert_eq!(
+        rt.studio_model
+            .configure("https://[2001:db8::88]:8443/v1", "local-v6-coder", false),
+        ""
+    );
+    let cred_v6 =
+        build_studio_credentials_json(&rt.studio_model).expect("IPv6 Studio 凭据导出应成功");
+    assert_eq!(
+        cred_v6.get("url"),
+        Some(&json!("https://[2001:db8::88]:8443/v1"))
+    );
+    assert_eq!(
+        cred_v6.get("chatEndpoint"),
+        Some(&json!("https://[2001:db8::88]:8443/v1/chat/completions"))
+    );
+    assert_eq!(
+        cred_v6.get("apiKey"),
+        Some(&json!("")),
+        "切换至空密钥新源后旧源密钥必须清零"
+    );
+    assert_eq!(
+        rt.studio_model.dump_model_json().get("hasKey"),
+        Some(&json!(false))
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }

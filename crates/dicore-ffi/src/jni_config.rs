@@ -1,6 +1,6 @@
 //! 核心配置（`getConfig/setConfig`）、持久化 KV（`getKv/setKv`）、API 密钥脱敏与 Studio 模型配置的 JNI 安全出口。
 
-use dicore_config::{llm_endpoint, models_endpoints};
+use dicore_config::{llm_endpoint, models_endpoints, StudioModelStore};
 use dicore_protocol::DiCoreError;
 use jni::objects::{JClass, JString};
 use jni::sys::{jboolean, jstring, JNI_TRUE};
@@ -228,6 +228,23 @@ pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeStudioConfi
     into_jstring(&env, &out)
 }
 
+/// 构造供宿主 `StudioWindow` 内部执行模型探测与 AI 任务读取的同源受控凭据 JSON。
+pub fn build_studio_credentials_json(store: &StudioModelStore) -> Result<Value, DiCoreError> {
+    let (url, model, key, privileged) = store.active_credentials();
+    let (staged_url, staged_key) = store.staged_credentials();
+    let chat_ep = llm_endpoint(url)?;
+    Ok(json!({
+        "ok": true,
+        "url": url,
+        "chatEndpoint": chat_ep,
+        "model": model,
+        "apiKey": key,
+        "stagedUrl": staged_url.unwrap_or(""),
+        "stagedKey": staged_key.unwrap_or(""),
+        "privileged": privileged,
+    }))
+}
+
 /// 仅供宿主 `StudioWindow` 内部执行模型探测与 AI 任务时读取已保存及同源暂存凭据。
 #[no_mangle]
 pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeStudioCredentials(
@@ -235,21 +252,7 @@ pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeStudioCrede
     _class: JClass<'_>,
 ) -> jstring {
     let out = run_guarded_direct_json(|| {
-        with_global_runtime(|rt| {
-            let (url, model, key, privileged) = rt.studio_model.active_credentials();
-            let (staged_url, staged_key) = rt.studio_model.staged_credentials();
-            let chat_ep = llm_endpoint(url)?;
-            Ok(json!({
-                "ok": true,
-                "url": url,
-                "chatEndpoint": chat_ep,
-                "model": model,
-                "apiKey": key,
-                "stagedUrl": staged_url.unwrap_or(""),
-                "stagedKey": staged_key.unwrap_or(""),
-                "privileged": privileged,
-            }))
-        })
+        with_global_runtime(|rt| build_studio_credentials_json(&rt.studio_model))
     });
     into_jstring(&env, &out)
 }

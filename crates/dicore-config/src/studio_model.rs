@@ -7,7 +7,7 @@ use dicore_protocol::DiCoreError;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::api_rules::{normalize_llm_base, validate_api_key};
+use crate::api_rules::{extract_url_host, normalize_llm_base, origin_of, validate_api_key};
 use crate::core_config::{save_atomic_json, DEFAULT_LLM_BASE_URL};
 
 /// Studio 默认代码生成模型名称。
@@ -18,6 +18,8 @@ struct PersistedStudioModel {
     url: String,
     model: String,
     api_key: String,
+    #[serde(default)]
+    api_key_origin: String,
     privileged: bool,
 }
 
@@ -27,12 +29,13 @@ impl Default for PersistedStudioModel {
             url: DEFAULT_LLM_BASE_URL.to_string(),
             model: DEFAULT_STUDIO_MODEL.to_string(),
             api_key: String::new(),
+            api_key_origin: String::new(),
             privileged: false,
         }
     }
 }
 
-/// 插件工作室（`window.Studio`）专用模型与密钥草稿状态机。
+/// 插件工作室（`window.Studio`）专用模型与密钥草稿状态机（强制 `api_key_origin` 同源密钥隔离）。
 #[derive(Debug, Clone, Default)]
 pub struct StudioModelStore {
     persisted: PersistedStudioModel,
@@ -47,15 +50,33 @@ impl StudioModelStore {
         Self::default()
     }
 
-    /// 绑定持久化文件路径并加载已有配置。
+    /// 绑定持久化文件路径并加载已有配置（对历史无 `api_key_origin` 的旧版磁盘 JSON 自动按 `origin_of(url)` 向后兼容补齐）。
     pub fn set_storage_path(&mut self, path: impl Into<PathBuf>) {
         let p = path.into();
         if let Ok(raw) = fs::read_to_string(&p) {
-            if let Ok(loaded) = serde_json::from_str::<PersistedStudioModel>(&raw) {
+            if let Ok(mut loaded) = serde_json::from_str::<PersistedStudioModel>(&raw) {
+                if loaded.api_key.is_empty() {
+                    loaded.api_key_origin.clear();
+                } else if loaded.api_key_origin.is_empty() {
+                    loaded.api_key_origin = origin_of(&loaded.url).unwrap_or_default();
+                }
                 self.persisted = loaded;
             }
         }
         self.storage_path = Some(p);
+    }
+
+    /// 仅当已保存密钥非空且当前 `persisted.url` 的源标识与 `api_key_origin` 非空且严格一致时才暴露密钥。
+    pub fn effective_api_key(&self) -> Option<&str> {
+        if self.persisted.api_key.is_empty() {
+            return None;
+        }
+        let cur_origin = origin_of(&self.persisted.url).unwrap_or_default();
+        if !cur_origin.is_empty() && cur_origin == self.persisted.api_key_origin {
+            Some(self.persisted.api_key.as_str())
+        } else {
+            None
+        }
     }
 
     /// 导出 `Studio.model()` 标准脱敏 JSON。
@@ -66,7 +87,7 @@ impl StudioModelStore {
             "defaultModel": DEFAULT_STUDIO_MODEL,
             "officialDeepSeekModel": DEFAULT_STUDIO_MODEL,
             "builtinUrl": DEFAULT_LLM_BASE_URL,
-            "hasKey": !self.persisted.api_key.is_empty(),
+            "hasKey": self.effective_api_key().is_some(),
             "privileged": self.persisted.privileged,
         })
     }
@@ -88,14 +109,39 @@ impl StudioModelStore {
         self.staged_key = None;
     }
 
-    /// 查询指定 URL 下的密钥长度、变更状态与格式合法性（对应 `Studio.keyState(url)`）。
+    /// 查询指定 URL 下的密钥长度、变更状态与格式合法性（对应 `Studio.keyState(url)`，严格按 `origin_of` 同源隔离）。
     pub fn key_state_json(&self, url: &str) -> Value {
-        let norm = normalize_llm_base(url).unwrap_or_else(|_| DEFAULT_LLM_BASE_URL.to_string());
-        let host = extract_host(&norm);
-        let (candidate, changed) = match (&self.staged_url, &self.staged_key) {
-            (Some(su), Some(sk)) if su == &norm => (sk.as_str(), sk != &self.persisted.api_key),
-            _ => (self.persisted.api_key.as_str(), false),
+        let Ok(norm) = normalize_llm_base(url) else {
+            return json!({
+                "length": 0,
+                "changed": false,
+                "valid": false,
+            });
         };
+        let Ok(target_origin) = origin_of(&norm) else {
+            return json!({
+                "length": 0,
+                "changed": false,
+                "valid": false,
+            });
+        };
+        let persisted_same_origin_key = if !self.persisted.api_key.is_empty()
+            && !self.persisted.api_key_origin.is_empty()
+            && self.persisted.api_key_origin == target_origin
+        {
+            self.persisted.api_key.as_str()
+        } else {
+            ""
+        };
+        let (candidate, changed) = match (&self.staged_url, &self.staged_key) {
+            (Some(su), Some(sk))
+                if origin_of(su).ok().as_deref() == Some(target_origin.as_str()) =>
+            {
+                (sk.as_str(), sk.as_str() != persisted_same_origin_key)
+            }
+            _ => (persisted_same_origin_key, false),
+        };
+        let host = extract_url_host(&norm);
         let valid = !candidate.is_empty() && validate_api_key(host.as_deref(), candidate).is_ok();
         json!({
             "length": candidate.len(),
@@ -104,7 +150,7 @@ impl StudioModelStore {
         })
     }
 
-    /// 校验并提交保存 Studio 模型配置（成功返回空字符串 `""`，失败返回中文错误说明）。
+    /// 校验并提交保存 Studio 模型配置（成功返回空字符串 `""`，跨源未重填密钥或格式错误返回中文说明）。
     pub fn configure(&mut self, url: &str, model: &str, privileged: bool) -> String {
         let target_url = if url.trim().is_empty() {
             DEFAULT_LLM_BASE_URL.to_string()
@@ -114,18 +160,36 @@ impl StudioModelStore {
                 Err(e) => return e.to_string(),
             }
         };
+        let target_origin = match origin_of(&target_url) {
+            Ok(orig) => orig,
+            Err(e) => return e.to_string(),
+        };
         let target_model = model.trim();
         if target_model.is_empty() {
             return "模型名称不能为空".to_string();
         }
 
         let effective_key = match (&self.staged_url, &self.staged_key) {
-            (Some(su), Some(sk)) if su == &target_url => sk.clone(),
-            (Some(_), Some(_)) => return "接口地址已更改，请重新编辑并确认对应密钥".to_string(),
-            _ => self.persisted.api_key.clone(),
+            (Some(su), Some(sk))
+                if origin_of(su).ok().as_deref() == Some(target_origin.as_str()) =>
+            {
+                sk.clone()
+            }
+            (Some(_), Some(_)) => {
+                return "接口地址已更改，请重新编辑并确认对应密钥".to_string();
+            }
+            _ => {
+                if !self.persisted.api_key.is_empty()
+                    && self.persisted.api_key_origin != target_origin
+                {
+                    return "更换 Studio 接口地址后，请重新点击密钥设置录入新地址对应的密钥"
+                        .to_string();
+                }
+                self.persisted.api_key.clone()
+            }
         };
 
-        let host = extract_host(&target_url);
+        let host = extract_url_host(&target_url);
         if let Err(e) = validate_api_key(host.as_deref(), &effective_key) {
             return e.to_string();
         }
@@ -138,9 +202,16 @@ impl StudioModelStore {
             return "使用 DeepSeek 官方接口时必须配置 sk- 密钥".to_string();
         }
 
+        let next_key_origin = if effective_key.is_empty() {
+            String::new()
+        } else {
+            target_origin
+        };
+
         self.persisted.url = target_url;
         self.persisted.model = target_model.to_string();
         self.persisted.api_key = effective_key;
+        self.persisted.api_key_origin = next_key_origin;
         self.persisted.privileged = privileged;
         self.discard_key();
 
@@ -150,12 +221,12 @@ impl StudioModelStore {
         String::new()
     }
 
-    /// 供宿主内部调用 Studio AI 任务时获取有效（BaseURL, Model, ApiKey, Privileged）。
+    /// 供宿主内部调用 Studio AI 任务时获取同源校验后的有效（BaseURL, Model, ApiKey, Privileged）。
     pub fn active_credentials(&self) -> (&str, &str, &str, bool) {
         (
             &self.persisted.url,
             &self.persisted.model,
-            &self.persisted.api_key,
+            self.effective_api_key().unwrap_or(""),
             self.persisted.privileged,
         )
     }
@@ -171,11 +242,4 @@ impl StudioModelStore {
         }
         Ok(())
     }
-}
-
-fn extract_host(norm_url: &str) -> Option<String> {
-    let (_, rest) = norm_url.split_once("://")?;
-    let authority = rest.split('/').next()?;
-    let host = authority.split(':').next()?;
-    Some(host.to_string())
 }

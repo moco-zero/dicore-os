@@ -43,6 +43,11 @@ pub fn origin_of(raw: &str) -> Result<String, DiCoreError> {
     Ok(format!("{transport}://{}:{}", parsed.host, parsed.port))
 }
 
+/// 提取 URL 中的规范化主机名（完整兼容 `[IPv6]:port`、`domain:port` 与无端口主机名）。
+pub(crate) fn extract_url_host(raw: &str) -> Option<String> {
+    parse_and_validate_url(raw, true).ok().map(|p| p.host)
+}
+
 /// 校验 API 密钥合法性（仅允许可见 ASCII，禁止空白/中文/控制字符，官方 DeepSeek 强制 `sk-` 前缀）。
 pub fn validate_api_key(host: Option<&str>, key: &str) -> Result<(), DiCoreError> {
     if key.is_empty() {

@@ -6,11 +6,12 @@ use std::fs;
 use serde_json::json;
 
 use crate::api_rules::{
-    is_sensitive_kv_key, llm_endpoint, models_endpoints, normalize_llm_base, normalize_speech_base,
-    redact_sensitive_text, validate_api_key,
+    extract_url_host, is_sensitive_kv_key, llm_endpoint, models_endpoints, normalize_llm_base,
+    normalize_speech_base, origin_of, redact_sensitive_text, validate_api_key,
 };
 use crate::core_config::HostConfigStore;
 use crate::kv_store::KvStore;
+use crate::studio_model::StudioModelStore;
 
 #[test]
 fn test_l1_api_url_normalization_and_https_loopback_rules() {
@@ -192,6 +193,125 @@ fn test_l1_set_bridge_config_blocks_direct_secret_and_gateway_url_writes() {
     assert_eq!(dumped.get("theme_mode"), Some(&json!("dark")));
     assert_eq!(dumped.get("nav_map"), Some(&json!("amap")));
     assert_eq!(dumped.get("wake_word"), Some(&json!("小迪同学")));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_l1_studio_model_store_origin_isolation_legacy_compat_and_ipv6_host_parsing() {
+    let dir = env::temp_dir().join("dicore_test_studio_origin_isolation");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("创建临时目录应成功");
+    let studio_path = dir.join("studio_model.json");
+
+    // 1. IPv6 带方括号与端口的主机提取校验（修复旧版 authority.split(':') 截断为 "[2001" 的缺陷）
+    assert_eq!(
+        extract_url_host("https://[2001:db8::1]:8443/v1"),
+        Some("[2001:db8::1]".to_string())
+    );
+    assert_eq!(
+        origin_of("https://[2001:db8::1]:8443/v1").ok(),
+        Some("tls://[2001:db8::1]:8443".to_string())
+    );
+
+    // 2. 模拟历史无 api_key_origin 字段的旧版磁盘文件加载：必须自动按 origin_of(url) 向后兼容补齐同源绑定
+    fs::write(
+        &studio_path,
+        r#"{"url":"https://api.deepseek.com","model":"deepseek-chat","api_key":"sk-legacySecret12345","privileged":false}"#,
+    )
+    .expect("写入模拟历史配置应成功");
+
+    let mut studio = StudioModelStore::new();
+    studio.set_storage_path(&studio_path);
+    assert_eq!(
+        studio.dump_model_json().get("hasKey"),
+        Some(&json!(true)),
+        "历史旧版同源配置加载后 hasKey 应保持 true"
+    );
+    assert_eq!(studio.active_credentials().2, "sk-legacySecret12345");
+
+    // 3. key_state_json 同源与异源严格隔离：同源路径可见长度与 valid=true，异源或非法 URL 一律返回 0/false/false
+    assert_eq!(
+        studio.key_state_json("https://api.deepseek.com/v1"),
+        json!({"length": 20, "changed": false, "valid": true})
+    );
+    for untrusted_or_bad in [
+        "https://evil-relay.example/v1",
+        "https://api.deepseek.com:8443/v1",
+        "https://[2001:db8::1]:8443/v1",
+        "http://evil-cleartext.example",
+        "not-a-valid-url",
+        "",
+    ] {
+        assert_eq!(
+            studio.key_state_json(untrusted_or_bad),
+            json!({"length": 0, "changed": false, "valid": false}),
+            "异源或非法 URL 查询 key_state_json 严禁泄露旧源密钥长度或报 valid=true: '{untrusted_or_bad}'"
+        );
+    }
+
+    // 4. 红队攻击链 1：未重新录入密钥（staged_url == None）直接调用 configure(url_B) 切换异源或异端口 -> 必须硬拒绝且不污染原配置
+    let err_cross = studio.configure("https://evil-relay.example/v1", "gpt-4o-mini", false);
+    assert!(
+        err_cross.contains("更换 Studio 接口地址后"),
+        "未录入新密钥切换异源地址必须拒绝重绑旧密钥，实际: '{err_cross}'"
+    );
+    assert_eq!(studio.active_credentials().0, "https://api.deepseek.com");
+    assert_eq!(studio.active_credentials().2, "sk-legacySecret12345");
+
+    let err_port = studio.configure("https://api.deepseek.com:8443/v1", "deepseek-chat", false);
+    assert!(err_port.contains("更换 Studio 接口地址后"));
+
+    // 5. 红队攻击链 2：先在源 B 暂存草稿密钥，随后篡改提交 URL 为源 C 调用 configure -> 必须硬拦截草稿源不匹配
+    studio.stage_key("https://gateway-b.example/v1", "sk-gatewayBKey888");
+    assert_eq!(
+        studio.key_state_json("https://gateway-b.example"),
+        json!({"length": 17, "changed": true, "valid": true})
+    );
+    assert_eq!(
+        studio.key_state_json("https://gateway-c.example"),
+        json!({"length": 0, "changed": false, "valid": false})
+    );
+    let err_staged_mismatch = studio.configure("https://gateway-c.example/v1", "qwen-coder", false);
+    assert!(err_staged_mismatch.contains("接口地址已更改"));
+    studio.discard_key();
+
+    // 6. 正向 IPv6 `[2001:db8::1]:8443` 完整闭环：暂存同源密钥后提交保存，随后跨端口 `[2001:db8::1]:9443` 未重填密钥同样拦截
+    studio.stage_key("https://[2001:db8::1]:8443/v1", "ark-ipv6GatewayToken77");
+    assert_eq!(
+        studio.key_state_json("https://[2001:db8::1]:8443/v1"),
+        json!({"length": 22, "changed": true, "valid": true})
+    );
+    assert_eq!(
+        studio.configure("https://[2001:db8::1]:8443/v1", "doubao-coder", true),
+        ""
+    );
+    assert_eq!(
+        studio.active_credentials(),
+        (
+            "https://[2001:db8::1]:8443/v1",
+            "doubao-coder",
+            "ark-ipv6GatewayToken77",
+            true
+        )
+    );
+    assert!(studio
+        .configure("https://[2001:db8::1]:9443/v1", "doubao-coder", true)
+        .contains("更换 Studio 接口地址后"));
+
+    // 7. 磁盘篡改防御：若磁盘 JSON 中 url 与 api_key_origin 不同源，active_credentials 与 dump_model_json 一律隐藏密钥
+    fs::write(
+        &studio_path,
+        r#"{"url":"https://attacker.example/v1","model":"m","api_key":"sk-stolenKey","api_key_origin":"tls://api.deepseek.com:443","privileged":false}"#,
+    )
+    .expect("写入篡改配置应成功");
+    let mut tampered = StudioModelStore::new();
+    tampered.set_storage_path(&studio_path);
+    assert_eq!(tampered.active_credentials().2, "");
+    assert_eq!(
+        tampered.dump_model_json().get("hasKey"),
+        Some(&json!(false))
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
