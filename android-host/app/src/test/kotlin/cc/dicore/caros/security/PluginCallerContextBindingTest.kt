@@ -299,28 +299,44 @@ class PluginCallerContextBindingTest {
             assertTrue(JSONObject(bridge.authorizePluginHotReload(settingsToken, "core-ai-voice")).optBoolean("ok", false))
             assertTrue(JSONObject(bridge.authorizePluginHotReload(settingsToken, "*")).optBoolean("ok", false))
 
-            // 3. 静态审计 runtime.js：首段捕获全部原生内建引用、业务区零动态 JSON.parse/Object.assign、getAiTools 剥离 handler、__carosHotReload 锁定只读
+            // 3. 静态审计 runtime.js：'use strict' 阻断 caller 爬栈、无原型 defineFrozenRecord 防 Object.prototype setter、零 Object_assign、单次即焚热重载票据核销
             val runtimeJs = context.assets.open("dashboard/runtime.js").bufferedReader(Charsets.UTF_8).use { it.readText() }
+            assertTrue(
+                "runtime.js IIFE 首行必须开启 'use strict'; 引擎级硬阻断 Function.caller/arguments 爬栈",
+                runtimeJs.trimStart().startsWith("(function () {\n  'use strict';") ||
+                    runtimeJs.trimStart().startsWith("(function () {\r\n  'use strict';")
+            )
             for (captured in listOf(
                 "const JSON_parse = JSON.parse;",
                 "const JSON_stringify = JSON.stringify;",
-                "const Object_assign = Object.assign;",
+                "const Object_create = Object.create;",
                 "const Object_freeze = Object.freeze;",
                 "const Object_defineProperty = Object.defineProperty;",
+                "const Object_defineProperties = Object.defineProperties;",
                 "const Function_Ctor = Function;",
                 "const Map_Ctor = Map;",
                 "const Set_Ctor = Set;",
-                "const Promise_Ctor = Promise;"
+                "const Promise_Ctor = Promise;",
+                "const Array_push = Function_call.bind(Array.prototype.push);",
+                "const Array_slice = Function_call.bind(Array.prototype.slice);",
+                "const Array_filter = Function_call.bind(Array.prototype.filter);",
+                "const Array_find = Function_call.bind(Array.prototype.find);",
+                "const Array_map = Function_call.bind(Array.prototype.map);",
+                "const Array_forEach = Function_call.bind(Array.prototype.forEach);"
             )) {
                 assertTrue("runtime.js 必须在首行区静态捕获原生内建: $captured", runtimeJs.contains(captured))
             }
+            assertFalse("严禁冻结 Object.prototype 以免引发 ES5 override mistake 兼容性故障", runtimeJs.contains("Object_freeze(Object.prototype)") || runtimeJs.contains("Object.freeze(Object.prototype)"))
+            assertFalse("runtime.js 严禁使用会触发 Object.prototype setter 的 Object.assign / Object_assign", runtimeJs.contains("Object.assign") || runtimeJs.contains("Object_assign"))
             val bodyAfterCapture = runtimeJs.substringAfter("const setInterval_fn = window.setInterval.bind(window);")
             assertFalse("捕获区之后严禁出现动态全局 JSON.parse 调用", bodyAfterCapture.contains("JSON.parse("))
             assertFalse("捕获区之后严禁出现动态全局 JSON.stringify 调用", bodyAfterCapture.contains("JSON.stringify("))
-            assertFalse("捕获区之后严禁出现动态全局 Object.assign 调用", bodyAfterCapture.contains("Object.assign("))
             assertFalse("捕获区之后严禁出现动态全局 Object.freeze 调用", bodyAfterCapture.contains("Object.freeze("))
+            assertFalse("捕获区之后严禁出现未快照的 .push( 调用", bodyAfterCapture.contains(".push("))
             assertFalse("捕获区之后严禁出现动态 new Function 调用", bodyAfterCapture.contains("new Function("))
+            assertTrue("必须通过无原型 defineFrozenRecord 构造特权闭包容器", bodyAfterCapture.contains("function defineFrozenRecord()"))
             assertTrue("window.__carosHotReload 必须通过 Object_defineProperty 锁定", bodyAfterCapture.contains("Object_defineProperty(window, '__carosHotReload'"))
+            assertTrue("window.__carosHotReload 必须经宿主单次即焚 consumeHotReloadTicket 核销", bodyAfterCapture.contains("native.consumeHotReloadTicket(rawTicket, targetId)"))
             assertTrue("invokeAiTool 必须经宿主 authorizeAiToolInvocation 鉴权", bodyAfterCapture.contains("native.authorizeAiToolInvocation(contextToken"))
 
             // 4. P2-RT3: setConfig / setConfigFor 必须绑定 sys.control 句柄，且彻底禁止直接写入明文密钥或网关地址
@@ -354,6 +370,55 @@ class PluginCallerContextBindingTest {
             assertTrue("dashboardToken 越界写 wake_word 必须被 sys.control 拒绝", JSONObject(bridge.setConfigFor(dashToken, "wake_word", "劫持词")).optBoolean("denied", false))
             assertTrue(JSONObject(bridge.setConfigFor(voiceToken, "wake_word", "小迪同学")).optBoolean("ok", false))
             assertEquals("小迪同学", JSONObject(bridge.getConfig()).optString("wake_word"))
+        } finally {
+            bridge.shutdown()
+        }
+    }
+
+    @Test
+    fun testOneTimeHotReloadTicketReplayCrossPluginMismatchSessionResetAndResetBuiltinGuard() {
+        val context: Context = RuntimeEnvironment.getApplication()
+        RustCoreBridge.initKernel(useMockSource = true, filesDir = context.filesDir.absolutePath)
+        PluginAssetUnpacker.ensureAllBuiltinsExtracted(context)
+        val rawBridge = BydRawBridge(context)
+        rawBridge.initialize()
+        val emitter = AwaitingRpcEmitter()
+        val bridge = CarOSNativeBridge(context, rawBridge, { null }, emitter)
+
+        try {
+            val sessionJson = JSONObject(bridge.claimRuntimeSession())
+            assertTrue(sessionJson.optBoolean("ok", false))
+            val runtimeSecret = sessionJson.getString("runtimeSecret")
+            val studioCtxToken = bridge.issueHostPluginContext("core-settings-studio")
+
+            // 1. 宿主签发单次热重载票据格式校验（hrt_<64-hex>），且首次核销匹配 targetId 后立即销毁，重放 100% 拒绝
+            val ticket1 = bridge.issueHostHotReloadTicket("core-settings-studio")
+            assertTrue(ticket1.startsWith("hrt_") && ticket1.length == 68)
+            assertTrue("首次按绑定目标插件核销票据应通过", bridge.consumeHotReloadTicket(ticket1, "core-settings-studio"))
+            assertFalse("单次票据核销后重放必须 100% 拒绝", bridge.consumeHotReloadTicket(ticket1, "core-settings-studio"))
+
+            // 2. 跨插件篡改目标 ID 不仅当场拒绝，且同步销毁原票据，阻断攻击者换 ID 二次重放
+            val ticket2 = bridge.issueHostHotReloadTicket("core-music-card")
+            assertFalse("票据用于非绑定插件必须被拒绝", bridge.consumeHotReloadTicket(ticket2, "core-settings-studio"))
+            assertFalse("跨插件探测触达后原票据必须已当场作废", bridge.consumeHotReloadTicket(ticket2, "core-music-card"))
+
+            // 3. 伪造串、空串、ctx_* 插件句柄乃至 runtimeSecret 本身均绝不可作为热重载票据核销
+            assertFalse(bridge.consumeHotReloadTicket("", "core-settings-studio"))
+            assertFalse(bridge.consumeHotReloadTicket(null, "core-settings-studio"))
+            assertFalse(bridge.consumeHotReloadTicket(studioCtxToken, "core-settings-studio"))
+            assertFalse(bridge.consumeHotReloadTicket("hrt_$runtimeSecret", "core-settings-studio"))
+            assertFalse(bridge.consumeHotReloadTicket(runtimeSecret, "core-settings-studio"))
+
+            // 4. 页面会话重置后，尚未核销的挂起票据必须全量清空失效
+            val ticket3 = bridge.issueHostHotReloadTicket("core-ai-voice")
+            bridge.resetRuntimeSession()
+            assertFalse("页面会话重置后旧热重载票据必须立即失效", bridge.consumeHotReloadTicket(ticket3, "core-ai-voice"))
+
+            // 5. 直调 RustCoreBridge.pluginResetBuiltin 时，非 14 个核心内置插件（含保留主体、伪造 core-* 与第三方插件）必须 100% 硬拒绝
+            for (badResetId in listOf("__dashboard__", "__system", "core-spoofed-evil", "CORE-music-card", "thirdparty-card")) {
+                val res = JSONObject(RustCoreBridge.pluginResetBuiltin(badResetId, """{"plugin.js":"return {};"}"""))
+                assertFalse("pluginResetBuiltin 必须硬拒绝非内置 ID: $badResetId", res.optBoolean("ok", true))
+            }
         } finally {
             bridge.shutdown()
         }

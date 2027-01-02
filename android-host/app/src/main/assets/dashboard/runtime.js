@@ -1,12 +1,16 @@
 (function () {
+  'use strict';
   const JSON_parse = JSON.parse;
   const JSON_stringify = JSON.stringify;
-  const Object_assign = Object.assign;
+  const Object_create = Object.create;
+  const Object_keys = Object.keys;
   const Object_freeze = Object.freeze;
   const Object_defineProperty = Object.defineProperty;
-  const Object_hasOwn = Object.prototype.hasOwnProperty;
+  const Object_defineProperties = Object.defineProperties;
   const Function_Ctor = Function;
   const Function_call = Function.prototype.call;
+  const Function_apply = Function_call.bind(Function.prototype.apply);
+  const Object_hasOwn = Function_call.bind(Object.prototype.hasOwnProperty);
   const Map_Ctor = Map;
   const Map_get = Function_call.bind(Map.prototype.get);
   const Map_set = Function_call.bind(Map.prototype.set);
@@ -22,23 +26,94 @@
   const Set_forEach = Function_call.bind(Set.prototype.forEach);
   const Promise_Ctor = Promise;
   const Promise_resolve = Promise.resolve.bind(Promise);
+  const Promise_then = Function_call.bind(Promise.prototype.then);
   const Array_from = Array.from;
   const Array_isArray = Array.isArray;
+  const Array_push = Function_call.bind(Array.prototype.push);
+  const Array_slice = Function_call.bind(Array.prototype.slice);
+  const Array_filter = Function_call.bind(Array.prototype.filter);
+  const Array_find = Function_call.bind(Array.prototype.find);
+  const Array_map = Function_call.bind(Array.prototype.map);
+  const Array_forEach = Function_call.bind(Array.prototype.forEach);
+  const Array_some = Function_call.bind(Array.prototype.some);
+  const Array_join = Function_call.bind(Array.prototype.join);
   const setTimeout_fn = window.setTimeout.bind(window);
   const clearTimeout_fn = window.clearTimeout.bind(window);
   const setInterval_fn = window.setInterval.bind(window);
 
+  // 通过无原型描述符执行 [[DefineOwnProperty]]，彻底阻断 Object.prototype setter/getter 原型污染窃取特权闭包。
+  function defineOwnDataProp(target, key, val, enumerable, writable, configurable) {
+    const desc = Object_create(null);
+    desc.value = val;
+    desc.enumerable = enumerable !== false;
+    desc.writable = !!writable;
+    desc.configurable = !!configurable;
+    Object_defineProperty(target, key, desc);
+    return target;
+  }
+
+  function createNullRecord(props) {
+    const out = Object_create(null);
+    if (props && typeof props === 'object') {
+      const keys = Object_keys(props);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        defineOwnDataProp(out, k, props[k], true, true, true);
+      }
+    }
+    return out;
+  }
+
+  function defineFrozenRecord() {
+    const out = Object_create(null);
+    const propsMap = Object_create(null);
+    for (let s = 0; s < arguments.length; s++) {
+      const src = arguments[s];
+      if (!src || typeof src !== 'object') continue;
+      const keys = Object_keys(src);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        const desc = Object_create(null);
+        desc.value = src[k];
+        desc.enumerable = true;
+        desc.writable = false;
+        desc.configurable = false;
+        defineOwnDataProp(propsMap, k, desc, true, true, true);
+      }
+    }
+    Object_defineProperties(out, propsMap);
+    return Object_freeze(out);
+  }
+
+  function isResultOk(res) {
+    return !!(res && typeof res === 'object' && Object_hasOwn(res, 'ok') && res.ok === true);
+  }
+
+  function deepFreezeNullProto(val) {
+    if (val === null || val === undefined || typeof val !== 'object') return val;
+    if (Array_isArray(val)) {
+      return Object_freeze(Array_map(val, (item) => deepFreezeNullProto(item)));
+    }
+    const out = Object_create(null);
+    const keys = Object_keys(val);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      defineOwnDataProp(out, k, deepFreezeNullProto(val[k]), true, false, false);
+    }
+    return Object_freeze(out);
+  }
+
   const native = window.CarOSNative;
   try { delete window.CarOSNative; } catch (_) {}
-  let bootSession = {};
+  let bootSession = Object_create(null);
   try {
     if (native && typeof native.claimRuntimeSession === 'function') {
-      bootSession = JSON_parse(native.claimRuntimeSession() || '{}') || {};
+      bootSession = JSON_parse(native.claimRuntimeSession() || '{}') || Object_create(null);
     }
   } catch (_) {}
-  const runtimeSecret = String(bootSession.runtimeSecret || '');
-  const dashboardToken = String(bootSession.dashboardToken || '');
-  const unboundDeniedSync = () => Object_freeze({ ok: false, denied: true, forgedCaller: true, error: '需通过已挂载插件上下文 ctx.api 调用' });
+  const runtimeSecret = Object_hasOwn(bootSession, 'runtimeSecret') ? String(bootSession.runtimeSecret || '') : '';
+  const dashboardToken = Object_hasOwn(bootSession, 'dashboardToken') ? String(bootSession.dashboardToken || '') : '';
+  const unboundDeniedSync = () => defineFrozenRecord({ ok: false, denied: true, forgedCaller: true, error: '需通过已挂载插件上下文 ctx.api 调用' });
   const unboundDeniedAsync = () => Promise_resolve(unboundDeniedSync());
   const listeners = new Map_Ctor();
   const pendingRpc = new Map_Ctor();
@@ -63,12 +138,12 @@
   }
 
   function cloneFrozenMetadata(raw) {
-    if (raw === null || raw === undefined) return Object_freeze({});
+    if (raw === null || raw === undefined) return defineFrozenRecord();
     try {
       const cloned = JSON_parse(JSON_stringify(raw));
-      return cloned && typeof cloned === 'object' ? Object_freeze(cloned) : cloned;
+      return cloned && typeof cloned === 'object' ? deepFreezeNullProto(cloned) : cloned;
     } catch (_) {
-      return Object_freeze({});
+      return defineFrozenRecord();
     }
   }
 
@@ -121,7 +196,7 @@
       Map_set(pendingRpc, reqId, (res) => {
         clearTimeout_fn(timer);
         Map_delete(rpcOwners, reqId);
-        if (res && res.cancelled) reject(new Error('cancelled'));
+        if (res && Object_hasOwn(res, 'cancelled') && res.cancelled) reject(new Error('cancelled'));
         else resolve(res);
       });
       try { invoker(reqId); } catch (e) {
@@ -132,9 +207,9 @@
     });
   }
 
-  Object_defineProperty(window, '__carosEvent', {
+  Object_defineProperty(window, '__carosEvent', defineFrozenRecord({
     value: function (type, payload) {
-      if (type === 'rpc.result' && payload && payload.reqId && Map_has(pendingRpc, payload.reqId)) {
+      if (type === 'rpc.result' && payload && Object_hasOwn(payload, 'reqId') && payload.reqId && Map_has(pendingRpc, payload.reqId)) {
         const fn = Map_get(pendingRpc, payload.reqId);
         Map_delete(pendingRpc, payload.reqId);
         const owner = Map_get(rpcOwners, payload.reqId);
@@ -143,16 +218,16 @@
         fn(payload);
         return;
       }
-      emit(type, payload || {});
+      emit(type, payload || createNullRecord());
     },
     writable: false,
     configurable: false,
     enumerable: false
-  });
+  }));
 
   on('pip.visibility', state => {
     const hole = document.getElementById('pip-hole');
-    if (hole) hole.classList.toggle('pip-active', !!state.visible);
+    if (hole) hole.classList.toggle('pip-active', !!(state && state.visible));
   });
 
   function syncMapHole() {
@@ -162,18 +237,18 @@
     native.setMapHoleRect(r.left, r.top, r.right, r.bottom);
     const wall = document.getElementById('dashboard-wallpaper');
     if (!wall) return;
-    // Trace the inner contour in the reverse direction, retaining the theme's rounded corners.
+    // 逆向描摹地图镂空区内轮廓并保留当前主题圆角半径。
     const radius = Math.min(parseFloat(getComputedStyle(hole).borderRadius)||0,r.width/2,r.height/2);
     const contour = [];
     for (const [x,y,start] of [[r.left+radius,r.top+radius,270],[r.left+radius,r.bottom-radius,180],
                                [r.right-radius,r.bottom-radius,90],[r.right-radius,r.top+radius,0]]) {
       for (let i=0;i<=8;i++) {
         const angle = (start-i*90/8)*Math.PI/180;
-        contour.push((x+radius*Math.cos(angle))+'px '+(y+radius*Math.sin(angle))+'px');
+        Array_push(contour, (x+radius*Math.cos(angle))+'px '+(y+radius*Math.sin(angle))+'px');
       }
     }
-    contour.push(contour[0]);
-    wall.style.clipPath='polygon(0 0,100% 0,100% 100%,0 100%,0 0,'+contour.join(',')+',0 0)';
+    Array_push(contour, contour[0]);
+    wall.style.clipPath='polygon(0 0,100% 0,100% 100%,0 100%,0 0,'+Array_join(contour, ',')+',0 0)';
   }
 
   // -------------------- 原版 12 套主题引擎 (slot 0..11) --------------------
@@ -209,9 +284,9 @@
       native && typeof native.setConfigFor === 'function'
         ? native.setConfigFor(dashboardToken, keyStr, String(v == null ? '' : v))
         : '{"ok":false,"denied":true}',
-      { ok: false, denied: true }
+      defineFrozenRecord({ ok: false, denied: true })
     );
-    if (res && res.ok && keyStr === 'theme_mode') {
+    if (isResultOk(res) && keyStr === 'theme_mode') {
       applyThemeFromConfig();
       emit('theme.changed', CarOS.theme.current());
     }
@@ -224,8 +299,10 @@
     if(CarOS.config.get().theme_mode!==mode) setDashboardUiConfig('theme_mode',mode);
   }
   on('ai.voice_state',event=>{
-    if(native && native.voiceConversationActive)
-      native.voiceConversationActive(['listening','thinking','speaking'].includes(event && event.state));
+    if(native && native.voiceConversationActive) {
+      const st = event && Object_hasOwn(event, 'state') ? event.state : '';
+      native.voiceConversationActive(st === 'listening' || st === 'thinking' || st === 'speaking');
+    }
   });
   on('ai.overlay_sync',e=>{
     if(native && native.updateFloatingOverlay && e){
@@ -262,15 +339,15 @@
     root.style.setProperty('--hot', pal.hot || '#e5484d');
     root.style.setProperty('--line', pal.line || '#dce3ee');
     root.style.setProperty('--radius', Math.max(10, Math.min(20, Number(pal.radius || 14))) + 'px');
-    // Shared ink and translucent fills for the dashboard plugins.
+    // 计算供桌面各卡片插件共享的主题着色与半透明表面色板变量。
     const accent = pal.accent || '#1677ff';
     const rgb = /^#[0-9a-f]{6}$/i.test(accent)
-      ? [1,3,5].map(i => parseInt(accent.slice(i,i+2),16)) : [22,119,255];
-    const luminance = rgb.map(x => x / 255).map(x => x <= .04045 ? x / 12.92 : Math.pow((x+.055)/1.055,2.4));
+      ? Array_map([1,3,5], i => parseInt(accent.slice(i,i+2),16)) : [22,119,255];
+    const luminance = Array_map(Array_map(rgb, x => x / 255), x => x <= .04045 ? x / 12.92 : Math.pow((x+.055)/1.055,2.4));
     const light = .2126*luminance[0]+.7152*luminance[1]+.0722*luminance[2];
     const mix = isDarkSurface ? .30 : .22;
-    const ink = rgb.map(x => Math.round(x*(1-mix)+(isDarkSurface ? 255*mix : 0)));
-    root.style.setProperty('--home-ink','rgb('+ink.join(',')+')');
+    const ink = Array_map(rgb, x => Math.round(x*(1-mix)+(isDarkSurface ? 255*mix : 0)));
+    root.style.setProperty('--home-ink','rgb('+Array_join(ink, ',')+')');
     root.style.setProperty('--home-on',light > .20 ? '#0b1220' : '#fff');
     root.style.setProperty('--home-tint',hexToRgba(accent,isDarkSurface ? .17 : .11));
     root.style.setProperty('--home-glow',hexToRgba(accent,isDarkSurface ? .26 : .20));
@@ -279,14 +356,14 @@
     root.style.setProperty('--home-shine',isDarkSurface ? 'rgba(255,255,255,.045)' : 'rgba(255,255,255,.64)');
     root.style.setProperty('--nav-bg', isDarkSurface ? 'rgba(10,14,20,0.95)' : (pal.navBg || 'rgba(12,16,22,0.94)'));
 
-    const themePayload = {
+    const themePayload = defineFrozenRecord({
       id: theme.id,
       name: theme.name,
       dark: isDarkSurface,
       nightMode: isNightMode,
       palette: pal,
       iconDir: theme.iconDir
-    };
+    });
     emit('theme.changed', themePayload);
     try {
       if (native && typeof native.setStudioTheme === 'function') native.setStudioTheme(JSON_stringify(themePayload));
@@ -314,24 +391,24 @@
     if (native) native.setMapPassThrough(modalDepth === 0);
   }
 
-  const mapApps = {'com.baidu.BaiduMap':'baidu','com.baidu.naviauto':'baidu','com.autonavi.amapauto':'amap'};
+  const mapApps = defineFrozenRecord({'com.baidu.BaiduMap':'baidu','com.baidu.naviauto':'baidu','com.autonavi.amapauto':'amap'});
   let appsCache = null;
   let appsCacheAt = 0;
-  const categoryRules = {
+  const categoryRules = defineFrozenRecord({
     music: /音乐|汽水|酷狗|酷我|网易云|spotify|(?:^|\.)(?:music|qqmusic|kugou|kuwo|cloudmusic)(?:\.|$)/i,
     weather: /天气|气象|weather/i,
     radio: /电台|收音机|广播|喜马拉雅|蜻蜓FM|radio|ximalaya|qingting/i
-  };
+  });
   function categoryApps(kind) {
-    return CarOS.listApps('').filter(a => {
+    return Array_map(Array_filter(CarOS.listApps(''), a => {
       if (!a || !a.pkg) return false;
       if (kind === 'nav') return !!mapApps[a.pkg];
-      return Function_call.call(Object_hasOwn, categoryRules, kind) &&
+      return Object_hasOwn(categoryRules, kind) &&
         !mapApps[a.pkg] && categoryRules[kind].test((a.name || '')+' '+a.pkg);
-    }).map(a => ({pkg:a.pkg,name:a.name||a.pkg,label:a.name||a.pkg,icon:a.icon||''}));
+    }), a => defineFrozenRecord({pkg:a.pkg,name:a.name||a.pkg,label:a.name||a.pkg,icon:a.icon||''}));
   }
   function chooseApp(kind,pkg) {
-    if (!categoryApps(kind).some(a => a.pkg === pkg)) return false;
+    if (!Array_some(categoryApps(kind), a => a.pkg === pkg)) return false;
     CarOS.kv.set('apps.default.'+kind,pkg);
     if (kind === 'nav') setDashboardUiConfig('nav_map',mapApps[pkg]);
     return true;
@@ -339,51 +416,56 @@
   function preferredApp(kind) {
     const list=categoryApps(kind), saved=CarOS.kv.get('apps.default.'+kind,'');
     const type=kind==='nav' ? (CarOS.config.get().nav_map || 'baidu') : '';
-    const valid=list.filter(a=>!type || mapApps[a.pkg]===type);
-    if (valid.some(a=>a.pkg===saved)) return saved;
-    if (type==='baidu' && valid.some(a=>a.pkg==='com.baidu.naviauto')) return 'com.baidu.naviauto';
-    return (valid[0]||list[0]||{}).pkg || '';
+    const valid=Array_filter(list, a=>!type || mapApps[a.pkg]===type);
+    if (Array_some(valid, a=>a.pkg===saved)) return saved;
+    if (type==='baidu' && Array_some(valid, a=>a.pkg==='com.baidu.naviauto')) return 'com.baidu.naviauto';
+    return (valid[0]||list[0]||createNullRecord()).pkg || '';
   }
   function openCategory(kind) {
     const pkg=preferredApp(kind);
     if (!pkg) return false;
-    if (kind==='nav') return !!CarOS.pip.open(mapApps[pkg]).ok;
+    if (kind==='nav') return isResultOk(CarOS.pip.open(mapApps[pkg]));
     return CarOS.launchApp(pkg);
   }
-  const CarOS = {
+  const studioFacade = defineFrozenRecord({open: () => native && native.openStudio()});
+  const settingsUiFacade = defineFrozenRecord({
+    open: detail => emit('ui.openSettings', detail || createNullRecord()),
+    close: () => emit('host.settings.close', createNullRecord())
+  });
+  const CarOS = defineFrozenRecord({
     on, off, emit, toast: showToast,
     setModalOpen,
     applyTheme: applyThemeFromConfig,
     syncMapHole,
     getCard1Rect: () => {
       const el = document.getElementById('slot-bottom-1');
-      return el ? el.getBoundingClientRect() : { left: 9, top: 456, width: 209, height: 108 };
+      return el ? el.getBoundingClientRect() : defineFrozenRecord({ left: 9, top: 456, width: 209, height: 108 });
     },
     getTopBarRect: () => {
       const el = document.getElementById('slot-top-bar');
-      return el ? el.getBoundingClientRect() : { left: 9, top: 3, width: 1079, height: 32 };
+      return el ? el.getBoundingClientRect() : defineFrozenRecord({ left: 9, top: 3, width: 1079, height: 32 });
     },
-    theme: {
+    theme: defineFrozenRecord({
       list: getThemesList,
       current: () => {
         const cfg = CarOS.config.get();
         const t = getActiveThemeObj();
         const nightMode = cfg.theme_mode === 'dark';
-        return {
+        return defineFrozenRecord({
           id: t.id, name: t.name, dark: nightMode || !!t.darkTheme, nightMode,
           wallpaper: t.wallpaper, preview: t.preview, iconDir: t.iconDir,
           palette: nightMode ? (t.night || t.day) : (t.day || t.night)
-        };
+        });
       },
       set: (slotIdOrName) => {
         const list = getThemesList();
         let target = null;
         if (typeof slotIdOrName === 'number' || /^\d+$/.test(String(slotIdOrName))) {
           const idx = parseInt(String(slotIdOrName), 10);
-          target = list.find((t) => t.id === idx);
+          target = Array_find(list, (t) => t.id === idx);
         } else {
           const kw = String(slotIdOrName || '').toLowerCase();
-          target = list.find((t) => t.name.toLowerCase().includes(kw) || t.slug.toLowerCase().includes(kw));
+          target = Array_find(list, (t) => String(t.name || '').toLowerCase().includes(kw) || String(t.slug || '').toLowerCase().includes(kw));
         }
         if (!target) return null;
         CarOS.kv.set('theme.slot', String(target.id));
@@ -396,10 +478,10 @@
         }
         return '../icons/' + fileName;
       }
-    },
-    system: {
+    }),
+    system: defineFrozenRecord({
       categoryApps, chooseApp, preferredApp, openCategory,
-      oemVoice: text => safeJsonParse(native && native.oemVoice ? native.oemVoice(String(text || '')) : '{}', {handled:false}),
+      oemVoice: text => safeJsonParse(native && native.oemVoice ? native.oemVoice(String(text || '')) : '{}', defineFrozenRecord({handled:false})),
       learn: active => native && native.learnButton(!!active),
       nav: (action) => native && native.performSystemNav && native.performSystemNav(action),
       setVirtualNavBar: (enabled) => {
@@ -407,38 +489,39 @@
         applyVirtualNavBarFromKv();
       },
       isVirtualNavBarEnabled: () => CarOS.kv.get('ui.virtual_navbar', '1') !== '0',
-      status: () => safeJsonParse(native && native.getSystemStatus ? native.getSystemStatus() : '{}', {}),
+      status: () => safeJsonParse(native && native.getSystemStatus ? native.getSystemStatus() : '{}', createNullRecord()),
       openPage: (page) => native && native.openSystemPage ? !!native.openSystemPage(page) : false,
       oneClickAuthorize: unboundDeniedAsync,
       toggleAdb: unboundDeniedAsync,
       collectLogs: unboundDeniedAsync,
       rebootApp: () => native && native.rebootApp && native.rebootApp()
-    },
-    config: {
-      get: () => safeJsonParse(native ? native.getConfig() : '{}', {}),
+    }),
+    config: defineFrozenRecord({
+      get: () => safeJsonParse(native ? native.getConfig() : '{}', createNullRecord()),
       set: unboundDeniedSync,
       saveAiApi: unboundDeniedAsync,
       fetchLlmModels: unboundDeniedAsync
-    },
-    kv: {
+    }),
+    kv: defineFrozenRecord({
       get: (k, def) => native ? native.getKv(String(k), def == null ? '' : String(def)) : (def || ''),
       set: (k, v) => {
         if (native) native.setKv(String(k), v == null ? '' : String(v));
         if (k === 'theme.slot') applyThemeFromConfig();
-        const ev={key:String(k),value:v == null ? '' : String(v)};setTimeout_fn(()=>emit('kv.changed',ev),0);
+        const ev = defineFrozenRecord({key:String(k),value:v == null ? '' : String(v)});
+        setTimeout_fn(()=>emit('kv.changed',ev),0);
       }
-    },
-    byd: {
-      capabilities: () => safeJsonParse(native && native.bydCapabilities ? native.bydCapabilities() : '{}', {}),
-      telemetry: () => safeJsonParse(native ? native.bydTelemetry() : '{}', {}),
+    }),
+    byd: defineFrozenRecord({
+      capabilities: () => safeJsonParse(native && native.bydCapabilities ? native.bydCapabilities() : '{}', createNullRecord()),
+      telemetry: () => safeJsonParse(native ? native.bydTelemetry() : '{}', createNullRecord()),
       action: unboundDeniedSync,
       read: unboundDeniedSync,
       write: unboundDeniedSync,
       writeArray: unboundDeniedSync,
       searchFids: (kw, limit) => safeJsonParse(native ? native.bydSearchFids(kw || '', limit || 50) : '[]', [])
-    },
-    privilege: {
-      status: () => safeJsonParse(native && native.privilegeStatus ? native.privilegeStatus('__dashboard__') : '{}', { ok: false }),
+    }),
+    privilege: defineFrozenRecord({
+      status: () => safeJsonParse(native && native.privilegeStatus ? native.privilegeStatus('__dashboard__') : '{}', defineFrozenRecord({ ok: false })),
       matrix: unboundDeniedSync,
       setPermission: unboundDeniedSync,
       getProp: unboundDeniedSync,
@@ -447,32 +530,32 @@
       putSetting: unboundDeniedAsync,
       keyEvent: unboundDeniedAsync,
       exec: unboundDeniedAsync
-    },
-    music: {
-      state: () => safeJsonParse(native ? native.musicState() : '{}', {}),
-      play: (q, artist, mode) => safeJsonParse(native ? native.musicPlay(q || '', artist || '', mode || 'search') : '{"ok":false}', { ok: false }),
+    }),
+    music: defineFrozenRecord({
+      state: () => safeJsonParse(native ? native.musicState() : '{}', createNullRecord()),
+      play: (q, artist, mode) => safeJsonParse(native ? native.musicPlay(q || '', artist || '', mode || 'search') : '{"ok":false}', defineFrozenRecord({ ok: false })),
       control: (cmd) => native && native.musicControl(cmd || 'play_pause'),
       volume: stream => native ? native.mediaVolume(stream) : -1,
       setVolume: (stream, vol) => native ? native.setVolume(Number(stream), Number(vol)) : -1
-    },
-    pip: {
+    }),
+    pip: defineFrozenRecord({
       open: (mapType) => {
-        const r = safeJsonParse(native ? native.pipOpen(mapType || 'baidu') : '{"ok":false}', { ok: false });
+        const r = safeJsonParse(native ? native.pipOpen(mapType || 'baidu') : '{"ok":false}', defineFrozenRecord({ ok: false }));
         return r;
       },
-      openApp: pkg => safeJsonParse(native && native.pipOpenApp ? native.pipOpenApp(String(pkg)) : '{}', {ok:false}),
+      openApp: pkg => safeJsonParse(native && native.pipOpenApp ? native.pipOpenApp(String(pkg)) : '{}', defineFrozenRecord({ok:false})),
       navigate: (dest, lat, lng, mapType) => {
-        const r = safeJsonParse(native ? native.pipNavigate(dest || '', Number(lat || 0), Number(lng || 0), mapType || 'baidu') : '{"ok":false}', { ok: false });
+        const r = safeJsonParse(native ? native.pipNavigate(dest || '', Number(lat || 0), Number(lng || 0), mapType || 'baidu') : '{"ok":false}', defineFrozenRecord({ ok: false }));
         return r;
       },
-      stop: (mapType) => safeJsonParse(native && native.pipStop ? native.pipStop(mapType || 'baidu') : '{"ok":false,"needOemFallback":true}', { ok: false, needOemFallback: true }),
+      stop: (mapType) => safeJsonParse(native && native.pipStop ? native.pipStop(mapType || 'baidu') : '{"ok":false,"needOemFallback":true}', defineFrozenRecord({ ok: false, needOemFallback: true })),
       location: () => makeRpc((id) => {
         if (!native || typeof native.pipLocationAsync !== 'function') throw new Error('当前宿主不支持实时定位接口');
         native.pipLocationAsync(id);
       }),
       searchPoi: (kw, city) => makeRpc((id) => native.pipSearchPoiAsync(id, kw || '', city || ''))
-    },
-    speech: {
+    }),
+    speech: defineFrozenRecord({
       cue: open => native && (native.assistantCue ? native.assistantCue(!!open) : native.speechChime(!!open)),
       conversationActive: active => native && native.voiceConversationActive && native.voiceConversationActive(!!active),
       startAsr: (tag, duck, chime) => native && native.speechStartAsr(tag || 'default', !!duck, !!chime),
@@ -480,7 +563,7 @@
       speak: (text, speaker, releaseDuck) => native && native.speechSpeak(text || '', speaker || '', releaseDuck !== false),
       stopTts: () => native && native.speechStopTts(),
       chime: (open) => native && native.speechChime(!!open)
-    },
+    }),
     llmChat: unboundDeniedAsync,
     webSearch: unboundDeniedAsync,
     httpFetch: unboundDeniedAsync,
@@ -494,19 +577,19 @@
         appsCache = Array_isArray(all) ? all : [];
         appsCacheAt = now;
       }
-      if (!key) return appsCache.slice();
+      if (!key) return Array_slice(appsCache);
       const q = key.toLowerCase();
-      return appsCache.filter(a => a && (
+      return Array_filter(appsCache, a => a && (
         String(a.name || '').toLowerCase().indexOf(q) >= 0 ||
         String(a.pkg || '').toLowerCase().indexOf(q) >= 0
       ));
     },
     launchApp: (nameOrPkg) => native ? !!native.launchApp(nameOrPkg) : false,
-    getLocation: () => safeJsonParse(native ? native.getLocation() : '{}', {}),
-    plugins: {
+    getLocation: () => safeJsonParse(native ? native.getLocation() : '{}', createNullRecord()),
+    plugins: defineFrozenRecord({
       list: () => safeJsonParse(native ? native.pluginsList() : '[]', []),
       readFile: (id, file) => native ? native.pluginRead(id, file || 'plugin.js') : '',
-      readFileAsync: (id, file) => new Promise_Ctor((resolve,reject)=> { const reqId='file_'+(++rpcSeq); const timer=setTimeout_fn(()=>{ Map_delete(pendingRpc, reqId); reject(new Error('读取超时')); },65000); Map_set(pendingRpc, reqId, (res)=>{clearTimeout_fn(timer); if(res&&res.ok)resolve(res);else reject(new Error(res&&res.error||'无法读取插件'));}); native.readPluginAsync(reqId,id,file||'plugin.js'); }),
+      readFileAsync: (id, file) => new Promise_Ctor((resolve,reject)=> { const reqId='file_'+(++rpcSeq); const timer=setTimeout_fn(()=>{ Map_delete(pendingRpc, reqId); reject(new Error('读取超时')); },65000); Map_set(pendingRpc, reqId, (res)=>{clearTimeout_fn(timer); if(isResultOk(res))resolve(res);else reject(new Error(res&&res.error||'无法读取插件'));}); native.readPluginAsync(reqId,id,file||'plugin.js'); }),
       writeFileAsync: unboundDeniedAsync,
       writeFile: unboundDeniedSync,
       create: unboundDeniedSync,
@@ -515,14 +598,15 @@
       resetBuiltin: unboundDeniedSync,
       remove: unboundDeniedSync,
       installZipUrl: unboundDeniedAsync,
-      invokeDex: (id, cls, method, arg) => safeJsonParse(native ? native.pluginInvokeDex(id, cls, method || 'run', arg || '') : '{"ok":false}', { ok: false }),
+      invokeDex: (id, cls, method, arg) => safeJsonParse(native ? native.pluginInvokeDex(id, cls, method || 'run', arg || '') : '{"ok":false}', defineFrozenRecord({ ok: false })),
       hotReload: unboundDeniedSync,
       hotReloadAsync: unboundDeniedAsync,
       reloadAll: unboundDeniedSync
-    },
-    studio: Object_freeze({open: () => native && native.openStudio()}),
+    }),
+    studio: studioFacade,
+    settingsUI: settingsUiFacade,
     getAiTools: () => Object_freeze(
-      Array_from(Map_values(aiTools)).map((entry) => Object_freeze({
+      Array_map(Array_from(Map_values(aiTools)), (entry) => defineFrozenRecord({
         name: entry.name,
         description: entry.description,
         parameters: cloneFrozenMetadata(entry.parameters),
@@ -530,72 +614,61 @@
       }))
     ),
     invokeAiTool: unboundDeniedAsync
-  };
-  CarOS.settingsUI = Object_freeze({
-    open: detail => emit('ui.openSettings', detail || {}),
-    close: () => emit('host.settings.close', {})
   });
-  Object_freeze(CarOS.theme);
-  Object_freeze(CarOS.system);
-  Object_freeze(CarOS.config);
-  Object_freeze(CarOS.kv);
-  Object_freeze(CarOS.byd);
-  Object_freeze(CarOS.privilege);
-  Object_freeze(CarOS.music);
-  Object_freeze(CarOS.pip);
-  Object_freeze(CarOS.speech);
-  Object_freeze(CarOS.plugins);
-  Object_freeze(CarOS);
-  Object_defineProperty(window, 'CarOS', { value: CarOS, writable: false, configurable: false });
-  // Older, customized settings plugins can still launch the native window.
-  Object_defineProperty(window, '__carosHostStudio', {
-    value: Object_freeze({show: CarOS.studio.open}),
+  Object_defineProperty(window, 'CarOS', defineFrozenRecord({ value: CarOS, writable: false, configurable: false }));
+  // 兼容旧版或自定义设置插件唤起原生工作室窗口。
+  Object_defineProperty(window, '__carosHostStudio', defineFrozenRecord({
+    value: defineFrozenRecord({show: CarOS.studio.open}),
     writable: false,
     configurable: false
-  });
-  Object_defineProperty(window, 'CarOSStudio', {
+  }));
+  Object_defineProperty(window, 'CarOSStudio', defineFrozenRecord({
     value: CarOS.studio,
     writable: false,
     configurable: false
-  });
+  }));
 
-  const publicApi = Object_assign({}, CarOS);
-  publicApi.on = (type, fn) => {
-    const owner=currentId;
-    const wrapped = (data) => {
-      if (owner && !Map_has(mountedPlugins, owner)) return;
-      try { fn(data); } catch (e) { console.error('[PluginEventErr]', owner, type, e); }
-    };
-    const dispose=on(type,wrapped);
-    if (owner) { if (!Map_has(cleanups, owner)) Map_set(cleanups, owner, []); Map_get(cleanups, owner).push(dispose); }
-    return dispose;
-  };
-  publicApi.setTimeout = (fn, ms) => {
-    const owner=currentId;
-    const cb=inOwner(owner,fn);
-    const timer=setTimeout_fn(()=>{ if (!owner || Map_has(mountedPlugins, owner)) cb(); },ms);
-    if (owner) { if (!Map_has(timers, owner)) Map_set(timers, owner, new Set_Ctor()); Set_add(Map_get(timers, owner), timer); }
-    return timer;
-  };
+  function buildPublicApi() {
+    const base = createNullRecord(CarOS);
+    defineOwnDataProp(base, 'on', (type, fn) => {
+      const owner=currentId;
+      const wrapped = (data) => {
+        if (owner && !Map_has(mountedPlugins, owner)) return;
+        try { fn(data); } catch (e) { console.error('[PluginEventErr]', owner, type, e); }
+      };
+      const dispose=on(type,wrapped);
+      if (owner) { if (!Map_has(cleanups, owner)) Map_set(cleanups, owner, []); Array_push(Map_get(cleanups, owner), dispose); }
+      return dispose;
+    }, true, false, false);
+    defineOwnDataProp(base, 'setTimeout', (fn, ms) => {
+      const owner=currentId;
+      const cb=inOwner(owner,fn);
+      const timer=setTimeout_fn(()=>{ if (!owner || Map_has(mountedPlugins, owner)) cb(); },ms);
+      if (owner) { if (!Map_has(timers, owner)) Map_set(timers, owner, new Set_Ctor()); Set_add(Map_get(timers, owner), timer); }
+      return timer;
+    }, true, false, false);
+    defineOwnDataProp(base, 'api', base, false, false, false);
+    return Object_freeze(base);
+  }
+  const publicApi = buildPublicApi();
 
-  Object_defineProperty(publicApi, 'api', { get: function () { return publicApi; }, enumerable: false });
   function createScopedByd(contextToken) {
-    return Object_freeze({
+    return defineFrozenRecord({
       capabilities: CarOS.byd.capabilities,
       telemetry: CarOS.byd.telemetry,
       searchFids: CarOS.byd.searchFids,
-      action: (act, params) => safeJsonParse(native && native.bydActionFor ? native.bydActionFor(contextToken, act, JSON_stringify(params || {})) : '{"ok":false}', { ok: false }),
-      read: (dev, fid, kind) => safeJsonParse(native && native.bydReadFor ? native.bydReadFor(contextToken, dev, String(fid), kind || 'auto') : '{"ok":false}', { ok: false }),
-      write: (dev, fid, val) => safeJsonParse(native && native.bydWriteFor ? native.bydWriteFor(contextToken, dev, String(fid), Number(val)) : '{"ok":false}', { ok: false }),
-      writeArray: (dev, fids, vals) => safeJsonParse(native && native.bydWriteArrayFor ? native.bydWriteArrayFor(contextToken, dev, JSON_stringify(fids || []), JSON_stringify(vals || [])) : '{"ok":false}', { ok: false })
+      action: (act, params) => safeJsonParse(native && native.bydActionFor ? native.bydActionFor(contextToken, act, JSON_stringify(params || createNullRecord())) : '{"ok":false}', defineFrozenRecord({ ok: false })),
+      read: (dev, fid, kind) => safeJsonParse(native && native.bydReadFor ? native.bydReadFor(contextToken, dev, String(fid), kind || 'auto') : '{"ok":false}', defineFrozenRecord({ ok: false })),
+      write: (dev, fid, val) => safeJsonParse(native && native.bydWriteFor ? native.bydWriteFor(contextToken, dev, String(fid), Number(val)) : '{"ok":false}', defineFrozenRecord({ ok: false })),
+      writeArray: (dev, fids, vals) => safeJsonParse(native && native.bydWriteArrayFor ? native.bydWriteArrayFor(contextToken, dev, JSON_stringify(fids || []), JSON_stringify(vals || [])) : '{"ok":false}', defineFrozenRecord({ ok: false }))
     });
   }
   function createScopedPrivilege(contextToken) {
-    return Object_freeze({
-      status: () => safeJsonParse(native && native.privilegeStatus ? native.privilegeStatus(contextToken) : '{}', { ok: false }),
-      matrix: () => safeJsonParse(native && native.privilegeMatrix ? native.privilegeMatrix(contextToken) : '{"ok":false}', { ok: false }),
-      setPermission: (targetId, perm, mode) => safeJsonParse(native && native.setPluginPermission ? native.setPluginPermission(contextToken, String(targetId || ''), String(perm || ''), String(mode || 'default')) : '{"ok":false}', { ok: false }),
-      getProp: (key) => safeJsonParse(native && native.sysGetProp ? native.sysGetProp(contextToken, String(key || '')) : '{"ok":false}', { ok: false }),
+    return defineFrozenRecord({
+      status: () => safeJsonParse(native && native.privilegeStatus ? native.privilegeStatus(contextToken) : '{}', defineFrozenRecord({ ok: false })),
+      matrix: () => safeJsonParse(native && native.privilegeMatrix ? native.privilegeMatrix(contextToken) : '{"ok":false}', defineFrozenRecord({ ok: false })),
+      setPermission: (targetId, perm, mode) => safeJsonParse(native && native.setPluginPermission ? native.setPluginPermission(contextToken, String(targetId || ''), String(perm || ''), String(mode || 'default')) : '{"ok":false}', defineFrozenRecord({ ok: false })),
+      getProp: (key) => safeJsonParse(native && native.sysGetProp ? native.sysGetProp(contextToken, String(key || '')) : '{"ok":false}', defineFrozenRecord({ ok: false })),
       queryProvider: (uri, projection, selection, limit) => makeRpc((reqId) => native.sysQueryProviderAsync(reqId, contextToken, String(uri || ''), JSON_stringify(projection || []), String(selection || ''), Number(limit || 60))),
       getSetting: (ns, key) => makeRpc((reqId) => native.sysSettingAsync(reqId, contextToken, 'get', String(ns || 'system'), String(key || ''), '')),
       putSetting: (ns, key, val) => makeRpc((reqId) => native.sysSettingAsync(reqId, contextToken, 'put', String(ns || 'system'), String(key || ''), String(val == null ? '' : val))),
@@ -604,14 +677,14 @@
     });
   }
   function createScopedSystem(contextToken) {
-    return Object_freeze(Object_assign({}, CarOS.system, {
+    return defineFrozenRecord(CarOS.system, {
       oneClickAuthorize: () => makeRpc((reqId) => native.oneClickAuthorizeForAsync(reqId, contextToken)),
       toggleAdb: (enable) => makeRpc((reqId) => native.toggleAdbForAsync(reqId, contextToken, !!enable)),
       collectLogs: () => makeRpc((reqId) => native.collectLogsForAsync(reqId, contextToken))
-    }));
+    });
   }
   function createScopedConfig(contextToken) {
-    return Object_freeze(Object_assign({}, CarOS.config, {
+    return defineFrozenRecord(CarOS.config, {
       set: (k, v) => {
         const keyStr = String(k || '');
         const valStr = String(v == null ? '' : v);
@@ -619,23 +692,23 @@
           native && typeof native.setConfigFor === 'function'
             ? native.setConfigFor(contextToken, keyStr, valStr)
             : '{"ok":false,"denied":true}',
-          { ok: false, denied: true }
+          defineFrozenRecord({ ok: false, denied: true })
         );
-        if (res && res.ok) {
-          if (keyStr === 'wake_word') emit('voice.name', { name: v });
+        if (isResultOk(res)) {
+          if (keyStr === 'wake_word') emit('voice.name', defineFrozenRecord({ name: v }));
           if (keyStr === 'theme_mode') { applyThemeFromConfig(); emit('theme.changed', CarOS.theme.current()); }
         }
         return res;
       },
       saveAiApi: (payload) => makeRpc((reqId) => {
         if (!native || typeof native.saveAiApiSettingsForAsync !== 'function') throw new Error('当前宿主不支持 API 验证保存');
-        native.saveAiApiSettingsForAsync(reqId, contextToken, JSON_stringify(payload || {}));
+        native.saveAiApiSettingsForAsync(reqId, contextToken, JSON_stringify(payload || createNullRecord()));
       }),
       fetchLlmModels: (payload) => makeRpc((reqId) => {
         if (!native || typeof native.fetchLlmModelsForAsync !== 'function') throw new Error('当前宿主不支持线上模型检测');
-        native.fetchLlmModelsForAsync(reqId, contextToken, JSON_stringify(payload || {}));
+        native.fetchLlmModelsForAsync(reqId, contextToken, JSON_stringify(payload || createNullRecord()));
       })
-    }));
+    });
   }
   function reloadScopedPlugin(contextToken, callerPluginId, targetId) {
     const target = String(targetId || callerPluginId);
@@ -643,9 +716,9 @@
       native && typeof native.authorizePluginHotReload === 'function'
         ? native.authorizePluginHotReload(contextToken, target)
         : '{"ok":false,"denied":true}',
-      { ok: false, denied: true }
+      defineFrozenRecord({ ok: false, denied: true })
     );
-    if (!auth || !auth.ok) return auth || unboundDeniedSync();
+    if (!isResultOk(auth)) return auth || unboundDeniedSync();
     return hotReloadPlugin(target);
   }
   function reloadAllScopedPlugins(contextToken) {
@@ -653,48 +726,48 @@
       native && typeof native.authorizePluginHotReload === 'function'
         ? native.authorizePluginHotReload(contextToken, '*')
         : '{"ok":false,"denied":true}',
-      { ok: false, denied: true }
+      defineFrozenRecord({ ok: false, denied: true })
     );
-    if (!auth || !auth.ok) return auth || unboundDeniedSync();
+    if (!isResultOk(auth)) return auth || unboundDeniedSync();
     bootAllPlugins();
-    return { ok: true };
+    return defineFrozenRecord({ ok: true });
   }
   function createScopedPlugins(contextToken, pluginId, priv) {
-    return Object_freeze(Object_assign({}, CarOS.plugins, {
-      writeFileAsync: (id, file, content) => makeRpc((reqId) => native.writePluginForAsync(reqId, contextToken, String(id || ''), file || 'plugin.js', content || '')).then(x => x && x.data || x),
-      writeFile: (id, file, content) => safeJsonParse(native && native.pluginWriteFor ? native.pluginWriteFor(contextToken, String(id || ''), file || 'plugin.js', content || '') : '{"ok":false}', { ok: false }),
-      create: (spec) => safeJsonParse(native && native.pluginCreateFor ? native.pluginCreateFor(contextToken, JSON_stringify(spec || {})) : '{"ok":false}', { ok: false }),
-      setEnabled: (id, en) => safeJsonParse(native && native.pluginSetEnabledFor ? native.pluginSetEnabledFor(contextToken, String(id || ''), !!en) : '{"ok":false}', { ok: false }),
-      rollback: (id) => safeJsonParse(native && native.pluginRollbackFor ? native.pluginRollbackFor(contextToken, String(id || '')) : '{"ok":false}', { ok: false }),
-      resetBuiltin: (id) => safeJsonParse(native && native.pluginResetBuiltinFor ? native.pluginResetBuiltinFor(contextToken, String(id || '')) : '{"ok":false}', { ok: false }),
-      remove: (id) => safeJsonParse(native && native.pluginDeleteFor ? native.pluginDeleteFor(contextToken, String(id || '')) : '{"ok":false}', { ok: false }),
+    return defineFrozenRecord(CarOS.plugins, {
+      writeFileAsync: (id, file, content) => Promise_then(makeRpc((reqId) => native.writePluginForAsync(reqId, contextToken, String(id || ''), file || 'plugin.js', content || '')), x => x && x.data || x),
+      writeFile: (id, file, content) => safeJsonParse(native && native.pluginWriteFor ? native.pluginWriteFor(contextToken, String(id || ''), file || 'plugin.js', content || '') : '{"ok":false}', defineFrozenRecord({ ok: false })),
+      create: (spec) => safeJsonParse(native && native.pluginCreateFor ? native.pluginCreateFor(contextToken, JSON_stringify(spec || createNullRecord())) : '{"ok":false}', defineFrozenRecord({ ok: false })),
+      setEnabled: (id, en) => safeJsonParse(native && native.pluginSetEnabledFor ? native.pluginSetEnabledFor(contextToken, String(id || ''), !!en) : '{"ok":false}', defineFrozenRecord({ ok: false })),
+      rollback: (id) => safeJsonParse(native && native.pluginRollbackFor ? native.pluginRollbackFor(contextToken, String(id || '')) : '{"ok":false}', defineFrozenRecord({ ok: false })),
+      resetBuiltin: (id) => safeJsonParse(native && native.pluginResetBuiltinFor ? native.pluginResetBuiltinFor(contextToken, String(id || '')) : '{"ok":false}', defineFrozenRecord({ ok: false })),
+      remove: (id) => safeJsonParse(native && native.pluginDeleteFor ? native.pluginDeleteFor(contextToken, String(id || '')) : '{"ok":false}', defineFrozenRecord({ ok: false })),
       installZipUrl: (url) => makeRpc((reqId) => native.pluginInstallZipUrlForAsync(reqId, contextToken, String(url || ''))),
       hotReload: (id) => reloadScopedPlugin(contextToken, pluginId, id),
       hotReloadAsync: (id) => Promise_resolve(reloadScopedPlugin(contextToken, pluginId, id)),
       reloadAll: () => reloadAllScopedPlugins(contextToken),
-      permissions: (targetId) => safeJsonParse(native && native.privilegeStatus ? native.privilegeStatus(String(targetId || pluginId)) : '{}', { ok: false }),
+      permissions: (targetId) => safeJsonParse(native && native.privilegeStatus ? native.privilegeStatus(String(targetId || pluginId)) : '{}', defineFrozenRecord({ ok: false })),
       matrix: priv.matrix,
       setPermission: priv.setPermission
-    }));
+    });
   }
   function createScopedInvokeAiTool(contextToken) {
     return async (name, args) => {
       const toolName = String(name || '');
       const t = Map_get(aiTools, toolName);
-      if (!t) return { ok: false, error: '未知插件工具: ' + toolName };
+      if (!t) return defineFrozenRecord({ ok: false, error: '未知插件工具: ' + toolName });
       const auth = safeJsonParse(
         native && typeof native.authorizeAiToolInvocation === 'function'
           ? native.authorizeAiToolInvocation(contextToken, String(t.pluginId || ''))
           : '{"ok":false,"denied":true}',
-        { ok: false, denied: true }
+        defineFrozenRecord({ ok: false, denied: true })
       );
-      if (!auth || !auth.ok) {
-        return auth || { ok: false, denied: true, error: '插件无权调用该 AI 工具' };
+      if (!isResultOk(auth)) {
+        return auth || defineFrozenRecord({ ok: false, denied: true, error: '插件无权调用该 AI 工具' });
       }
-      return await t.handler(args || {});
+      return await t.handler(args || createNullRecord());
     };
   }
-  function bindApi(api, contextToken, pluginId) {
+  function bindApi(extraProps, contextToken, pluginId) {
     const tok = String(contextToken || '');
     const pid = String(pluginId || '');
     const scopedPriv = createScopedPrivilege(tok);
@@ -703,42 +776,57 @@
     const scopedConfig = createScopedConfig(tok);
     const scopedPlugins = createScopedPlugins(tok, pid, scopedPriv);
     const scopedInvokeAiTool = createScopedInvokeAiTool(tok);
-    const scopedLlmChat = (bodyObj) => makeRpc((reqId) => native.llmChatForAsync(reqId, tok, JSON_stringify(bodyObj || {})));
+    const scopedLlmChat = (bodyObj) => makeRpc((reqId) => native.llmChatForAsync(reqId, tok, JSON_stringify(bodyObj || createNullRecord())));
     const scopedWebSearch = (q) => makeRpc((reqId) => native.webSearchForAsync(reqId, tok, String(q || '')));
     const scopedHttpFetch = (url, method, headers, body) => makeRpc((reqId) => {
       const m = method || 'GET';
-      const h = JSON_stringify(headers || {});
+      const h = JSON_stringify(headers || createNullRecord());
       const b = body || '';
       native.httpFetchForAsync(reqId, tok, String(url || ''), m, h, b);
     });
     const scopedShell = (cmd, useShizuku, timeoutMs) => makeRpc((reqId) => {
       native.shellExecForAsync(reqId, tok, String(cmd || ''), !!useShizuku, Number(timeoutMs || 15000));
     });
-    Object_assign(api, {emit, applyTheme:applyThemeFromConfig, syncMapHole,
-      getCard1Rect:CarOS.getCard1Rect, getTopBarRect:CarOS.getTopBarRect, theme:CarOS.theme,
-      system:scopedSystem, config:scopedConfig, kv:CarOS.kv, byd:scopedByd, privilege:scopedPriv,
-      music:CarOS.music, pip:CarOS.pip, speech:CarOS.speech, llmChat:scopedLlmChat,
-      webSearch:scopedWebSearch, httpFetch:scopedHttpFetch, shellExec:scopedShell,
-      listApps:CarOS.listApps, launchApp:CarOS.launchApp, getLocation:CarOS.getLocation,
-      plugins:scopedPlugins, studio:CarOS.studio, getAiTools:CarOS.getAiTools, invokeAiTool:scopedInvokeAiTool});
-    Object_defineProperty(api, 'api', { value: api, enumerable: false, writable: false, configurable: false });
+    const api = createNullRecord(publicApi);
+    const overrides = [
+      extraProps,
+      {
+        emit, applyTheme:applyThemeFromConfig, syncMapHole,
+        getCard1Rect:CarOS.getCard1Rect, getTopBarRect:CarOS.getTopBarRect, theme:CarOS.theme,
+        system:scopedSystem, config:scopedConfig, kv:CarOS.kv, byd:scopedByd, privilege:scopedPriv,
+        music:CarOS.music, pip:CarOS.pip, speech:CarOS.speech, llmChat:scopedLlmChat,
+        webSearch:scopedWebSearch, httpFetch:scopedHttpFetch, shellExec:scopedShell,
+        listApps:CarOS.listApps, launchApp:CarOS.launchApp, getLocation:CarOS.getLocation,
+        plugins:scopedPlugins, studio:CarOS.studio, getAiTools:CarOS.getAiTools, invokeAiTool:scopedInvokeAiTool
+      }
+    ];
+    for (let s = 0; s < overrides.length; s++) {
+      const src = overrides[s];
+      if (!src || typeof src !== 'object') continue;
+      const keys = Object_keys(src);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        defineOwnDataProp(api, k, src[k], true, true, true);
+      }
+    }
+    defineOwnDataProp(api, 'api', api, false, false, false);
     return Object_freeze(api);
   }
+  const SLOT_DOM_IDS = defineFrozenRecord({
+    'top-bar': 'slot-top-bar',
+    'right-top': 'slot-right-top',
+    'right-music': 'slot-right-music',
+    'bottom-1': 'slot-bottom-1',
+    'bottom-2': 'slot-bottom-2',
+    'bottom-3': 'slot-bottom-3',
+    'bottom-4': 'slot-bottom-4',
+    'bottom-5': 'slot-bottom-5',
+    'bottom-bar': 'slot-bottom-bar',
+    'extra-cards': 'slot-extra-cards',
+    'overlay': 'slot-overlay'
+  });
   function getSlotContainer(slot) {
-    const map = {
-      'top-bar': 'slot-top-bar',
-      'right-top': 'slot-right-top',
-      'right-music': 'slot-right-music',
-      'bottom-1': 'slot-bottom-1',
-      'bottom-2': 'slot-bottom-2',
-      'bottom-3': 'slot-bottom-3',
-      'bottom-4': 'slot-bottom-4',
-      'bottom-5': 'slot-bottom-5',
-      'bottom-bar': 'slot-bottom-bar',
-      'extra-cards': 'slot-extra-cards',
-      'overlay': 'slot-overlay'
-    };
-    const domId = map[slot];
+    const domId = SLOT_DOM_IDS[String(slot || '')];
     return domId ? document.getElementById(domId) : null;
   }
 
@@ -758,7 +846,7 @@
       const fn = Map_get(pendingRpc, reqId);
       Map_delete(pendingRpc, reqId);
       Map_delete(rpcOwners, reqId);
-      if (fn) fn({ok:false,error:'插件已卸载',cancelled:true});
+      if (fn) fn(defineFrozenRecord({ok:false,error:'插件已卸载',cancelled:true}));
     });
     const prev = Map_get(mountedPlugins, id);
     if (modalOwner === id) { modalDepth=0; modalOwner=null; if(native) native.setMapPassThrough(true); }
@@ -770,7 +858,7 @@
     Map_delete(cleanups, id);
     if (prev.rootEl && prev.rootEl.parentNode) prev.rootEl.parentNode.removeChild(prev.rootEl);
     if (prev.styleEl && prev.styleEl.parentNode) prev.styleEl.parentNode.removeChild(prev.styleEl);
-    (prev.tools || []).forEach((tn) => Map_delete(aiTools, tn));
+    Array_forEach(prev.tools || [], (tn) => Map_delete(aiTools, tn));
     Map_delete(mountedPlugins, id);
   }
 
@@ -778,13 +866,12 @@
     return function(){
       const previous=currentId;
       currentId=id;
-      try{return fn.apply(null,arguments);}
+      try{return Function_apply(fn, null, arguments);}
       catch(e){if(id)console.error('[PluginError]',id,e);throw e;}
       finally{currentId=previous;}
     };
   }
-  // Keep the native map permission dialog accessible with older settings plugins.
-  // Only add a control to the rendered page. Never rewrite a customized plugin.
+  // 保持原生地图画中画授权弹窗对旧版自定义设置插件的向下兼容，仅在已渲染 DOM 上追加入口。
   function mountMapSettings(root) {
     if (!native || !native.configureMapLink || !root) return;
     const sync = () => {
@@ -816,14 +903,14 @@
   function mountFor(manifest,allowAutoRollback){
     const id=manifest.id;
     unmountPlugin(id);
-    if(manifest.enabled===false)return {ok:true,id,skipped:true};
+    if(manifest.enabled===false)return defineFrozenRecord({ok:true,id,skipped:true});
     let styleEl=null,rootEl=null;
     try{
       const code=CarOS.plugins.readFile(id,manifest.entry||'plugin.js');
       const css=manifest.style ? CarOS.plugins.readFile(id,manifest.style) : '';
       if(!code.trim()) throw new Error('插件入口为空');
-      const bindRes=safeJsonParse(native && typeof native.bindPluginContext==='function' ? native.bindPluginContext(runtimeSecret,id) : '{}',{ok:false});
-      if(!bindRes || !bindRes.ok || !Function_call.call(Object_hasOwn, bindRes, 'contextToken') || !bindRes.contextToken) {
+      const bindRes=safeJsonParse(native && typeof native.bindPluginContext==='function' ? native.bindPluginContext(runtimeSecret,id) : '{}', defineFrozenRecord({ok:false}));
+      if(!isResultOk(bindRes) || !Object_hasOwn(bindRes, 'contextToken') || !bindRes.contextToken) {
         throw new Error((bindRes && bindRes.error) || '宿主插件上下文句柄签发失败');
       }
       const pluginToken=String(bindRes.contextToken);
@@ -837,36 +924,36 @@
       }
       if(css&&css.trim()){styleEl=document.createElement('style');styleEl.setAttribute('data-plugin-id',id);styleEl.textContent=css;document.head.appendChild(styleEl);}
       const registeredTools=[];
-      const scopedApi=bindApi(Object_assign({},publicApi,{
+      const scopedApi=bindApi({
         registerAiTool:(name,description,parameters,handler)=>{
           const toolName = String(name || '').trim();
           if (!toolName || typeof handler !== 'function') return false;
           const existing = Map_get(aiTools, toolName);
           if (existing && existing.pluginId !== id) return false;
-          Map_set(aiTools, toolName, {
+          Map_set(aiTools, toolName, defineFrozenRecord({
             name: toolName,
             description: String(description || ''),
             parameters: cloneFrozenMetadata(parameters),
             handler: inOwner(id, handler),
             pluginId: id
-          });
-          registeredTools.push(toolName);
+          }));
+          Array_push(registeredTools, toolName);
           return true;
         }
-      }), pluginToken, id);
-      const ctx=Object_freeze({id,manifest:cloneFrozenMetadata(manifest),el:rootEl,element:rootEl,api:scopedApi});
-      const instance=factory(ctx)||{};
+      }, pluginToken, id);
+      const ctx=defineFrozenRecord({id,manifest:cloneFrozenMetadata(manifest),el:rootEl,element:rootEl,api:scopedApi});
+      const instance=factory(ctx)||createNullRecord();
       if(typeof instance.mount==='function')instance.mount(ctx);
       if (id === 'core-settings-studio') {
         const dispose = mountMapSettings(rootEl);
         if (dispose) {
           if (!Map_has(cleanups, id)) Map_set(cleanups, id, []);
-          Map_get(cleanups, id).push(dispose);
+          Array_push(Map_get(cleanups, id), dispose);
         }
       }
-      Map_set(mountedPlugins, id, {manifest,instance,rootEl,styleEl,tools:registeredTools});
+      Map_set(mountedPlugins, id, createNullRecord({manifest,instance,rootEl,styleEl,tools:registeredTools}));
       if(native && native.reportPluginDiagnostics) native.reportPluginDiagnostics(id,'mounted',true,'');
-      return {ok:true,id};
+      return defineFrozenRecord({ok:true,id});
     }catch(err){
       if (native && typeof native.revokePluginContext === 'function') {
         try { native.revokePluginContext(runtimeSecret, id); } catch (_) {}
@@ -881,49 +968,51 @@
         if (entry && entry.pluginId === id) Map_delete(aiTools, name);
       });
       if(allowAutoRollback){
-        const rb=safeJsonParse(native && typeof native.hostRollbackPluginOnMountError==='function' ? native.hostRollbackPluginOnMountError(runtimeSecret,id) : '{"ok":false}',{ok:false});
-        if(rb&&rb.ok){
-          const refreshed=CarOS.plugins.list().find(p=>p.id===id);
+        const rb=safeJsonParse(native && typeof native.hostRollbackPluginOnMountError==='function' ? native.hostRollbackPluginOnMountError(runtimeSecret,id) : '{"ok":false}', defineFrozenRecord({ok:false}));
+        if(isResultOk(rb)){
+          const refreshed=Array_find(CarOS.plugins.list(), p=>p.id===id);
           const restored=refreshed && mountFor(refreshed,false);
-          return {ok:false,id,error:String(err),rolledBack:!!(restored && restored.ok)};
+          return defineFrozenRecord({ok:false,id,error:String(err),rolledBack:isResultOk(restored)});
         }
       }
-      return {ok:false,id,error:String(err&&err.stack||err)};
+      return defineFrozenRecord({ok:false,id,error:String(err&&err.stack||err)});
     }
   }
 
   function hotReloadPlugin(id) {
     const list = CarOS.plugins.list();
-    const manifest = list.find((p) => p.id === id);
+    const manifest = Array_find(list, (p) => p && p.id === id);
     if (!manifest) {
       unmountPlugin(id);
-      emit('plugins.changed', { id, action: 'removed' });
-      return { ok: true, id, removed: true };
+      emit('plugins.changed', defineFrozenRecord({ id, action: 'removed' }));
+      return defineFrozenRecord({ ok: true, id, removed: true });
     }
     const r=inOwner(id,()=>mountFor(manifest,true))();
     if (!r.ok) showToast((r.rolledBack?'已回滚：':'重载失败：')+r.error);
     if (r.ok) showToast((r.skipped?'已停用：':'热重载生效：') + (manifest.name || id));
-    emit('plugins.changed', { id, action: 'reloaded', ok: r.ok });
+    emit('plugins.changed', defineFrozenRecord({ id, action: 'reloaded', ok: r.ok }));
     return r;
   }
 
-  Object_defineProperty(window, '__carosHotReload', {
-    value: function (id, hostSecret) {
-      if (!runtimeSecret || String(hostSecret || '') !== runtimeSecret) {
-        return Object_freeze({ ok: false, denied: true, forgedCaller: true, error: '拒绝未授权的全局热重载调用' });
+  Object_defineProperty(window, '__carosHotReload', defineFrozenRecord({
+    value: function (id, oneTimeTicket) {
+      const targetId = String(id || '').trim();
+      const rawTicket = String(oneTimeTicket || '').trim();
+      if (!targetId || !rawTicket || !native || typeof native.consumeHotReloadTicket !== 'function' || !native.consumeHotReloadTicket(rawTicket, targetId)) {
+        return defineFrozenRecord({ ok: false, denied: true, forgedCaller: true, error: '拒绝未授权或已核销的全局热重载票据' });
       }
-      return hotReloadPlugin(String(id || ''));
+      return hotReloadPlugin(targetId);
     },
     writable: false,
     configurable: false,
     enumerable: false
-  });
+  }));
   function bootAllPlugins() {
     if (modalDepth > 0) { modalOwner = currentId; setModalOpen(false); }
-    Array_from(Map_keys(mountedPlugins)).forEach((id) => unmountPlugin(id));
+    Array_forEach(Array_from(Map_keys(mountedPlugins)), (id) => unmountPlugin(id));
     const list = CarOS.plugins.list();
-    list.forEach(m => inOwner(m.id, () => mountFor(m, false))());
-    emit('plugins.ready', { count: list.length });
+    Array_forEach(list, m => { if (m && m.id) inOwner(m.id, () => mountFor(m, false))(); });
+    emit('plugins.ready', defineFrozenRecord({ count: list.length }));
   }
   window.addEventListener('DOMContentLoaded', () => {
     console.log('[CarOSBoot] DOM ready');
@@ -935,7 +1024,7 @@
     applyVirtualNavBarFromKv();
     applyThemeFromConfig();
     console.log('[CarOSBoot] theme ready');
-    // The host owns startup, even if the voice plugin is disabled or hot-reloaded.
+    // 由宿主引导层统一接管导航画中画冷启动，不依赖语音插件启停状态。
     window.__carosPipAutoBooted = true;
     bootAllPlugins();
     if (CarOS.kv.get('nav.auto_pip', 'true') === 'true') {
@@ -946,13 +1035,13 @@
         const type=mapApps[preferred];
         if(type!==CarOS.config.get().nav_map)setDashboardUiConfig('nav_map',type);
         const r=CarOS.pip.open(type);
-        if(!retry && r && !r.ok && /尚未就绪/.test(r.error||''))setTimeout_fn(()=>openMap(true),2500);
+        if(!retry && r && !isResultOk(r) && /尚未就绪/.test(r.error||''))setTimeout_fn(()=>openMap(true),2500);
       };
       setTimeout_fn(openMap, 3000);
     }
     window.addEventListener('resize', syncMapHole);
     setTimeout_fn(syncMapHole, 120);
     setTimeout_fn(syncMapHole, 600);
-    setInterval_fn(() => emit('clock.tick', { now: Date.now() }), 1000);
+    setInterval_fn(() => emit('clock.tick', defineFrozenRecord({ now: Date.now() })), 1000);
   });
 })();

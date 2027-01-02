@@ -72,10 +72,10 @@ class CarOSNativeBridge(
     internal fun issueHostPluginContext(pluginId: String): String =
         contextRegistry.issueHostBoundContextForTest(pluginId)
 
-    /** 仅供宿主 `CarDashboardWebView` 读取当前会话引导密钥以发起受保护的原生热重载。 */
+    /** 仅供宿主 `CarDashboardWebView` 签发绑定目标插件的单次即焚热重载票据（`@JvmSynthetic` 对 JS 反射完全不可见）。 */
     @JvmSynthetic
-    internal fun peekHostRuntimeSecret(): String =
-        contextRegistry.peekRuntimeMasterSecretForHost()
+    internal fun issueHostHotReloadTicket(pluginId: String): String =
+        contextRegistry.issueHotReloadTicket(pluginId)
 
     /** 仅供宿主 Kotlin L3 单测吊销指定插件句柄。 */
     @JvmSynthetic
@@ -188,6 +188,10 @@ class CarOSNativeBridge(
     @JavascriptInterface
     fun authorizePluginHotReload(callerToken: String?, targetPluginId: String?): String =
         contextRegistry.authorizePluginHotReload(callerToken, targetPluginId)
+
+    @JavascriptInterface
+    fun consumeHotReloadTicket(ticket: String?, pluginId: String?): Boolean =
+        contextRegistry.consumeHotReloadTicket(ticket, pluginId)
 
     // ==================== 1. 双层视图、空洞穿透与系统导航 ====================
 

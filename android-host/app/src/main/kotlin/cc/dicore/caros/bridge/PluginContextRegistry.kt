@@ -26,8 +26,11 @@ class PluginContextRegistry(
         /** 桌面顶层宿主内置主体标识（仅限单次引导会话内部签发句柄，绝不接受明文直传）。 */
         const val DASHBOARD_SUBJECT_ID: String = "__dashboard__"
         private const val TOKEN_PREFIX: String = "ctx_"
+        private const val HOT_RELOAD_TICKET_PREFIX: String = "hrt_"
         private const val RANDOM_BYTES_LEN: Int = 32
         private const val EXPECTED_TOKEN_LENGTH: Int = TOKEN_PREFIX.length + RANDOM_BYTES_LEN * 2
+        private const val EXPECTED_TICKET_LENGTH: Int = HOT_RELOAD_TICKET_PREFIX.length + RANDOM_BYTES_LEN * 2
+        private const val MAX_PENDING_HOT_RELOAD_TICKETS: Int = 64
         private val HEX_DIGITS: CharArray = "0123456789abcdef".toCharArray()
 
         /** 反查微内核插件列表，校验目标 `pluginId` 真实已安装且未被停用。 */
@@ -50,15 +53,17 @@ class PluginContextRegistry(
     private val secureRandom = SecureRandom()
     private val tokenToPluginId = ConcurrentHashMap<String, String>()
     private val pluginIdToToken = ConcurrentHashMap<String, String>()
+    private val hotReloadTickets = ConcurrentHashMap<String, String>()
 
     private var runtimeMasterSecret: String = generateHexSecret()
     private var sessionClaimed: Boolean = false
 
-    /** 页面重新加载时清空全部历史插件句柄并重铸单次引导密钥。 */
+    /** 页面重新加载时清空全部历史插件句柄、未核销热重载票据并重铸单次引导密钥。 */
     @Synchronized
     fun resetPageSession() {
         tokenToPluginId.clear()
         pluginIdToToken.clear()
+        hotReloadTickets.clear()
         runtimeMasterSecret = generateHexSecret()
         sessionClaimed = false
     }
@@ -148,10 +153,44 @@ class PluginContextRegistry(
     fun verifyRuntimeSecret(runtimeSecret: String?): Boolean =
         verifyRuntimeSecretLocked(runtimeSecret)
 
-    /** 仅供宿主 `CarDashboardWebView` 注入受保护的热重载调用凭证（`@JvmSynthetic` 确保对 JS 完全不可见）。 */
+    /**
+     * 为宿主原生热重载（如 `StudioWindow` 保存/回滚/启停后通知顶层桌面刷新）签发单次即焚票据（`hrt_<64位十六进制>`）。
+     *
+     * 安全性质：
+     * 1. `@JvmSynthetic` 确保对 Java 反射与 WebView `@JavascriptInterface` 完全不可见；
+     * 2. 票据强绑定目标 [pluginId] 且单次核销即销毁，使持久 `runtimeMasterSecret` 永远无需离开 `runtime.js` 私有闭包或出现在 `evaluateJavascript` 参数中。
+     */
     @JvmSynthetic
     @Synchronized
-    internal fun peekRuntimeMasterSecretForHost(): String = runtimeMasterSecret
+    internal fun issueHotReloadTicket(pluginId: String): String {
+        val target = pluginId.trim()
+        require(target.isNotEmpty() && target != DASHBOARD_SUBJECT_ID) { "热重载票据绑定的 pluginId 非法" }
+        if (hotReloadTickets.size >= MAX_PENDING_HOT_RELOAD_TICKETS) {
+            hotReloadTickets.clear()
+        }
+        val ticket = HOT_RELOAD_TICKET_PREFIX + generateHexSecret()
+        hotReloadTickets[ticket] = target
+        return ticket
+    }
+
+    /**
+     * 原子核销宿主单次热重载票据：
+     * - 首次触达即通过原子 `remove` 销毁票据（单次即焚，杜绝重放与跨插件穷举探测）；
+     * - 仅当票据存在且常量时间比对目标 [pluginId] 完全一致时返回 `true`。
+     */
+    @Synchronized
+    fun consumeHotReloadTicket(ticket: String?, pluginId: String?): Boolean {
+        val tok = ticket?.trim().orEmpty()
+        val target = pluginId?.trim().orEmpty()
+        if (tok.length != EXPECTED_TICKET_LENGTH || !tok.startsWith(HOT_RELOAD_TICKET_PREFIX) || target.isEmpty()) {
+            return false
+        }
+        val boundTarget = hotReloadTickets.remove(tok) ?: return false
+        return MessageDigest.isEqual(
+            boundTarget.toByteArray(Charsets.UTF_8),
+            target.toByteArray(Charsets.UTF_8)
+        )
+    }
 
     /**
      * 校验插件调用 `invokeAiTool`（含跨插件 AI 工具调用）的真实身份与权限超集约束，彻底阻断 Confused Deputy 困惑副手提权：

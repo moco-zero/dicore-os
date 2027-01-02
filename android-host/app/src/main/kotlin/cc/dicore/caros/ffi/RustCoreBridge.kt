@@ -351,13 +351,7 @@ object RustCoreBridge {
     fun pluginResetBuiltin(pluginId: String, stockFilesJson: String): String = if (isNativeLoaded) {
         nativePluginResetBuiltin(pluginId, stockFilesJson)
     } else {
-        val obj = JSONObject(stockFilesJson)
-        val keys = obj.keys()
-        while (keys.hasNext()) {
-            val k = keys.next()
-            JvmFallbackState.pluginWrite(pluginId, k, obj.optString(k, ""))
-        }
-        JSONObject().put("ok", true).put("id", pluginId).toString()
+        JvmFallbackState.pluginResetBuiltin(pluginId, stockFilesJson)
     }
 
     fun pluginDelete(pluginId: String): String = if (isNativeLoaded) {

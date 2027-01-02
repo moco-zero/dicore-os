@@ -431,7 +431,7 @@ impl PluginManager {
         list_snapshots_json(&self.plugins_root, plugin_id)
     }
 
-    /// 将内置插件恢复为 APK 出厂原始版本（恢复前自动为当前修改留存快照）。
+    /// 将内置插件恢复为 APK 出厂原始版本（恢复前自动为当前修改留存快照；非 14 个核心内置插件一律硬拒绝）。
     pub fn reset_builtin(
         &mut self,
         plugin_id: &str,
@@ -439,6 +439,12 @@ impl PluginManager {
         now_ms: u64,
     ) -> Result<Value, DiCoreError> {
         let safe_id = sanitize_plugin_id(plugin_id)?;
+        if !is_bundled_core_plugin(&safe_id) {
+            return Err(DiCoreError::PermissionDenied {
+                plugin_id: safe_id,
+                required_domain: "core.builtin.only".to_string(),
+            });
+        }
         if stock_files.is_empty() {
             return Err(DiCoreError::InvalidPayload {
                 reason: format!("插件 '{safe_id}' 不是可恢复出厂的内置插件"),

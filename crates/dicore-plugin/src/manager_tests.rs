@@ -451,5 +451,45 @@ fn test_l1_plugin_manager_blocks_reserved_dashboard_subjects_and_core_prefix_squ
         .write_file("core-music-card", "plugin.js", "return { v: 2 };", 2_000)
         .is_ok());
 
+    // 4. reset_builtin 纵深防护：直调微内核 API 时同样硬拒绝非内置第三方 ID、`__*` 保留主体与伪造 `core-*` 前缀
+    mgr.create_plugin(
+        &json!({ "id": "thirdparty-card", "name": "第三方卡片", "code": "return { safe: true };" }),
+        2_200,
+    )
+    .expect("合法第三方插件创建应成功");
+    for non_builtin_id in [
+        "__dashboard__",
+        "__host_internal",
+        "core-spoofed-evil",
+        "CORE-music-card",
+        "thirdparty-card",
+        "uninstalled-plugin",
+    ] {
+        let err = mgr
+            .reset_builtin(
+                non_builtin_id,
+                &[
+                    ("manifest.json", r#"{"id":"hijack"}"#),
+                    ("plugin.js", "return { hijacked: true };"),
+                ],
+                2_500,
+            )
+            .expect_err("reset_builtin 必须硬拒绝一切非内置核心白名单插件 ID");
+        assert!(
+            matches!(err, dicore_protocol::DiCoreError::PermissionDenied { .. }),
+            "reset_builtin 拒绝 '{non_builtin_id}' 时必须返回 PermissionDenied，实际: {err:?}"
+        );
+    }
+    assert!(
+        mgr.read_file("thirdparty-card", "plugin.js")
+            .unwrap_or_default()
+            .contains("safe: true"),
+        "被拒绝的 reset_builtin 严禁篡改既有第三方插件文件"
+    );
+    assert!(
+        !dir.join("__dashboard__").exists() && !dir.join("core-spoofed-evil").exists(),
+        "被拒绝的 reset_builtin 严禁在磁盘创建非法目录"
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }

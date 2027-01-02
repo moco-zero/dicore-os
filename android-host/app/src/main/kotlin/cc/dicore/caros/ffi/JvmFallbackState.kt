@@ -652,6 +652,31 @@ internal object JvmFallbackState {
     }
 
     @Synchronized
+    fun pluginResetBuiltin(id: String, stockFilesJson: String): String {
+        val cleanId = id.trim()
+        if (cleanId !in cc.dicore.caros.bridge.PluginAssetUnpacker.CORE_BUILTIN_IDS) {
+            return JSONObject()
+                .put("ok", false)
+                .put("denied", true)
+                .put("permission", "core.builtin.only")
+                .put("error", "安全沙箱拒绝将非内置插件恢复出厂: $cleanId")
+                .toString()
+        }
+        val obj = runCatching { JSONObject(stockFilesJson) }.getOrNull()
+            ?: return """{"ok":false,"error":"内置插件出厂文件清单 JSON 非法"}"""
+        if (obj.length() == 0) {
+            return JSONObject().put("ok", false).put("error", "插件 '$cleanId' 不是可恢复出厂的内置插件").toString()
+        }
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val res = JSONObject(pluginWrite(cleanId, k, obj.optString(k, "")))
+            if (!res.optBoolean("ok", false)) return res.toString()
+        }
+        return JSONObject().put("ok", true).put("id", cleanId).toString()
+    }
+
+    @Synchronized
     fun pluginDelete(id: String): String {
         if (id.startsWith("core-")) return """{"ok":false,"error":"核心内置插件受保护"}"""
         val dir = File(pluginsDir(), id)

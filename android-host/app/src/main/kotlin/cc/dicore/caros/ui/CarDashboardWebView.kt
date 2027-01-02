@@ -38,8 +38,8 @@ class CarDashboardWebView(
     /** 页面重新加载前触发的宿主会话重置钩子（用于清空旧插件句柄并重铸单次引导密钥）。 */
     var onPageSessionReset: (() -> Unit)? = null
 
-    /** 提供当前宿主运行时会话密钥的只读钩子（用于保护 `window.__carosHotReload` 免遭前端越权直调）。 */
-    var runtimeSecretProvider: (() -> String)? = null
+    /** 宿主签发绑定目标 `pluginId` 的单次即焚热重载票据钩子，彻底杜绝持久 `runtimeSecret` 进入 `evaluateJavascript` 或 JS 栈帧。 */
+    var hotReloadTicketIssuer: ((String) -> String)? = null
 
     companion object {
         const val DASHBOARD_ASSET_URL = VirtualAssetLoader.DASHBOARD_HOME_URL
@@ -203,18 +203,19 @@ class CarDashboardWebView(
     }
 
     /**
-     * 触发前端指定插件热重载 `window.__carosHotReload(id, hostSecret)` 并通过回调返回执行结果 JSON。
+     * 触发前端指定插件热重载 `window.__carosHotReload(id, oneTimeTicket)` 并通过回调返回执行结果 JSON。
      */
     fun requestPluginHotReload(pluginId: String, onComplete: (String) -> Unit) {
-        val quotedId = JSONObject.quote(pluginId)
-        val quotedSecret = JSONObject.quote(runtimeSecretProvider?.invoke().orEmpty())
+        val cleanId = pluginId.trim()
+        val quotedId = JSONObject.quote(cleanId)
         mainHandler.post {
-            if (!isPageLoaded) {
+            if (!isPageLoaded || cleanId.isEmpty()) {
                 onComplete("""{"ok":true,"id":$quotedId,"skipped":true}""")
                 return@post
             }
+            val quotedTicket = JSONObject.quote(hotReloadTicketIssuer?.invoke(cleanId).orEmpty())
             evaluateJavascript(
-                "window.__carosHotReload ? window.__carosHotReload($quotedId, $quotedSecret) : {\"ok\":true,\"id\":$quotedId}"
+                "window.__carosHotReload ? window.__carosHotReload($quotedId, $quotedTicket) : {\"ok\":true,\"id\":$quotedId}"
             ) { rawEval ->
                 val clean = unquoteEvaluateResult(rawEval)
                 onComplete(clean.ifBlank { """{"ok":true,"id":$quotedId}""" })
