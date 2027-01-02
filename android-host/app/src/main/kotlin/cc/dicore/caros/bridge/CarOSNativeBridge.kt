@@ -30,16 +30,6 @@ class CarOSNativeBridge(
     val networkDelegate: NetworkAiDelegate = NetworkAiDelegate(emitter)
 ) {
 
-    companion object {
-        private val FORBIDDEN_DIRECT_CONFIG_KEYS = setOf(
-            "api_key",
-            "volc_speech_key",
-            "base_url",
-            "volc_speech_base"
-        )
-        private val DASHBOARD_ALLOWED_UI_CONFIG_KEYS = setOf("theme_mode", "nav_map")
-    }
-
     /** 有界守护 I/O 线程池（core=2, max=4, keepAlive=60s, queue=64, CallerRunsPolicy），杜绝无界线程膨胀与泄漏。 */
     private val ioExecutor: ThreadPoolExecutor = ThreadPoolExecutor(
         2,
@@ -194,6 +184,10 @@ class CarOSNativeBridge(
         contextRegistry.authorizePluginEvent(callerToken, eventType)
 
     @JavascriptInterface
+    fun hasCapabilityFor(callerToken: String?, domain: String?): Boolean =
+        BridgeAccessGuard.verifyDomain(contextRegistry, callerToken, domain)
+
+    @JavascriptInterface
     fun consumeHotReloadTicket(ticket: String?, pluginId: String?): Boolean =
         contextRegistry.consumeHotReloadTicket(ticket, pluginId)
 
@@ -216,17 +210,46 @@ class CarOSNativeBridge(
 
     @JavascriptInterface
     fun toast(msg: String?) {
-        if (!msg.isNullOrBlank()) emitter.showToast(msg)
+        toastFor("", msg)
+    }
+
+    @JavascriptInterface
+    fun toastFor(callerToken: String?, msg: String?): Boolean {
+        if (!BridgeAccessGuard.verifyBoundCaller(contextRegistry, callerToken)) return false
+        val clean = msg?.trim().orEmpty()
+        if (clean.isEmpty()) return false
+        emitter.showToast(clean.take(200))
+        return true
     }
 
     @JavascriptInterface
     fun setMapPassThrough(enabled: Boolean) {
+        setMapPassThroughFor("", enabled)
+    }
+
+    @JavascriptInterface
+    fun setMapPassThroughFor(callerToken: String?, enabled: Boolean): Boolean {
+        if (!BridgeAccessGuard.verifyDashboardOrSysControl(contextRegistry, callerToken)) return false
         emitter.updateMapPassThrough(enabled)
+        return true
     }
 
     @JavascriptInterface
     fun setMapHoleRect(leftCss: Float, topCss: Float, rightCss: Float, bottomCss: Float) {
+        setMapHoleRectFor("", leftCss, topCss, rightCss, bottomCss)
+    }
+
+    @JavascriptInterface
+    fun setMapHoleRectFor(
+        callerToken: String?,
+        leftCss: Float,
+        topCss: Float,
+        rightCss: Float,
+        bottomCss: Float
+    ): Boolean {
+        if (!BridgeAccessGuard.verifyDashboardOrSysControl(contextRegistry, callerToken)) return false
         emitter.updateMapHoleCss(leftCss, topCss, rightCss, bottomCss)
+        return true
     }
 
     @JavascriptInterface
@@ -269,7 +292,14 @@ class CarOSNativeBridge(
 
     @JavascriptInterface
     fun openStudio() {
+        openStudioFor("")
+    }
+
+    @JavascriptInterface
+    fun openStudioFor(callerToken: String?): Boolean {
+        if (!BridgeAccessGuard.verifyPluginManageOrSysControl(contextRegistry, callerToken)) return false
         emitter.openStudioWindow()
+        return true
     }
 
     @JavascriptInterface
@@ -296,28 +326,8 @@ class CarOSNativeBridge(
         setConfigFor("", key, value)
 
     @JavascriptInterface
-    fun setConfigFor(callerToken: String?, key: String?, value: String?): String {
-        val k = key?.trim().orEmpty()
-        if (k.isEmpty()) return """{"ok":false,"error":"配置键名不能为空"}"""
-        val boundPluginId = contextRegistry.resolveBoundPluginId(callerToken)
-            ?: return contextRegistry.buildForgedCallerDeniedJson(callerToken, "sys.control")
-        if (k in FORBIDDEN_DIRECT_CONFIG_KEYS) {
-            return JSONObject()
-                .put("ok", false)
-                .put("denied", true)
-                .put("key", k)
-                .put("permission", "config.secret_or_gateway_locked")
-                .put("error", "安全沙箱禁止通过 setConfig 直接写入密钥或网关地址 [$k]，请统一走 saveAiApiSettingsForAsync")
-                .toString()
-        }
-        val allowDashboardUi = boundPluginId == PluginContextRegistry.DASHBOARD_SUBJECT_ID &&
-            k in DASHBOARD_ALLOWED_UI_CONFIG_KEYS
-        if (!allowDashboardUi) {
-            val chk = JSONObject(RustCoreBridge.checkPluginDomain(boundPluginId, "sys.control"))
-            if (!chk.optBoolean("ok", false)) return chk.toString()
-        }
-        return RustCoreBridge.setConfig(k, value.orEmpty())
-    }
+    fun setConfigFor(callerToken: String?, key: String?, value: String?): String =
+        BridgeAccessGuard.executeSetConfigFor(contextRegistry, callerToken, key, value)
 
     @JavascriptInterface
     fun getKv(key: String?, defVal: String?): String =
@@ -368,15 +378,35 @@ class CarOSNativeBridge(
     // ==================== 3. 比亚迪车况遥测、特征检索与快捷车控 ====================
 
     @JavascriptInterface
-    fun bydCapabilities(): String =
-        bydDelegate.capabilities(systemDelegate.buildPrivilegeCoreJson())
+    fun bydCapabilities(): String = bydCapabilitiesFor("")
 
     @JavascriptInterface
-    fun bydTelemetry(): String = bydDelegate.telemetry()
+    fun bydCapabilitiesFor(callerToken: String?): String {
+        BridgeAccessGuard.checkDomainOrDeniedJson(contextRegistry, callerToken, "byd.read")
+            ?.let { return it }
+        return bydDelegate.capabilities(systemDelegate.buildPrivilegeCoreJson())
+    }
+
+    @JavascriptInterface
+    fun bydTelemetry(): String = bydTelemetryFor("")
+
+    @JavascriptInterface
+    fun bydTelemetryFor(callerToken: String?): String {
+        BridgeAccessGuard.checkDomainOrDeniedJson(contextRegistry, callerToken, "byd.read")
+            ?.let { return it }
+        return bydDelegate.telemetry()
+    }
 
     @JavascriptInterface
     fun bydSearchFids(keyword: String?, limit: Int): String =
-        bydDelegate.searchFids(keyword.orEmpty(), limit)
+        bydSearchFidsFor("", keyword, limit)
+
+    @JavascriptInterface
+    fun bydSearchFidsFor(callerToken: String?, keyword: String?, limit: Int): String {
+        BridgeAccessGuard.checkDomainOrDeniedJson(contextRegistry, callerToken, "byd.read")
+            ?.let { return it }
+        return bydDelegate.searchFids(keyword.orEmpty(), limit)
+    }
 
     @JavascriptInterface
     fun bydAction(action: String?, paramsJson: String?): String =
@@ -593,23 +623,52 @@ class CarOSNativeBridge(
     fun setPluginPermission(callerToken: String?, targetPluginId: String?, perm: String?, mode: String?): String {
         val (boundPluginId, deniedJson) = resolveBoundPluginOrDeniedJson(callerToken, "plugin.manage")
         if (boundPluginId == null) return deniedJson.orEmpty()
-        return RustCoreBridge.setPluginPermission(
+        val target = targetPluginId?.trim().orEmpty()
+        val normPerm = perm?.trim().orEmpty()
+        val out = RustCoreBridge.setPluginPermission(
             boundPluginId,
-            targetPluginId.orEmpty(),
-            perm.orEmpty(),
+            target,
+            normPerm,
             mode.orEmpty()
         )
+        if (runCatching { JSONObject(out).optBoolean("ok", false) }.getOrDefault(false)) {
+            emitter.dispatchEventToJs(
+                "plugins.perm_changed",
+                JSONObject().put("id", target).put("permission", normPerm).toString()
+            )
+        }
+        return out
     }
 
     @JavascriptInterface
     fun reportPluginDiagnostics(pluginId: String?, phase: String?, mounted: Boolean, error: String?) {
+        reportPluginDiagnosticsFor("", pluginId, phase, mounted, error)
+    }
+
+    @JavascriptInterface
+    fun reportPluginDiagnosticsFor(
+        runtimeSecret: String?,
+        pluginId: String?,
+        phase: String?,
+        mounted: Boolean,
+        error: String?
+    ): Boolean {
+        if (!contextRegistry.verifyRuntimeSecret(runtimeSecret)) return false
         RustCoreBridge.reportPluginDiagnostics(pluginId.orEmpty(), phase.orEmpty(), mounted, error.orEmpty())
+        return true
     }
 
     // ==================== 5. 系统特权、应用管理、画中画与媒体/语音代理 ====================
 
     @JavascriptInterface
-    fun getSystemStatus(): String = systemDelegate.getSystemStatusJson()
+    fun getSystemStatus(): String = getSystemStatusFor("")
+
+    @JavascriptInterface
+    fun getSystemStatusFor(callerToken: String?): String {
+        BridgeAccessGuard.checkDomainOrDeniedJson(contextRegistry, callerToken, "car.provider")
+            ?.let { return it }
+        return systemDelegate.getSystemStatusJson()
+    }
 
     @JavascriptInterface
     fun openSystemPage(page: String?): Boolean = openSystemPageFor("", page)
@@ -746,7 +805,14 @@ class CarOSNativeBridge(
     }
 
     @JavascriptInterface
-    fun listApps(keyword: String?): String = systemDelegate.listInstalledAppsJson(keyword.orEmpty())
+    fun listApps(keyword: String?): String = listAppsFor("", keyword)
+
+    @JavascriptInterface
+    fun listAppsFor(callerToken: String?, keyword: String?): String {
+        BridgeAccessGuard.checkDomainOrDeniedJson(contextRegistry, callerToken, "car.provider")
+            ?.let { return it }
+        return systemDelegate.listInstalledAppsJson(keyword.orEmpty())
+    }
 
     @JavascriptInterface
     fun launchApp(nameOrPkg: String?): Boolean = launchAppFor("", nameOrPkg)
@@ -758,7 +824,14 @@ class CarOSNativeBridge(
     }
 
     @JavascriptInterface
-    fun getLocation(): String = systemDelegate.getLastLocationJson().toString()
+    fun getLocation(): String = getLocationFor("")
+
+    @JavascriptInterface
+    fun getLocationFor(callerToken: String?): String {
+        BridgeAccessGuard.checkDomainOrDeniedJson(contextRegistry, callerToken, "car.provider")
+            ?.let { return it }
+        return systemDelegate.getLastLocationJson().toString()
+    }
 
     @JavascriptInterface
     fun mediaVolume(stream: Int): Int = systemDelegate.getMediaVolume(stream)
@@ -789,7 +862,19 @@ class CarOSNativeBridge(
 
     @JavascriptInterface
     fun musicPlay(query: String?, artist: String?, mode: String?): String =
-        JSONObject().put("ok", true).put("query", query.orEmpty()).put("artist", artist.orEmpty()).put("mode", mode.orEmpty()).toString()
+        musicPlayFor("", query, artist, mode)
+
+    @JavascriptInterface
+    fun musicPlayFor(callerToken: String?, query: String?, artist: String?, mode: String?): String {
+        BridgeAccessGuard.checkSysControlOrDeniedJson(contextRegistry, callerToken)
+            ?.let { return it }
+        return JSONObject()
+            .put("ok", true)
+            .put("query", query.orEmpty())
+            .put("artist", artist.orEmpty())
+            .put("mode", mode.orEmpty())
+            .toString()
+    }
 
     @JavascriptInterface
     fun musicControl(cmd: String?) {
@@ -804,8 +889,15 @@ class CarOSNativeBridge(
     }
 
     @JavascriptInterface
-    fun configureMapLink(@Suppress("UNUSED_PARAMETER") type: String?) {
+    fun configureMapLink(type: String?) {
+        configureMapLinkFor("", type)
+    }
+
+    @JavascriptInterface
+    fun configureMapLinkFor(callerToken: String?, @Suppress("UNUSED_PARAMETER") type: String?): Boolean {
+        if (!BridgeAccessGuard.verifyDashboardOrSysControl(contextRegistry, callerToken)) return false
         emitter.showToast("可在「系统设置 → 车机权限与工具」开启无线 ADB 画中画直连")
+        return true
     }
 
     @JavascriptInterface
@@ -851,8 +943,15 @@ class CarOSNativeBridge(
 
     @JavascriptInterface
     fun pipLocationAsync(reqId: String?) {
+        pipLocationForAsync(reqId, "")
+    }
+
+    @JavascriptInterface
+    fun pipLocationForAsync(reqId: String?, callerToken: String?) {
         val rid = reqId.orEmpty()
+        val tok = callerToken.orEmpty()
         submitIo {
+            if (resolveBoundCallerForAsyncOrReject(rid, tok, "car.provider") == null) return@submitIo
             val loc = systemDelegate.getLastLocationJson().put("reqId", rid)
             emitter.dispatchEventToJs("rpc.result", loc.toString())
         }
@@ -860,8 +959,15 @@ class CarOSNativeBridge(
 
     @JavascriptInterface
     fun pipSearchPoiAsync(reqId: String?, keyword: String?, city: String?) {
+        pipSearchPoiForAsync(reqId, "", keyword, city)
+    }
+
+    @JavascriptInterface
+    fun pipSearchPoiForAsync(reqId: String?, callerToken: String?, keyword: String?, city: String?) {
         val rid = reqId.orEmpty()
+        val tok = callerToken.orEmpty()
         submitIo {
+            if (resolveBoundCallerForAsyncOrReject(rid, tok, "car.provider") == null) return@submitIo
             val out = JSONObject()
                 .put("reqId", rid)
                 .put("ok", true)
@@ -873,48 +979,135 @@ class CarOSNativeBridge(
     }
 
     @JavascriptInterface
-    fun oemVoice(text: String?): String =
-        JSONObject().put("ok", false).put("text", text.orEmpty()).put("error", "当前环境未接入原车语音通道").toString()
+    fun oemVoice(text: String?): String = oemVoiceFor("", text)
 
     @JavascriptInterface
-    fun voiceConversationActive(@Suppress("UNUSED_PARAMETER") active: Boolean) {}
-
-    @JavascriptInterface
-    fun assistantCue(@Suppress("UNUSED_PARAMETER") open: Boolean) {}
-
-    @JavascriptInterface
-    fun speechStartAsr(tag: String?, @Suppress("UNUSED_PARAMETER") duckAudio: Boolean, @Suppress("UNUSED_PARAMETER") playChime: Boolean) {
-        val err = JSONObject().put("tag", tag.orEmpty()).put("error", "请先在语音设置页配置豆包语音密钥并授予麦克风权限")
-        emitter.dispatchEventToJs("speech.error", err.toString())
+    fun oemVoiceFor(callerToken: String?, text: String?): String {
+        BridgeAccessGuard.checkSysControlOrDeniedJson(contextRegistry, callerToken)
+            ?.let { return it }
+        return JSONObject()
+            .put("ok", false)
+            .put("text", text.orEmpty())
+            .put("error", "当前环境未接入原车语音通道")
+            .toString()
     }
 
     @JavascriptInterface
-    fun speechStopAsr(@Suppress("UNUSED_PARAMETER") submit: Boolean) {}
+    fun voiceConversationActive(active: Boolean) {
+        voiceConversationActiveFor("", active)
+    }
 
     @JavascriptInterface
-    fun speechSpeak(@Suppress("UNUSED_PARAMETER") text: String?, @Suppress("UNUSED_PARAMETER") speakerOverride: String?, @Suppress("UNUSED_PARAMETER") releaseDuck: Boolean) {}
+    fun voiceConversationActiveFor(callerToken: String?, @Suppress("UNUSED_PARAMETER") active: Boolean): Boolean =
+        BridgeAccessGuard.verifyDashboardOrSysControl(contextRegistry, callerToken)
 
     @JavascriptInterface
-    fun speechStopTts() {}
+    fun assistantCue(open: Boolean) {
+        assistantCueFor("", open)
+    }
 
     @JavascriptInterface
-    fun speechRefreshWake() {}
+    fun assistantCueFor(callerToken: String?, @Suppress("UNUSED_PARAMETER") open: Boolean): Boolean =
+        BridgeAccessGuard.verifySysControl(contextRegistry, callerToken)
 
     @JavascriptInterface
-    fun speechStopWake() {}
+    fun speechStartAsr(tag: String?, duckAudio: Boolean, playChime: Boolean) {
+        speechStartAsrFor("", tag, duckAudio, playChime)
+    }
 
     @JavascriptInterface
-    fun speechChime(@Suppress("UNUSED_PARAMETER") open: Boolean) {}
+    fun speechStartAsrFor(
+        callerToken: String?,
+        tag: String?,
+        @Suppress("UNUSED_PARAMETER") duckAudio: Boolean,
+        @Suppress("UNUSED_PARAMETER") playChime: Boolean
+    ): Boolean {
+        if (!BridgeAccessGuard.verifySysControl(contextRegistry, callerToken)) return false
+        val err = JSONObject().put("tag", tag.orEmpty()).put("error", "请先在语音设置页配置豆包语音密钥并授予麦克风权限")
+        emitter.dispatchEventToJs("speech.error", err.toString())
+        return true
+    }
+
+    @JavascriptInterface
+    fun speechStopAsr(submit: Boolean) {
+        speechStopAsrFor("", submit)
+    }
+
+    @JavascriptInterface
+    fun speechStopAsrFor(callerToken: String?, @Suppress("UNUSED_PARAMETER") submit: Boolean): Boolean =
+        BridgeAccessGuard.verifySysControl(contextRegistry, callerToken)
+
+    @JavascriptInterface
+    fun speechSpeak(text: String?, speakerOverride: String?, releaseDuck: Boolean) {
+        speechSpeakFor("", text, speakerOverride, releaseDuck)
+    }
+
+    @JavascriptInterface
+    fun speechSpeakFor(
+        callerToken: String?,
+        @Suppress("UNUSED_PARAMETER") text: String?,
+        @Suppress("UNUSED_PARAMETER") speakerOverride: String?,
+        @Suppress("UNUSED_PARAMETER") releaseDuck: Boolean
+    ): Boolean = BridgeAccessGuard.verifySysControl(contextRegistry, callerToken)
+
+    @JavascriptInterface
+    fun speechStopTts() {
+        speechStopTtsFor("")
+    }
+
+    @JavascriptInterface
+    fun speechStopTtsFor(callerToken: String?): Boolean =
+        BridgeAccessGuard.verifySysControl(contextRegistry, callerToken)
+
+    @JavascriptInterface
+    fun speechRefreshWake() {
+        speechRefreshWakeFor("")
+    }
+
+    @JavascriptInterface
+    fun speechRefreshWakeFor(callerToken: String?): Boolean =
+        BridgeAccessGuard.verifySysControl(contextRegistry, callerToken)
+
+    @JavascriptInterface
+    fun speechStopWake() {
+        speechStopWakeFor("")
+    }
+
+    @JavascriptInterface
+    fun speechStopWakeFor(callerToken: String?): Boolean =
+        BridgeAccessGuard.verifySysControl(contextRegistry, callerToken)
+
+    @JavascriptInterface
+    fun speechChime(open: Boolean) {
+        speechChimeFor("", open)
+    }
+
+    @JavascriptInterface
+    fun speechChimeFor(callerToken: String?, @Suppress("UNUSED_PARAMETER") open: Boolean): Boolean =
+        BridgeAccessGuard.verifySysControl(contextRegistry, callerToken)
 
     @JavascriptInterface
     fun updateFloatingOverlay(
+        chatOpen: Boolean,
+        state: String?,
+        phoneMode: Boolean,
+        transcript: String?,
+        lastUser: String?,
+        lastAssistant: String?
+    ) {
+        updateFloatingOverlayFor("", chatOpen, state, phoneMode, transcript, lastUser, lastAssistant)
+    }
+
+    @JavascriptInterface
+    fun updateFloatingOverlayFor(
+        callerToken: String?,
         @Suppress("UNUSED_PARAMETER") chatOpen: Boolean,
         @Suppress("UNUSED_PARAMETER") state: String?,
         @Suppress("UNUSED_PARAMETER") phoneMode: Boolean,
         @Suppress("UNUSED_PARAMETER") transcript: String?,
         @Suppress("UNUSED_PARAMETER") lastUser: String?,
         @Suppress("UNUSED_PARAMETER") lastAssistant: String?
-    ) {}
+    ): Boolean = BridgeAccessGuard.verifyDashboardOrSysControl(contextRegistry, callerToken)
 
     // ==================== 6. 大模型、联网搜索与通用 HTTP 异步 RPC ====================
 

@@ -31,15 +31,48 @@ internal object BridgeAccessGuard {
         "studio_api_key"
     )
 
+    private val FORBIDDEN_DIRECT_CONFIG_KEYS: Set<String> = setOf(
+        "api_key",
+        "volc_speech_key",
+        "base_url",
+        "volc_speech_base"
+    )
+
+    private val DASHBOARD_ALLOWED_UI_CONFIG_KEYS: Set<String> = setOf(
+        "theme_mode",
+        "nav_map"
+    )
+
     /** 校验指定已绑定插件主体当前是否获授目标能力域。 */
     fun isDomainGranted(boundPluginId: String, requiredDomain: String): Boolean = runCatching {
         JSONObject(RustCoreBridge.checkPluginDomain(boundPluginId, requiredDomain)).optBoolean("ok", false)
     }.getOrDefault(false)
 
-    /** 校验 `callerToken` 是否对应真实已绑定且获授 `sys.control` 权限域的插件。 */
-    fun verifySysControl(registry: PluginContextRegistry, callerToken: String?): Boolean {
+    /** 校验 `callerToken` 是否对应任意已绑定且未被吊销的有效宿主上下文句柄。 */
+    fun verifyBoundCaller(registry: PluginContextRegistry, callerToken: String?): Boolean =
+        registry.resolveBoundPluginId(callerToken) != null
+
+    /** 校验 `callerToken` 是否对应真实已绑定且获授指定 `requiredDomain` 的插件。 */
+    fun verifyDomain(
+        registry: PluginContextRegistry,
+        callerToken: String?,
+        requiredDomain: String?
+    ): Boolean {
+        val dom = requiredDomain?.trim().orEmpty()
+        if (dom.isEmpty()) return false
         val boundPluginId = registry.resolveBoundPluginId(callerToken) ?: return false
-        return isDomainGranted(boundPluginId, "sys.control")
+        return isDomainGranted(boundPluginId, dom)
+    }
+
+    /** 校验 `callerToken` 是否对应真实已绑定且获授 `sys.control` 权限域的插件。 */
+    fun verifySysControl(registry: PluginContextRegistry, callerToken: String?): Boolean =
+        verifyDomain(registry, callerToken, "sys.control")
+
+    /** 校验 `callerToken` 是否获授 `plugin.manage` 或 `sys.control`（供唤起原生 `StudioWindow` 等管理入口使用）。 */
+    fun verifyPluginManageOrSysControl(registry: PluginContextRegistry, callerToken: String?): Boolean {
+        val boundPluginId = registry.resolveBoundPluginId(callerToken) ?: return false
+        return isDomainGranted(boundPluginId, "plugin.manage") ||
+            isDomainGranted(boundPluginId, "sys.control")
     }
 
     /** 校验 `callerToken` 是否为桌面引导 `dashboardToken` 或已获授 `sys.control` 的插件。 */
@@ -49,23 +82,60 @@ internal object BridgeAccessGuard {
         return isDomainGranted(boundPluginId, "sys.control")
     }
 
+    /** 通用单能力域同步门禁：通过返回 `null`，伪造句柄或能力域被拒时返回标准拒绝 JSON。 */
+    fun checkDomainOrDeniedJson(
+        registry: PluginContextRegistry,
+        callerToken: String?,
+        requiredDomain: String,
+        allowDashboard: Boolean = false
+    ): String? {
+        val boundPluginId = registry.resolveBoundPluginId(callerToken)
+            ?: return registry.buildForgedCallerDeniedJson(callerToken, requiredDomain)
+        if (allowDashboard && boundPluginId == PluginContextRegistry.DASHBOARD_SUBJECT_ID) {
+            return null
+        }
+        val chk = runCatching {
+            JSONObject(RustCoreBridge.checkPluginDomain(boundPluginId, requiredDomain))
+        }.getOrElse {
+            JSONObject().put("ok", false).put("denied", true).put("error", "权限网关校验异常")
+        }
+        return if (chk.optBoolean("ok", false)) null else chk.toString()
+    }
+
     /** 校验 `callerToken` 是否获授 `sys.control`，失败时返回标准伪造/权限拒绝 JSON。 */
     fun checkSysControlOrDeniedJson(
         registry: PluginContextRegistry,
         callerToken: String?,
         allowDashboard: Boolean = false
-    ): String? {
+    ): String? = checkDomainOrDeniedJson(registry, callerToken, "sys.control", allowDashboard)
+
+    /** 执行带句柄绑定、敏感密钥禁写与 `sys.control` 鉴权的 `setConfigFor` 写入。 */
+    fun executeSetConfigFor(
+        registry: PluginContextRegistry,
+        callerToken: String?,
+        rawKey: String?,
+        rawValue: String?
+    ): String {
+        val k = rawKey?.trim().orEmpty()
+        if (k.isEmpty()) return """{"ok":false,"error":"配置键名不能为空"}"""
         val boundPluginId = registry.resolveBoundPluginId(callerToken)
             ?: return registry.buildForgedCallerDeniedJson(callerToken, "sys.control")
-        if (allowDashboard && boundPluginId == PluginContextRegistry.DASHBOARD_SUBJECT_ID) {
-            return null
+        if (k in FORBIDDEN_DIRECT_CONFIG_KEYS) {
+            return JSONObject()
+                .put("ok", false)
+                .put("denied", true)
+                .put("key", k)
+                .put("permission", "config.secret_or_gateway_locked")
+                .put("error", "安全沙箱禁止通过 setConfig 直接写入密钥或网关地址 [$k]，请统一走 saveAiApiSettingsForAsync")
+                .toString()
         }
-        val chk = runCatching {
-            JSONObject(RustCoreBridge.checkPluginDomain(boundPluginId, "sys.control"))
-        }.getOrElse {
-            JSONObject().put("ok", false).put("denied", true).put("error", "权限网关校验异常")
+        val allowDashboardUi = boundPluginId == PluginContextRegistry.DASHBOARD_SUBJECT_ID &&
+            k in DASHBOARD_ALLOWED_UI_CONFIG_KEYS
+        if (!allowDashboardUi) {
+            val chk = JSONObject(RustCoreBridge.checkPluginDomain(boundPluginId, "sys.control"))
+            if (!chk.optBoolean("ok", false)) return chk.toString()
         }
-        return if (chk.optBoolean("ok", false)) null else chk.toString()
+        return RustCoreBridge.setConfig(k, rawValue.orEmpty())
     }
 
     /**

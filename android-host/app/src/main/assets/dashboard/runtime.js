@@ -74,6 +74,60 @@
     defineOwnDataProp(Array, Symbol_species, Array, false, false, false);
   }
 
+  // 纵深防线：锁定 Document.prototype.createElement / createElementNS，硬拒绝创建 about:blank 子帧或外部嵌入容器以防 GinJavaBridge 重新注入无句柄桥接对象。
+  const FORBIDDEN_EMBED_TAGS = new Set_Ctor(['iframe', 'frame', 'frameset', 'object', 'embed']);
+  function assertSafeElementTag(tagName) {
+    const rawTag = String_trim(String_toLowerCase(String(tagName || '')));
+    const colonIdx = String_indexOf(rawTag, ':');
+    const localTag = colonIdx >= 0 ? String_slice(rawTag, colonIdx + 1) : rawTag;
+    if (Set_has(FORBIDDEN_EMBED_TAGS, rawTag) || Set_has(FORBIDDEN_EMBED_TAGS, localTag)) {
+      throw new Error('DiCore 安全沙箱禁止创建子帧或外部嵌入容器: <' + rawTag + '>');
+    }
+  }
+  (function lockSubframeCreation() {
+    const docProto = (typeof Document !== 'undefined' && Document && Document.prototype)
+      ? Document.prototype
+      : (typeof document === 'object' && document ? Object_getPrototypeOf(document) : null);
+    if (docProto && typeof docProto.createElement === 'function') {
+      const rawCreateElement = Function_call.bind(docProto.createElement);
+      const safeCreateElement = function (tagName, options) {
+        assertSafeElementTag(tagName);
+        return options === undefined ? rawCreateElement(this, tagName) : rawCreateElement(this, tagName, options);
+      };
+      defineOwnDataProp(docProto, 'createElement', safeCreateElement, true, false, false);
+      if (typeof document === 'object' && document && Object_hasOwn(document, 'createElement')) {
+        defineOwnDataProp(document, 'createElement', safeCreateElement, true, false, false);
+      }
+    } else if (typeof document === 'object' && document && typeof document.createElement === 'function') {
+      const rawDocCreate = Function_call.bind(document.createElement);
+      defineOwnDataProp(document, 'createElement', function (tagName, options) {
+        assertSafeElementTag(tagName);
+        return options === undefined ? rawDocCreate(this, tagName) : rawDocCreate(this, tagName, options);
+      }, true, false, false);
+    }
+    if (docProto && typeof docProto.createElementNS === 'function') {
+      const rawCreateElementNS = Function_call.bind(docProto.createElementNS);
+      const safeCreateElementNS = function (ns, qualifiedName, options) {
+        assertSafeElementTag(qualifiedName);
+        return options === undefined
+          ? rawCreateElementNS(this, ns, qualifiedName)
+          : rawCreateElementNS(this, ns, qualifiedName, options);
+      };
+      defineOwnDataProp(docProto, 'createElementNS', safeCreateElementNS, true, false, false);
+      if (typeof document === 'object' && document && Object_hasOwn(document, 'createElementNS')) {
+        defineOwnDataProp(document, 'createElementNS', safeCreateElementNS, true, false, false);
+      }
+    } else if (typeof document === 'object' && document && typeof document.createElementNS === 'function') {
+      const rawDocCreateNS = Function_call.bind(document.createElementNS);
+      defineOwnDataProp(document, 'createElementNS', function (ns, qualifiedName, options) {
+        assertSafeElementTag(qualifiedName);
+        return options === undefined
+          ? rawDocCreateNS(this, ns, qualifiedName)
+          : rawDocCreateNS(this, ns, qualifiedName, options);
+      }, true, false, false);
+    }
+  })();
+
   const sealedPromises = new WeakSet_Ctor();
 
   function safePromiseFinally(p, onFinally) {
@@ -293,6 +347,8 @@
   const pendingRpc = new Map_Ctor();
   const mountedPlugins = new Map_Ctor();
   const activePluginIds = new Set_Ctor();
+  const pluginTokenMap = new Map_Ctor();
+  const pluginBydReadCache = new Map_Ctor();
   const modalOwners = new Map_Ctor();
   const aiTools = new Map_Ctor();
   const cleanups = new Map_Ctor();
@@ -302,15 +358,17 @@
   let currentId = '';
   let rpcSeq = 1;
 
+  const BYD_READ_EVENTS = new Set_Ctor(['car.telemetry', 'car.peripherals', 'car.steering']);
+
   // 严禁任何 JS 插件通过 emit 伪造派发的宿主专有事件集合。
   const HOST_ONLY_EVENTS = new Set_Ctor([
     'rpc.result', 'car.telemetry', 'car.peripherals', 'car.steering',
     'hardware.key_raw', 'host.resumed', 'host.settings.open', 'host.settings.close',
     'system.appearance', 'pip.visibility', 'music.state', 'clock.tick',
-    'kv.changed', 'theme.changed', 'plugins.changed', 'plugins.ready', 'voice.name'
+    'kv.changed', 'theme.changed', 'plugins.changed', 'plugins.perm_changed', 'plugins.ready', 'voice.name'
   ]);
 
-  // 跨插件受控控制事件映射（须经宿主 CarOSNative.authorizePluginEvent 核验真实句柄能力域后方可派发）。
+  // 跨插件受控控制事件映射（所有非宿主事件统一经宿主 CarOSNative.authorizePluginEvent 核验真实句柄能力域后方可派发）。
   const CONTROLLED_PLUGIN_EVENTS = defineFrozenRecord({
     'linkage.exec_action': 'byd.write',
     'keys.learn_start': 'sys.control',
@@ -326,7 +384,16 @@
     'ai.overlay_sync': 'sys.control',
     'ai.voice_state': 'sys.control',
     'ai.state': 'sys.control',
-    'linkage.preview': 'sys.control'
+    'linkage.preview': 'sys.control',
+    'ui.openSettings': 'sys.control',
+    'settings.open': 'sys.control',
+    'ui.allApps': 'sys.control',
+    'ui.climate': 'sys.control',
+    'ui.driveSummary': 'sys.control',
+    'nav.home': 'sys.control',
+    'nav.back': 'sys.control',
+    'reports.updated': 'sys.control',
+    'linkage.log': 'sys.control'
   });
 
   function isHostOnlyEvent(evType) {
@@ -341,6 +408,42 @@
 
   function safeJsonParse(str, fallback) {
     try { return toNullProtoClone(JSON_parse(str)); } catch (_) { return fallback; }
+  }
+
+  function makeDeniedFrozenArray(permission) {
+    const arr = [];
+    defineOwnDataProp(arr, 'ok', false, false, false, false);
+    defineOwnDataProp(arr, 'denied', true, false, false, false);
+    defineOwnDataProp(arr, 'permission', String(permission || 'car.provider'), false, false, false);
+    defineOwnDataProp(arr, 'then', undefined, false, false, false);
+    return Object_freeze(arr);
+  }
+
+  // 刷新单插件 byd.read 布尔授权缓存（仅在挂载、权限变更与热重载时更新，日常 500ms 遥测广播零额外 JNI 开销）。
+  function refreshPluginBydReadGrant(pluginId, tokenOverride) {
+    const pid = String_trim(String(pluginId || ''));
+    if (!pid) return false;
+    const tok = String(tokenOverride || Map_get(pluginTokenMap, pid) || '');
+    if (tok && native && typeof native.hasCapabilityFor === 'function') {
+      const ok = !!native.hasCapabilityFor(tok, 'byd.read');
+      Map_set(pluginBydReadCache, pid, ok);
+      return ok;
+    }
+    if (!native || typeof native.privilegeStatus !== 'function') {
+      Map_set(pluginBydReadCache, pid, false);
+      return false;
+    }
+    const st = safeJsonParse(native.privilegeStatus(tok || pid), createNullRecord());
+    const grantedArr = st && Object_hasOwn(st, 'granted') && Array_isArray(st.granted) ? st.granted : [];
+    let allowed = false;
+    for (let i = 0; i < grantedArr.length; i++) {
+      if (grantedArr[i] === 'byd.read') {
+        allowed = true;
+        break;
+      }
+    }
+    Map_set(pluginBydReadCache, pid, allowed);
+    return allowed;
   }
 
   function cloneFrozenMetadata(raw) {
@@ -372,21 +475,26 @@
         try { fn(data); } catch (e) { console.error('[EventErr]', evType, e); }
       });
     }
+    const needBydRead = Set_has(BYD_READ_EVENTS, evType);
     Map_forEach(mountedPlugins, (entry) => {
+      const pid = (entry && entry.manifest && Object_hasOwn(entry.manifest, 'id')) ? String(entry.manifest.id || '') : '';
+      if (!pid || !Set_has(activePluginIds, pid)) return;
+      if (needBydRead && Map_get(pluginBydReadCache, pid) !== true) return;
       if (entry.instance && typeof entry.instance.onEvent === 'function') {
-        try { inOwner(entry.manifest.id, () => entry.instance.onEvent(evType, data))(); } catch (e) { console.error('[PluginEventErr]', entry.manifest.id, e); }
+        try { inOwner(pid, () => entry.instance.onEvent(evType, data))(); } catch (e) { console.error('[PluginEventErr]', pid, e); }
       }
     });
   }
 
   function scopedEmit(contextToken, type, data) {
-    const evType = String(type || '');
+    const evType = String_trim(String(type || ''));
     if (!evType || isHostOnlyEvent(evType)) return false;
-    if (Object_hasOwn(CONTROLLED_PLUGIN_EVENTS, evType)) {
-      if (!contextToken || !native || typeof native.authorizePluginEvent !== 'function') return false;
-      const auth = safeJsonParse(native.authorizePluginEvent(String(contextToken), evType), defineFrozenRecord({ ok: false }));
-      if (!isResultOk(auth)) return false;
-    }
+    if (!contextToken || !native || typeof native.authorizePluginEvent !== 'function') return false;
+    const auth = safeJsonParse(
+      native.authorizePluginEvent(String(contextToken), evType),
+      defineFrozenRecord({ ok: false })
+    );
+    if (!isResultOk(auth)) return false;
     const safeData = (data && typeof data === 'object') ? toNullProtoClone(data) : data;
     emitInternal(evType, safeData);
     return true;
@@ -405,19 +513,20 @@
   }
 
   function onFor(ownerId, type, fn) {
-    const owner = String(ownerId || currentId || '');
-    const evType = String(type || '');
-    if (!evType || evType === 'rpc.result' || typeof fn !== 'function') return noopDispose;
-    if (owner && !Set_has(activePluginIds, owner)) return noopDispose;
+    const owner = String_trim(String(ownerId || ''));
+    const evType = String_trim(String(type || ''));
+    if (!owner || !Set_has(activePluginIds, owner) || !evType || evType === 'rpc.result' || typeof fn !== 'function') {
+      return noopDispose;
+    }
+    const needBydRead = Set_has(BYD_READ_EVENTS, evType);
     const wrapped = (data) => {
-      if (owner && !Set_has(activePluginIds, owner)) return;
+      if (!Set_has(activePluginIds, owner)) return;
+      if (needBydRead && Map_get(pluginBydReadCache, owner) !== true) return;
       try { inOwner(owner, () => fn(data))(); } catch (e) { console.error('[PluginEventErr]', owner, evType, e); }
     };
     const dispose = onInternal(evType, wrapped);
-    if (owner) {
-      if (!Map_has(cleanups, owner)) Map_set(cleanups, owner, []);
-      Array_push(Map_get(cleanups, owner), dispose);
-    }
+    if (!Map_has(cleanups, owner)) Map_set(cleanups, owner, []);
+    Array_push(Map_get(cleanups, owner), dispose);
     return dispose;
   }
 
@@ -551,14 +660,21 @@
     const hole = document.getElementById('pip-hole');
     if (hole) hole.classList.toggle('pip-active', !!(state && state.visible));
   });
+  onInternal('plugins.perm_changed', ev => {
+    if (ev && Object_hasOwn(ev, 'id') && ev.id) {
+      refreshPluginBydReadGrant(String(ev.id));
+    }
+  });
 
-  function syncMapHole() {
+  function syncMapHoleFor(callerTok) {
+    const tok = String(callerTok || '');
+    if (!tok || !native || typeof native.setMapHoleRectFor !== 'function') return false;
     const hole = document.getElementById('pip-hole');
-    if (!hole || !native) return;
+    if (!hole) return false;
     const r = hole.getBoundingClientRect();
-    native.setMapHoleRect(r.left, r.top, r.right, r.bottom);
+    if (!native.setMapHoleRectFor(tok, r.left, r.top, r.right, r.bottom)) return false;
     const wall = document.getElementById('dashboard-wallpaper');
-    if (!wall) return;
+    if (!wall) return true;
     // 逆向描摹地图镂空区内轮廓并保留当前主题圆角半径。
     const radius = Math.min(parseFloat(getComputedStyle(hole).borderRadius)||0,r.width/2,r.height/2);
     const contour = [];
@@ -578,6 +694,11 @@
     }
     Array_push(contour, contour[0]);
     wall.style.clipPath='polygon(0 0,100% 0,100% 100%,0 100%,0 0,'+Array_join(contour, ',')+',0 0)';
+    return true;
+  }
+
+  function syncMapHoleInternal() {
+    return syncMapHoleFor(dashboardToken);
   }
 
   // -------------------- 原版 12 套主题引擎 (slot 0..11) --------------------
@@ -628,14 +749,14 @@
     if(CarOS.config.get().theme_mode!==mode) setDashboardUiConfig('theme_mode',mode);
   }
   onInternal('ai.voice_state',event=>{
-    if(native && native.voiceConversationActive) {
+    if(native && typeof native.voiceConversationActiveFor === 'function') {
       const st = event && Object_hasOwn(event, 'state') ? event.state : '';
-      native.voiceConversationActive(st === 'listening' || st === 'thinking' || st === 'speaking');
+      native.voiceConversationActiveFor(dashboardToken, st === 'listening' || st === 'thinking' || st === 'speaking');
     }
   });
   onInternal('ai.overlay_sync',e=>{
-    if(native && native.updateFloatingOverlay && e){
-      native.updateFloatingOverlay(!!e.chatOpen, String(e.state||'idle'), !!e.phoneMode,
+    if(native && typeof native.updateFloatingOverlayFor === 'function' && e){
+      native.updateFloatingOverlayFor(dashboardToken, !!e.chatOpen, String(e.state||'idle'), !!e.phoneMode,
         String(e.transcript||''), String(e.lastUser||''), String(e.lastAssistant||''));
     }
   });
@@ -726,7 +847,7 @@
     if (native && typeof native.setImmersiveNavHiddenFor === 'function') {
       native.setImmersiveNavHiddenFor(tok, enabled);
     }
-    setTimeout_fn(syncMapHole, 80);
+    setTimeout_fn(syncMapHoleInternal, 80);
   }
 
   function syncMapPassThroughFromModals() {
@@ -734,29 +855,30 @@
     Map_forEach(modalOwners, (depth) => {
       if (depth > 0) hasActiveModal = true;
     });
-    if (native && typeof native.setMapPassThrough === 'function') {
-      native.setMapPassThrough(!hasActiveModal);
+    if (native && typeof native.setMapPassThroughFor === 'function') {
+      native.setMapPassThroughFor(dashboardToken, !hasActiveModal);
     }
   }
 
   function setModalOpenFor(ownerId, open) {
-    const ownerKey = String(ownerId || currentId || '__dashboard__');
-    if (ownerKey !== '__dashboard__' && !Set_has(activePluginIds, ownerKey)) {
-      Map_delete(modalOwners, ownerKey);
+    const ownerKey = String_trim(String(ownerId || ''));
+    if (!ownerKey || !Set_has(activePluginIds, ownerKey)) {
+      if (ownerKey) Map_delete(modalOwners, ownerKey);
       syncMapPassThroughFromModals();
-      return;
+      return false;
     }
     if (open) {
+      const ownerTok = String(Map_get(pluginTokenMap, ownerKey) || '');
+      if (!ownerTok || (native && typeof native.hasCapabilityFor === 'function' && !native.hasCapabilityFor(ownerTok, 'sys.control'))) {
+        return false;
+      }
       const prevDepth = Map_get(modalOwners, ownerKey) || 0;
       Map_set(modalOwners, ownerKey, prevDepth + 1);
     } else {
       Map_delete(modalOwners, ownerKey);
     }
     syncMapPassThroughFromModals();
-  }
-
-  function setModalOpen(open) {
-    setModalOpenFor(currentId, open);
+    return true;
   }
 
   const mapApps = defineFrozenRecord({'com.baidu.BaiduMap':'baidu','com.baidu.naviauto':'baidu','com.autonavi.amapauto':'amap'});
@@ -767,16 +889,62 @@
     weather: /天气|气象|weather/i,
     radio: /电台|收音机|广播|喜马拉雅|蜻蜓FM|radio|ximalaya|qingting/i
   });
-  function categoryApps(kind) {
-    return Array_map(Array_filter(CarOS.listApps(''), a => {
+  function listAppsForToken(contextToken, kw) {
+    const tok = String(contextToken || '');
+    if (!tok || !native || typeof native.listAppsFor !== 'function') {
+      return makeDeniedFrozenArray('car.provider');
+    }
+    if (typeof native.hasCapabilityFor === 'function' && !native.hasCapabilityFor(tok, 'car.provider')) {
+      return makeDeniedFrozenArray('car.provider');
+    }
+    const key = String(kw || '');
+    const now = Date.now();
+    const fresh = appsCache && (now - appsCacheAt) < 30000;
+    if (!fresh) {
+      const parsed = safeJsonParse(native.listAppsFor(tok, ''), null);
+      if (!Array_isArray(parsed)) {
+        return makeDeniedFrozenArray('car.provider');
+      }
+      appsCache = parsed;
+      appsCacheAt = now;
+    }
+    const q = key ? String_toLowerCase(key) : '';
+    const matched = !q
+      ? appsCache
+      : Array_filter(appsCache, a => a && (
+          String_indexOf(String_toLowerCase(String(a.name || '')), q) >= 0 ||
+          String_indexOf(String_toLowerCase(String(a.pkg || '')), q) >= 0
+        ));
+    const out = [];
+    for (let i = 0; i < matched.length; i++) {
+      const a = matched[i];
+      if (a && typeof a === 'object') {
+        Array_push(out, defineFrozenRecord({
+          pkg: String(a.pkg || ''),
+          name: String(a.name || a.pkg || ''),
+          label: String(a.label || a.name || a.pkg || ''),
+          icon: String(a.icon || '')
+        }));
+      }
+    }
+    defineOwnDataProp(out, 'then', undefined, false, false, false);
+    return Object_freeze(out);
+  }
+  function categoryAppsFor(contextToken, kind) {
+    if (!contextToken) return makeDeniedFrozenArray('car.provider');
+    const apps = listAppsForToken(contextToken, '');
+    if (Object_hasOwn(apps, 'denied') && apps.denied === true) return apps;
+    const filtered = Array_map(Array_filter(apps, a => {
       if (!a || !a.pkg) return false;
       if (kind === 'nav') return !!mapApps[a.pkg];
       return Object_hasOwn(categoryRules, kind) &&
         !mapApps[a.pkg] && RegExp_test(categoryRules[kind], (a.name || '')+' '+a.pkg);
     }), a => defineFrozenRecord({pkg:a.pkg,name:a.name||a.pkg,label:a.name||a.pkg,icon:a.icon||''}));
+    defineOwnDataProp(filtered, 'then', undefined, false, false, false);
+    return Object_freeze(filtered);
   }
   function chooseAppFor(contextToken, kind, pkg) {
-    if (!contextToken || !Array_some(categoryApps(kind), a => a.pkg === pkg)) return false;
+    if (!contextToken || !Array_some(categoryAppsFor(contextToken, kind), a => a.pkg === pkg)) return false;
     const kvRes = setScopedKv(contextToken, 'apps.default.' + kind, pkg);
     if (!isResultOk(kvRes)) return false;
     if (kind === 'nav') {
@@ -790,17 +958,20 @@
     }
     return true;
   }
-  function preferredApp(kind) {
-    const list=categoryApps(kind), saved=CarOS.kv.get('apps.default.'+kind,'');
-    const type=kind==='nav' ? (CarOS.config.get().nav_map || 'baidu') : '';
-    const valid=Array_filter(list, a=>!type || mapApps[a.pkg]===type);
+  function preferredAppFor(contextToken, kind) {
+    if (!contextToken) return '';
+    const list = categoryAppsFor(contextToken, kind);
+    if (Object_hasOwn(list, 'denied') && list.denied === true) return '';
+    const saved = CarOS.kv.get('apps.default.'+kind,'');
+    const type = kind==='nav' ? (CarOS.config.get().nav_map || 'baidu') : '';
+    const valid = Array_filter(list, a=>!type || mapApps[a.pkg]===type);
     if (Array_some(valid, a=>a.pkg===saved)) return saved;
     if (type==='baidu' && Array_some(valid, a=>a.pkg==='com.baidu.naviauto')) return 'com.baidu.naviauto';
     return (valid[0]||list[0]||createNullRecord()).pkg || '';
   }
   function openCategoryFor(contextToken, kind) {
     if (!contextToken) return false;
-    const pkg = preferredApp(kind);
+    const pkg = preferredAppFor(contextToken, kind);
     if (!pkg) return false;
     if (kind === 'nav') {
       const r = safeJsonParse(
@@ -829,19 +1000,19 @@
     if (!isResultOk(kvRes)) return null;
     return target;
   }
-  const studioFacade = defineFrozenRecord({open: () => native && native.openStudio()});
+  const studioFacade = defineFrozenRecord({ open: unboundDeniedSync });
   const settingsUiFacade = defineFrozenRecord({
-    open: detail => emitInternal('ui.openSettings', detail && typeof detail === 'object' ? toNullProtoClone(detail) : createNullRecord()),
-    close: () => emitInternal('host.settings.close', createNullRecord())
+    open: unboundDeniedSync,
+    close: unboundDeniedSync
   });
   const CarOS = defineFrozenRecord({
-    on: (type, fn) => onFor(currentId, type, fn),
+    on: () => noopDispose,
     off,
     emit: unboundPublicEmit,
-    toast: showToast,
-    setModalOpen,
-    applyTheme: applyThemeFromConfig,
-    syncMapHole,
+    toast: unboundDeniedSync,
+    setModalOpen: unboundDeniedSync,
+    applyTheme: unboundDeniedSync,
+    syncMapHole: unboundDeniedSync,
     getCard1Rect: () => {
       const el = document.getElementById('slot-bottom-1');
       return el ? el.getBoundingClientRect() : defineFrozenRecord({ left: 9, top: 456, width: 209, height: 108 });
@@ -872,16 +1043,16 @@
       }
     }),
     system: defineFrozenRecord({
-      categoryApps,
+      categoryApps: () => makeDeniedFrozenArray('car.provider'),
       chooseApp: () => false,
-      preferredApp,
+      preferredApp: () => '',
       openCategory: () => false,
-      oemVoice: text => safeJsonParse(native && native.oemVoice ? native.oemVoice(String(text || '')) : '{}', defineFrozenRecord({handled:false})),
+      oemVoice: unboundDeniedSync,
       learn: () => false,
       nav: () => false,
       setVirtualNavBar: unboundDeniedSync,
       isVirtualNavBarEnabled: () => CarOS.kv.get('ui.virtual_navbar', '1') !== '0',
-      status: () => safeJsonParse(native && native.getSystemStatus ? native.getSystemStatus() : '{}', createNullRecord()),
+      status: unboundDeniedSync,
       openPage: () => false,
       oneClickAuthorize: unboundDeniedAsync,
       toggleAdb: unboundDeniedAsync,
@@ -899,13 +1070,13 @@
       set: unboundDeniedSync
     }),
     byd: defineFrozenRecord({
-      capabilities: () => safeJsonParse(native && native.bydCapabilities ? native.bydCapabilities() : '{}', createNullRecord()),
-      telemetry: () => safeJsonParse(native ? native.bydTelemetry() : '{}', createNullRecord()),
+      capabilities: unboundDeniedSync,
+      telemetry: unboundDeniedSync,
       action: unboundDeniedSync,
       read: unboundDeniedSync,
       write: unboundDeniedSync,
       writeArray: unboundDeniedSync,
-      searchFids: (kw, limit) => safeJsonParse(native ? native.bydSearchFids(kw || '', limit || 50) : '[]', [])
+      searchFids: () => makeDeniedFrozenArray('byd.read')
     }),
     privilege: defineFrozenRecord({
       status: () => safeJsonParse(native && native.privilegeStatus ? native.privilegeStatus('__dashboard__') : '{}', defineFrozenRecord({ ok: false })),
@@ -920,7 +1091,7 @@
     }),
     music: defineFrozenRecord({
       state: () => safeJsonParse(native ? native.musicState() : '{}', createNullRecord()),
-      play: (q, artist, mode) => safeJsonParse(native ? native.musicPlay(q || '', artist || '', mode || 'search') : '{"ok":false}', defineFrozenRecord({ ok: false })),
+      play: unboundDeniedSync,
       control: () => false,
       volume: stream => native ? native.mediaVolume(stream) : -1,
       setVolume: () => -1
@@ -930,47 +1101,29 @@
       openApp: unboundDeniedSync,
       navigate: unboundDeniedSync,
       stop: unboundDeniedSync,
-      location: () => makeRpc((id) => {
-        if (!native || typeof native.pipLocationAsync !== 'function') throw new Error('当前宿主不支持实时定位接口');
-        native.pipLocationAsync(id);
-      }),
-      searchPoi: (kw, city) => makeRpc((id) => native.pipSearchPoiAsync(id, kw || '', city || ''))
+      location: unboundDeniedAsync,
+      searchPoi: unboundDeniedAsync
     }),
     speech: defineFrozenRecord({
-      cue: open => native && (native.assistantCue ? native.assistantCue(!!open) : native.speechChime(!!open)),
-      conversationActive: active => native && native.voiceConversationActive && native.voiceConversationActive(!!active),
-      startAsr: (tag, duck, chime) => native && native.speechStartAsr(tag || 'default', !!duck, !!chime),
-      stopAsr: (submit) => native && native.speechStopAsr(!!submit),
-      speak: (text, speaker, releaseDuck) => native && native.speechSpeak(text || '', speaker || '', releaseDuck !== false),
-      stopTts: () => native && native.speechStopTts(),
-      chime: (open) => native && native.speechChime(!!open)
+      cue: unboundDeniedSync,
+      conversationActive: unboundDeniedSync,
+      startAsr: unboundDeniedSync,
+      stopAsr: unboundDeniedSync,
+      speak: unboundDeniedSync,
+      stopTts: unboundDeniedSync,
+      chime: unboundDeniedSync
     }),
     llmChat: unboundDeniedAsync,
     webSearch: unboundDeniedAsync,
     httpFetch: unboundDeniedAsync,
     shellExec: unboundDeniedAsync,
-    listApps: (kw) => {
-      const key = String(kw || '');
-      const now = Date.now();
-      const fresh = appsCache && (now - appsCacheAt) < 30000;
-      if (!fresh) {
-        const all = safeJsonParse(native ? native.listApps('') : '[]', []);
-        appsCache = Array_isArray(all) ? all : [];
-        appsCacheAt = now;
-      }
-      if (!key) return Array_slice(appsCache);
-      const q = String_toLowerCase(key);
-      return Array_filter(appsCache, a => a && (
-        String_indexOf(String_toLowerCase(String(a.name || '')), q) >= 0 ||
-        String_indexOf(String_toLowerCase(String(a.pkg || '')), q) >= 0
-      ));
-    },
+    listApps: () => makeDeniedFrozenArray('car.provider'),
     launchApp: () => false,
-    getLocation: () => safeJsonParse(native ? native.getLocation() : '{}', createNullRecord()),
+    getLocation: unboundDeniedSync,
     plugins: defineFrozenRecord({
       list: () => safeJsonParse(native ? native.pluginsList() : '[]', []),
       readFile: (id, file) => native ? native.pluginRead(id, file || 'plugin.js') : '',
-      readFileAsync: (id, file) => readFileAsyncFor(currentId, id, file),
+      readFileAsync: unboundDeniedAsync,
       writeFileAsync: unboundDeniedAsync,
       writeFile: unboundDeniedSync,
       create: unboundDeniedSync,
@@ -1016,8 +1169,8 @@
 
   function buildPublicApi() {
     const base = createNullRecord(CarOS);
-    defineOwnDataProp(base, 'on', (type, fn) => onFor(currentId, type, fn), true, false, false);
-    defineOwnDataProp(base, 'setTimeout', (fn, ms) => setTimeoutFor(currentId, fn, ms), true, false, false);
+    defineOwnDataProp(base, 'on', () => noopDispose, true, false, false);
+    defineOwnDataProp(base, 'setTimeout', () => 0, true, false, false);
     defineOwnDataProp(base, 'api', base, false, false, false);
     return Object_freeze(base);
   }
@@ -1025,9 +1178,29 @@
 
   function createScopedByd(contextToken) {
     return defineFrozenRecord({
-      capabilities: CarOS.byd.capabilities,
-      telemetry: CarOS.byd.telemetry,
-      searchFids: CarOS.byd.searchFids,
+      capabilities: () => safeJsonParse(
+        native && typeof native.bydCapabilitiesFor === 'function'
+          ? native.bydCapabilitiesFor(contextToken)
+          : '{"ok":false,"denied":true}',
+        defineFrozenRecord({ ok: false, denied: true })
+      ),
+      telemetry: () => safeJsonParse(
+        native && typeof native.bydTelemetryFor === 'function'
+          ? native.bydTelemetryFor(contextToken)
+          : '{"ok":false,"denied":true}',
+        defineFrozenRecord({ ok: false, denied: true })
+      ),
+      searchFids: (kw, limit) => {
+        const res = safeJsonParse(
+          native && typeof native.bydSearchFidsFor === 'function'
+            ? native.bydSearchFidsFor(contextToken, String(kw || ''), Number(limit || 50))
+            : '{"ok":false,"denied":true}',
+          null
+        );
+        if (!Array_isArray(res)) return makeDeniedFrozenArray('byd.read');
+        defineOwnDataProp(res, 'then', undefined, false, false, false);
+        return Object_freeze(res);
+      },
       action: (act, params) => safeJsonParse(native && native.bydActionFor ? native.bydActionFor(contextToken, act, safeJsonStringify(params || createNullRecord())) : '{"ok":false}', defineFrozenRecord({ ok: false })),
       read: (dev, fid, kind) => safeJsonParse(native && native.bydReadFor ? native.bydReadFor(contextToken, dev, String(fid), kind || 'auto') : '{"ok":false}', defineFrozenRecord({ ok: false })),
       write: (dev, fid, val) => safeJsonParse(native && native.bydWriteFor ? native.bydWriteFor(contextToken, dev, String(fid), Number(val)) : '{"ok":false}', defineFrozenRecord({ ok: false })),
@@ -1038,7 +1211,19 @@
     return defineFrozenRecord({
       status: () => safeJsonParse(native && native.privilegeStatus ? native.privilegeStatus(contextToken) : '{}', defineFrozenRecord({ ok: false })),
       matrix: () => safeJsonParse(native && native.privilegeMatrix ? native.privilegeMatrix(contextToken) : '{"ok":false}', defineFrozenRecord({ ok: false })),
-      setPermission: (targetId, perm, mode) => safeJsonParse(native && native.setPluginPermission ? native.setPluginPermission(contextToken, String(targetId || ''), String(perm || ''), String(mode || 'default')) : '{"ok":false}', defineFrozenRecord({ ok: false })),
+      setPermission: (targetId, perm, mode) => {
+        const target = String(targetId || '');
+        const res = safeJsonParse(
+          native && native.setPluginPermission
+            ? native.setPluginPermission(contextToken, target, String(perm || ''), String(mode || 'default'))
+            : '{"ok":false}',
+          defineFrozenRecord({ ok: false })
+        );
+        if (isResultOk(res)) {
+          refreshPluginBydReadGrant(target);
+        }
+        return res;
+      },
       getProp: (key) => safeJsonParse(native && native.sysGetProp ? native.sysGetProp(contextToken, String(key || '')) : '{"ok":false}', defineFrozenRecord({ ok: false })),
       queryProvider: (uri, projection, selection, limit) => makeRpcFor(pluginId, (reqId) => native.sysQueryProviderAsync(reqId, contextToken, String(uri || ''), safeJsonStringify(projection || []), String(selection || ''), Number(limit || 60))),
       getSetting: (ns, key) => makeRpcFor(pluginId, (reqId) => native.sysSettingAsync(reqId, contextToken, 'get', String(ns || 'system'), String(key || ''), '')),
@@ -1049,13 +1234,27 @@
   }
   function createScopedSystem(contextToken, pluginId) {
     return defineFrozenRecord(CarOS.system, {
+      categoryApps: (kind) => categoryAppsFor(contextToken, kind),
       chooseApp: (kind, pkg) => chooseAppFor(contextToken, kind, pkg),
+      preferredApp: (kind) => preferredAppFor(contextToken, kind),
       openCategory: (kind) => openCategoryFor(contextToken, kind),
+      oemVoice: (text) => safeJsonParse(
+        native && typeof native.oemVoiceFor === 'function'
+          ? native.oemVoiceFor(contextToken, String(text || ''))
+          : '{"ok":false,"denied":true}',
+        defineFrozenRecord({ ok: false, denied: true, handled: false })
+      ),
       setVirtualNavBar: (enabled) => {
         const res = setScopedKv(contextToken, 'ui.virtual_navbar', enabled ? '1' : '0');
         if (isResultOk(res)) applyVirtualNavBarFromKv(contextToken);
         return res;
       },
+      status: () => safeJsonParse(
+        native && typeof native.getSystemStatusFor === 'function'
+          ? native.getSystemStatusFor(contextToken)
+          : '{"ok":false,"denied":true}',
+        defineFrozenRecord({ ok: false, denied: true })
+      ),
       learn: (active) => native && typeof native.learnButtonFor === 'function' ? !!native.learnButtonFor(contextToken, !!active) : false,
       nav: (action) => native && typeof native.performSystemNavFor === 'function' ? !!native.performSystemNavFor(contextToken, String(action || '')) : false,
       openPage: (page) => native && typeof native.openSystemPageFor === 'function' ? !!native.openSystemPageFor(contextToken, String(page || '')) : false,
@@ -1077,6 +1276,12 @@
   }
   function createScopedMusic(contextToken) {
     return defineFrozenRecord(CarOS.music, {
+      play: (q, artist, mode) => safeJsonParse(
+        native && typeof native.musicPlayFor === 'function'
+          ? native.musicPlayFor(contextToken, String(q || ''), String(artist || ''), String(mode || 'search'))
+          : '{"ok":false,"denied":true}',
+        defineFrozenRecord({ ok: false, denied: true })
+      ),
       control: (cmd) => native && typeof native.musicControlFor === 'function' ? !!native.musicControlFor(contextToken, String(cmd || 'play_pause')) : false,
       setVolume: (stream, vol) => native && typeof native.setVolumeFor === 'function' ? native.setVolumeFor(contextToken, Number(stream), Number(vol)) : -1
     });
@@ -1115,10 +1320,45 @@
       navigate: (dest, lat, lng, mapType) => safeJsonParse(native && typeof native.pipNavigateFor === 'function' ? native.pipNavigateFor(contextToken, dest || '', Number(lat || 0), Number(lng || 0), mapType || 'baidu') : '{"ok":false}', defineFrozenRecord({ ok: false })),
       stop: (mapType) => safeJsonParse(native && typeof native.pipStopFor === 'function' ? native.pipStopFor(contextToken, mapType || 'baidu') : '{"ok":false,"needOemFallback":true}', defineFrozenRecord({ ok: false, needOemFallback: true })),
       location: () => makeRpcFor(pluginId, (id) => {
-        if (!native || typeof native.pipLocationAsync !== 'function') throw new Error('当前宿主不支持实时定位接口');
-        native.pipLocationAsync(id);
+        if (!native || typeof native.pipLocationForAsync !== 'function') throw new Error('当前宿主不支持实时定位接口');
+        native.pipLocationForAsync(id, contextToken);
       }),
-      searchPoi: (kw, city) => makeRpcFor(pluginId, (id) => native.pipSearchPoiAsync(id, kw || '', city || ''))
+      searchPoi: (kw, city) => makeRpcFor(pluginId, (id) => {
+        if (!native || typeof native.pipSearchPoiForAsync !== 'function') throw new Error('当前宿主不支持 POI 检索接口');
+        native.pipSearchPoiForAsync(id, contextToken, String(kw || ''), String(city || ''));
+      })
+    });
+  }
+  function createScopedSpeech(contextToken) {
+    return defineFrozenRecord({
+      cue: (open) => native && typeof native.assistantCueFor === 'function' ? !!native.assistantCueFor(contextToken, !!open) : false,
+      conversationActive: (active) => native && typeof native.voiceConversationActiveFor === 'function' ? !!native.voiceConversationActiveFor(contextToken, !!active) : false,
+      startAsr: (tag, duck, chime) => native && typeof native.speechStartAsrFor === 'function' ? !!native.speechStartAsrFor(contextToken, String(tag || 'default'), !!duck, !!chime) : false,
+      stopAsr: (submit) => native && typeof native.speechStopAsrFor === 'function' ? !!native.speechStopAsrFor(contextToken, !!submit) : false,
+      speak: (text, speaker, releaseDuck) => native && typeof native.speechSpeakFor === 'function' ? !!native.speechSpeakFor(contextToken, String(text || ''), String(speaker || ''), releaseDuck !== false) : false,
+      stopTts: () => native && typeof native.speechStopTtsFor === 'function' ? !!native.speechStopTtsFor(contextToken) : false,
+      chime: (open) => native && typeof native.speechChimeFor === 'function' ? !!native.speechChimeFor(contextToken, !!open) : false
+    });
+  }
+  function createScopedStudio(contextToken) {
+    return defineFrozenRecord({
+      open: () => native && typeof native.openStudioFor === 'function' ? !!native.openStudioFor(contextToken) : false
+    });
+  }
+  function createScopedSettingsUi(contextToken) {
+    return defineFrozenRecord({
+      open: (detail) => scopedEmit(
+        contextToken,
+        'ui.openSettings',
+        detail && typeof detail === 'object' ? toNullProtoClone(detail) : createNullRecord()
+      ),
+      close: () => {
+        if (!contextToken || !native || typeof native.hasCapabilityFor !== 'function' || !native.hasCapabilityFor(contextToken, 'sys.control')) {
+          return false;
+        }
+        emitInternal('host.settings.close', createNullRecord());
+        return true;
+      }
     });
   }
   function reloadScopedPlugin(contextToken, callerPluginId, targetId) {
@@ -1206,6 +1446,29 @@
     const scopedKv = createScopedKv(tok);
     const scopedMusic = createScopedMusic(tok);
     const scopedPip = createScopedPip(tok, pid);
+    const scopedSpeech = createScopedSpeech(tok);
+    const scopedStudio = createScopedStudio(tok);
+    const scopedSettingsUi = createScopedSettingsUi(tok);
+    const scopedToast = (msg) => {
+      if (!tok || !pid || !Set_has(activePluginIds, pid)) return false;
+      showToast(msg);
+      return true;
+    };
+    const scopedSyncMapHole = () => syncMapHoleFor(tok);
+    const scopedApplyTheme = () => {
+      if (!tok || (native && typeof native.hasCapabilityFor === 'function' && !native.hasCapabilityFor(tok, 'sys.control'))) {
+        return false;
+      }
+      applyThemeFromConfig();
+      return true;
+    };
+    const scopedListApps = (kw) => listAppsForToken(tok, kw);
+    const scopedGetLocation = () => safeJsonParse(
+      native && typeof native.getLocationFor === 'function'
+        ? native.getLocationFor(tok)
+        : '{"ok":false,"denied":true}',
+      defineFrozenRecord({ ok: false, denied: true })
+    );
     const scopedLaunchApp = (nameOrPkg) => native && typeof native.launchAppFor === 'function' ? !!native.launchAppFor(tok, String(nameOrPkg || '')) : false;
     const scopedInvokeAiTool = createScopedInvokeAiTool(tok);
     const scopedLlmChat = (bodyObj) => makeRpcFor(pid, (reqId) => native.llmChatForAsync(reqId, tok, safeJsonStringify(bodyObj || createNullRecord())));
@@ -1228,13 +1491,14 @@
       extraProps,
       {
         on:scopedOn, setTimeout:scopedSetTimeout, setModalOpen:scopedSetModalOpen,
-        emit:scopedPluginEmit, applyTheme:applyThemeFromConfig, syncMapHole,
+        emit:scopedPluginEmit, toast:scopedToast, applyTheme:scopedApplyTheme, syncMapHole:scopedSyncMapHole,
         getCard1Rect:CarOS.getCard1Rect, getTopBarRect:CarOS.getTopBarRect, theme:scopedTheme,
         system:scopedSystem, config:scopedConfig, kv:scopedKv, byd:scopedByd, privilege:scopedPriv,
-        music:scopedMusic, pip:scopedPip, speech:CarOS.speech, llmChat:scopedLlmChat,
+        music:scopedMusic, pip:scopedPip, speech:scopedSpeech, llmChat:scopedLlmChat,
         webSearch:scopedWebSearch, httpFetch:scopedHttpFetch, shellExec:scopedShell,
-        listApps:CarOS.listApps, launchApp:scopedLaunchApp, getLocation:CarOS.getLocation,
-        plugins:scopedPlugins, studio:CarOS.studio, getAiTools:CarOS.getAiTools, invokeAiTool:scopedInvokeAiTool
+        listApps:scopedListApps, launchApp:scopedLaunchApp, getLocation:scopedGetLocation,
+        plugins:scopedPlugins, studio:scopedStudio, settingsUI:scopedSettingsUi,
+        getAiTools:CarOS.getAiTools, invokeAiTool:scopedInvokeAiTool
       }
     ];
     for (let s = 0; s < overrides.length; s++) {
@@ -1282,6 +1546,8 @@
 
   function unmountPlugin(id) {
     Set_delete(activePluginIds, id);
+    Map_delete(pluginTokenMap, id);
+    Map_delete(pluginBydReadCache, id);
     if (native && typeof native.revokePluginContext === 'function') {
       try { native.revokePluginContext(runtimeSecret, id); } catch (_) {}
     }
@@ -1342,8 +1608,8 @@
     };
   }
   // 保持原生地图画中画授权弹窗对旧版自定义设置插件的向下兼容，仅在已渲染 DOM 上追加入口。
-  function mountMapSettings(root) {
-    if (!native || !native.configureMapLink || !root) return;
+  function mountMapSettings(root, contextToken) {
+    if (!native || typeof native.configureMapLinkFor !== 'function' || !root || !contextToken) return;
     const sync = () => {
       if (root.querySelector('#b-map-link')) return;
       const toggle = root.querySelector('#f-autopip');
@@ -1359,7 +1625,7 @@
       button.id = 'b-map-link';
       button.className = 'act-btn';
       button.textContent = '连接与授权';
-      button.onclick = () => native.configureMapLink(CarOS.config.get().nav_map || 'baidu');
+      button.onclick = () => native.configureMapLinkFor(contextToken, CarOS.config.get().nav_map || 'baidu');
       row.appendChild(title);
       row.appendChild(button);
       anchor.insertAdjacentElement('afterend', row);
@@ -1391,6 +1657,8 @@
       }
       const pluginToken=String(bindRes.contextToken);
       Set_add(activePluginIds, id);
+      Map_set(pluginTokenMap, id, pluginToken);
+      refreshPluginBydReadGrant(id, pluginToken);
       const factory=new Function_Ctor('ctx',code);
       const slotParent=getSlotContainer(slotName);
       if(slotParent){
@@ -1422,22 +1690,28 @@
       const instance=factory(ctx)||createNullRecord();
       if(typeof instance.mount==='function')instance.mount(ctx);
       if (id === 'core-settings-studio') {
-        const dispose = mountMapSettings(rootEl);
+        const dispose = mountMapSettings(rootEl, pluginToken);
         if (dispose) {
           if (!Map_has(cleanups, id)) Map_set(cleanups, id, []);
           Array_push(Map_get(cleanups, id), dispose);
         }
       }
       Map_set(mountedPlugins, id, createNullRecord({manifest,instance,rootEl,styleEl,tools:registeredTools}));
-      if(native && native.reportPluginDiagnostics) native.reportPluginDiagnostics(id,'mounted',true,'');
+      if(native && typeof native.reportPluginDiagnosticsFor === 'function') {
+        native.reportPluginDiagnosticsFor(runtimeSecret, id, 'mounted', true, '');
+      }
       return defineFrozenRecord({ok:true,id});
     }catch(err){
       Set_delete(activePluginIds, id);
+      Map_delete(pluginTokenMap, id);
+      Map_delete(pluginBydReadCache, id);
       if (native && typeof native.revokePluginContext === 'function') {
         try { native.revokePluginContext(runtimeSecret, id); } catch (_) {}
       }
       console.error('[MountErr]',id,err);
-      if(native && native.reportPluginDiagnostics) native.reportPluginDiagnostics(id,'mount',false,String(err&&err.message||err));
+      if(native && typeof native.reportPluginDiagnosticsFor === 'function') {
+        native.reportPluginDiagnosticsFor(runtimeSecret, id, 'mount', false, String(err&&err.message||err));
+      }
       runPluginCleanups(id);
       const errTimers = Map_get(timers, id);
       if (errTimers) {
@@ -1535,7 +1809,7 @@
     if (CarOS.kv.get('nav.auto_pip', 'true') === 'true') {
       const openMap = (retry) => {
         if(CarOS.kv.get('nav.auto_pip','true')!=='true') return;
-        const preferred=preferredApp('nav');
+        const preferred=preferredAppFor(dashboardToken, 'nav');
         if(!preferred)return;
         const type=mapApps[preferred];
         if(type!==CarOS.config.get().nav_map)setDashboardUiConfig('nav_map',type);
@@ -1549,9 +1823,9 @@
       };
       setTimeout_fn(openMap, 3000);
     }
-    window.addEventListener('resize', syncMapHole);
-    setTimeout_fn(syncMapHole, 120);
-    setTimeout_fn(syncMapHole, 600);
+    window.addEventListener('resize', syncMapHoleInternal);
+    setTimeout_fn(syncMapHoleInternal, 120);
+    setTimeout_fn(syncMapHoleInternal, 600);
     setInterval_fn(() => emitInternal('clock.tick', defineFrozenRecord({ now: Date.now() })), 1000);
   });
 })();

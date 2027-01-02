@@ -102,8 +102,9 @@ class CarOsBridgeAndSimReceiverTest {
         assertTrue(JSONObject(bridge.setKvFor(settingsToken, "theme.slot", "9")).optBoolean("ok", false))
         assertEquals("9", bridge.getKv("theme.slot", "5"))
 
-        // 3. bydTelemetry 45+ 标准字段与胎压单位契约校验
-        val tel = JSONObject(bridge.bydTelemetry())
+        // 3. bydTelemetryFor 45+ 标准字段与胎压单位契约校验（未绑定旧版 bydTelemetry 硬拒绝）
+        assertTrue(JSONObject(bridge.bydTelemetry()).optBoolean("forgedCaller", false))
+        val tel = JSONObject(bridge.bydTelemetryFor(settingsToken))
         assertEquals(0, tel.optInt("speed", -1))
         assertEquals("P", tel.optString("gear"))
         assertEquals("2.15bar", tel.optString("tyreFL"))
@@ -125,12 +126,17 @@ class CarOsBridgeAndSimReceiverTest {
         val steeringJs = bridge.pluginRead("core-steering-keys", "plugin.js")
         assertTrue(steeringJs.contains("api.launchApp('cc.dicore.caros')"))
 
-        // 5. setMapHoleRect CSS 像素转物理像素与 setMapPassThrough(false) 防穿透锁
+        // 5. setMapHoleRectFor CSS 像素转物理像素与 setMapPassThroughFor(false) 防穿透锁（未绑定旧入口硬拒绝）
+        val dashToken = bridge.issueHostPluginContext("__dashboard__")
         bridge.setMapHoleRect(16f, 40f, 616f, 440f)
+        assertEquals(HoleRect(0, 0, 0, 0), emitter.touchController.mapHoleRectPx)
+        assertTrue(bridge.setMapHoleRectFor(dashToken, 16f, 40f, 616f, 440f))
         assertEquals(HoleRect(28, 70, 1078, 770), emitter.touchController.mapHoleRectPx)
         assertTrue(emitter.touchController.shouldPassThroughToMap(400f, 300f, isMapDisplaying = true))
 
         bridge.setMapPassThrough(false)
+        assertTrue("无句柄旧 setMapPassThrough 不得篡改穿透锁", emitter.touchController.shouldPassThroughToMap(400f, 300f, isMapDisplaying = true))
+        assertTrue(bridge.setMapPassThroughFor(dashToken, false))
         assertFalse(emitter.touchController.shouldPassThroughToMap(400f, 300f, isMapDisplaying = true))
     }
 
@@ -141,6 +147,7 @@ class CarOsBridgeAndSimReceiverTest {
         rawBridge.initialize()
         val emitter = RecordingEmitter()
         val bridge = CarOSNativeBridge(context, rawBridge, { null }, emitter)
+        val dashToken = bridge.issueHostPluginContext("__dashboard__")
 
         // 1. ADB Shell (UID 2000) 发送 cc.dicore.caros.SIM_STATE JSON 状态补丁
         val adbReceiver = SimDebugReceiver(
@@ -152,7 +159,7 @@ class CarOsBridgeAndSimReceiverTest {
         }
         adbReceiver.onReceive(context, patchIntent)
 
-        val afterPatch = JSONObject(bridge.bydTelemetry())
+        val afterPatch = JSONObject(bridge.bydTelemetryFor(dashToken))
         assertEquals(88, afterPatch.optInt("speed"))
         assertEquals("D", afterPatch.optString("gear"))
         assertEquals(92, afterPatch.optInt("soc"))
@@ -164,7 +171,7 @@ class CarOsBridgeAndSimReceiverTest {
             putExtra("value", "20")
         }
         adbReceiver.onReceive(context, legacyIntent)
-        assertEquals(20, JSONObject(bridge.bydTelemetry()).optInt("acTemp"))
+        assertEquals(20, JSONObject(bridge.bydTelemetryFor(dashToken)).optInt("acTemp"))
 
         // 3. 第三方未知 UID (如 10999) 伪造广播必须被 100% 拒绝
         val untrustedReceiver = SimDebugReceiver(
@@ -175,7 +182,7 @@ class CarOsBridgeAndSimReceiverTest {
             context,
             Intent(SimDebugReceiver.ACTION_DICORE_SIM_STATE).putExtra("state", """{"speed":299}""")
         )
-        assertEquals(88, JSONObject(bridge.bydTelemetry()).optInt("speed"))
+        assertEquals(88, JSONObject(bridge.bydTelemetryFor(dashToken)).optInt("speed"))
 
         // 4. 真车 BYD SDK 在线环境下必须自动忽略仿真广播
         val realCarReceiver = SimDebugReceiver(
@@ -186,14 +193,14 @@ class CarOsBridgeAndSimReceiverTest {
             context,
             Intent(SimDebugReceiver.ACTION_DICORE_SIM_STATE).putExtra("state", """{"speed":150}""")
         )
-        assertEquals(88, JSONObject(bridge.bydTelemetry()).optInt("speed"))
+        assertEquals(88, JSONObject(bridge.bydTelemetryFor(dashToken)).optInt("speed"))
 
         // 5. reset 重置恢复默认驻车态
         adbReceiver.onReceive(
             context,
             Intent(SimDebugReceiver.ACTION_DICORE_SIM_STATE).putExtra("reset", true)
         )
-        val afterReset = JSONObject(bridge.bydTelemetry())
+        val afterReset = JSONObject(bridge.bydTelemetryFor(dashToken))
         assertEquals(0, afterReset.optInt("speed"))
         assertEquals("P", afterReset.optString("gear"))
     }
@@ -203,16 +210,19 @@ class CarOsBridgeAndSimReceiverTest {
         val context: Context = RuntimeEnvironment.getApplication()
         val rawBridge = BydRawBridge(context)
         rawBridge.initialize()
+        PluginAssetUnpacker.ensureAllBuiltinsExtracted(context)
         val emitter = RecordingEmitter()
         val bridge = CarOSNativeBridge(context, rawBridge, { null }, emitter)
+        val settingsToken = bridge.issueHostPluginContext("core-settings-studio")
 
-        // 1. 校验 getSystemStatus() 顶层扁平字段与 core-settings-studio 1:1 对齐
+        // 1. 校验 getSystemStatusFor() 顶层扁平字段与 core-settings-studio 1:1 对齐（无句柄旧入口硬拒绝）
+        assertTrue(JSONObject(bridge.getSystemStatus()).optBoolean("forgedCaller", false))
         Settings.Secure.putString(
             context.contentResolver,
             "enabled_notification_listeners",
             "${context.packageName}/cc.dicore.caros.service.MediaNotificationService"
         )
-        val sys = JSONObject(bridge.getSystemStatus())
+        val sys = JSONObject(bridge.getSystemStatusFor(settingsToken))
         assertTrue("开启通知监听后顶层 notificationEnabled 必须为 true", sys.getBoolean("notificationEnabled"))
         assertTrue(sys.has("notificationBound"))
         assertTrue(sys.has("accessibilityEnabled"))
@@ -251,7 +261,8 @@ class CarOsBridgeAndSimReceiverTest {
         shadowPm.addResolveInfoForIntent(launchIntent, resolveInfo)
         shadowPm.setUnbadgedApplicationIcon(demoPkg, ColorDrawable(Color.parseColor("#1677FF")))
 
-        val apps = JSONArray(bridge.listApps("kugou"))
+        assertTrue(JSONObject(bridge.listApps("kugou")).optBoolean("forgedCaller", false))
+        val apps = JSONArray(bridge.listAppsFor(settingsToken, "kugou"))
         assertTrue("listApps 必须能检索到已注册启动应用", apps.length() >= 1)
         val firstApp = apps.getJSONObject(0)
         assertEquals(demoPkg, firstApp.getString("pkg"))
@@ -266,7 +277,6 @@ class CarOsBridgeAndSimReceiverTest {
         assertEquals(64, decodedBmp.height)
 
         // 3. 校验 openSystemPageFor 16 项路由（未绑定 openSystemPage 硬拒绝，持 sys.control 句柄正常放行）且 byd_home/oem_home 绝不自我回环拉起 cc.dicore.caros
-        val settingsToken = bridge.issueHostPluginContext("core-settings-studio")
         assertFalse("未绑定无句柄 openSystemPage 必须返回 false", bridge.openSystemPage("wifi"))
         val shadowApp = Shadows.shadowOf(RuntimeEnvironment.getApplication())
         for (page in listOf(

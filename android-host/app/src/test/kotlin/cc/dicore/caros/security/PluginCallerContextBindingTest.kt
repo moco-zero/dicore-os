@@ -490,4 +490,172 @@ class PluginCallerContextBindingTest {
             bridge.shutdown()
         }
     }
+
+    @Test
+    fun testP1Sec1AllSevenDomainsDeniedRevocationTokenlessSubframeGuardsAndModalEventGates() {
+        val context: Context = RuntimeEnvironment.getApplication()
+        RustCoreBridge.initKernel(useMockSource = true, filesDir = context.filesDir.absolutePath)
+        PluginAssetUnpacker.ensureAllBuiltinsExtracted(context)
+        RustCoreBridge.pluginWrite(
+            "tp-all-denied",
+            "manifest.json",
+            """{"id":"tp-all-denied","name":"七域全禁插件","version":"1.0.0","enabled":true,"permissions":[]}"""
+        )
+
+        val studioOpenCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val toastCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val passThroughEnabled = java.util.concurrent.atomic.AtomicBoolean(true)
+        val speechErrorEvents = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val rpcMap = java.util.concurrent.ConcurrentHashMap<String, JSONObject>()
+        val rpcLatches = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CountDownLatch>()
+
+        val emitter = object : HostEventEmitter {
+            override fun dispatchEventToJs(type: String, payloadJson: String) {
+                if (type == "speech.error") speechErrorEvents.add(payloadJson)
+                if (type == "rpc.result") {
+                    val obj = JSONObject(payloadJson)
+                    val rid = obj.optString("reqId", "")
+                    if (rid.isNotEmpty()) {
+                        rpcMap[rid] = obj
+                        rpcLatches[rid]?.countDown()
+                    }
+                }
+            }
+            override fun showToast(message: String) { toastCount.incrementAndGet() }
+            override fun updateMapHoleCss(leftCss: Float, topCss: Float, rightCss: Float, bottomCss: Float) {}
+            override fun updateMapPassThrough(enabled: Boolean) { passThroughEnabled.set(enabled) }
+            override fun updateImmersiveNavHidden(hidden: Boolean) {}
+            override fun performSystemNav(action: String) {}
+            override fun openStudioWindow() { studioOpenCount.incrementAndGet() }
+            override fun syncStudioTheme(themeJson: String) {}
+            override fun rebootHostApp() {}
+        }
+
+        val rawBridge = BydRawBridge(context).apply { initialize() }
+        val bridge = CarOSNativeBridge(context, rawBridge, { null }, emitter)
+        try {
+            val settingsToken = bridge.issueHostPluginContext("core-settings-studio")
+            val voiceToken = bridge.issueHostPluginContext("core-ai-voice")
+            val dashToken = bridge.issueHostPluginContext("__dashboard__")
+            val deniedToken = bridge.issueHostPluginContext("tp-all-denied")
+
+            // 将 tp-all-denied 的全部 7 大能力域（含默认只读的 byd.read 与 car.provider）显式设为 deny
+            for (dom in listOf("byd.read", "byd.write", "car.provider", "sys.control", "sys.shell", "net.access", "plugin.manage")) {
+                val res = JSONObject(bridge.setPluginPermission(settingsToken, "tp-all-denied", dom, "deny"))
+                assertTrue("设置 $dom=deny 应成功", res.optBoolean("ok", false))
+            }
+
+            // 1. byd.read = deny 闭合核验（无句柄与被吊销句柄均不可读遥测、能力诊断与 FID 索引）
+            for (raw in listOf(
+                bridge.bydTelemetry(),
+                bridge.bydCapabilities(),
+                bridge.bydSearchFids("AC", 10),
+                bridge.bydTelemetryFor(deniedToken),
+                bridge.bydCapabilitiesFor(deniedToken),
+                bridge.bydSearchFidsFor(deniedToken, "AC", 10)
+            )) {
+                val obj = JSONObject(raw)
+                assertFalse(obj.optBoolean("ok", true))
+                assertTrue(obj.optBoolean("denied", false))
+                assertEquals("byd.read", obj.optString("permission"))
+                assertFalse("byd.read 拒绝响应中严禁泄露车速或电量字段", obj.has("speed") || obj.has("soc"))
+            }
+            assertFalse(bridge.hasCapabilityFor(deniedToken, "byd.read"))
+            assertTrue(bridge.hasCapabilityFor(voiceToken, "byd.read"))
+            assertTrue(JSONObject(bridge.bydTelemetryFor(voiceToken)).has("speed"))
+
+            // 2. car.provider = deny 闭合核验（getLocation / listApps / getSystemStatus / pipLocationAsync / pipSearchPoiAsync 全量拦截）
+            for (raw in listOf(
+                bridge.getLocation(),
+                bridge.listApps(""),
+                bridge.getSystemStatus(),
+                bridge.getLocationFor(deniedToken),
+                bridge.listAppsFor(deniedToken, ""),
+                bridge.getSystemStatusFor(deniedToken)
+            )) {
+                val obj = JSONObject(raw)
+                assertFalse(obj.optBoolean("ok", true))
+                assertTrue(obj.optBoolean("denied", false))
+                assertEquals("car.provider", obj.optString("permission"))
+                assertFalse("car.provider 拒绝响应中严禁泄露 localIp 或经纬度", obj.has("localIp") || obj.has("lat"))
+            }
+            assertTrue(JSONObject(bridge.getSystemStatusFor(dashToken)).optBoolean("ok", false))
+
+            fun awaitRpc(reqId: String, trigger: () -> Unit): JSONObject {
+                val latch = java.util.concurrent.CountDownLatch(1)
+                rpcLatches[reqId] = latch
+                trigger()
+                assertTrue("等待 $reqId 超时", latch.await(3, java.util.concurrent.TimeUnit.SECONDS))
+                return rpcMap.getValue(reqId)
+            }
+            val pipLocUnbound = awaitRpc("sec1_piploc_0") { bridge.pipLocationAsync("sec1_piploc_0") }
+            assertTrue(pipLocUnbound.optBoolean("forgedCaller", false))
+            val pipLocDenied = awaitRpc("sec1_piploc_1") { bridge.pipLocationForAsync("sec1_piploc_1", deniedToken) }
+            assertTrue(pipLocDenied.optBoolean("denied", false))
+            assertEquals("car.provider", pipLocDenied.optString("permission"))
+            val pipPoiDenied = awaitRpc("sec1_pippoi_1") { bridge.pipSearchPoiForAsync("sec1_pippoi_1", deniedToken, "比亚迪", "西安") }
+            assertTrue(pipPoiDenied.optBoolean("denied", false))
+            assertEquals("car.provider", pipPoiDenied.optString("permission"))
+
+            // 3. 无句柄 @JavascriptInterface（模拟 Chromium about:blank 子帧直调）与全 deny 插件调用 UI/语音/穿透锁/诊断入口 100% 拒绝
+            bridge.openStudio()
+            assertFalse(bridge.openStudioFor(deniedToken))
+            assertEquals("无句柄或无权限插件严禁呼出 StudioWindow", 0, studioOpenCount.get())
+            assertTrue(bridge.openStudioFor(settingsToken))
+            assertEquals(1, studioOpenCount.get())
+
+            bridge.setMapPassThrough(false)
+            assertFalse(bridge.setMapPassThroughFor(deniedToken, false))
+            assertTrue("无句柄或全禁插件不得锁死地图触摸穿透", passThroughEnabled.get())
+            assertTrue(bridge.setMapPassThroughFor(dashToken, false))
+            assertFalse(passThroughEnabled.get())
+
+            bridge.speechStartAsr("core-ai-voice", false, false)
+            assertFalse(bridge.speechStartAsrFor(deniedToken, "core-ai-voice", false, false))
+            assertEquals("越权调用 speechStartAsr 严禁触发宿主广播 speech.error", 0, speechErrorEvents.size)
+            assertTrue(bridge.speechStartAsrFor(voiceToken, "core-ai-voice", false, false))
+            assertEquals(1, speechErrorEvents.size)
+
+            assertFalse(bridge.speechStopAsrFor(deniedToken, false))
+            assertFalse(bridge.speechSpeakFor(deniedToken, "hi", "", true))
+            assertFalse(bridge.speechStopTtsFor(deniedToken))
+            assertFalse(bridge.speechChimeFor(deniedToken, true))
+            assertFalse(bridge.assistantCueFor(deniedToken, true))
+            assertFalse(bridge.voiceConversationActiveFor(deniedToken, true))
+            assertFalse(bridge.updateFloatingOverlayFor(deniedToken, true, "listening", false, "", "", ""))
+            assertTrue(bridge.voiceConversationActiveFor(dashToken, false))
+            assertTrue(bridge.updateFloatingOverlayFor(dashToken, false, "idle", false, "", "", ""))
+            assertTrue(JSONObject(bridge.musicPlay("晴天", "", "search")).optBoolean("forgedCaller", false))
+            assertTrue(JSONObject(bridge.musicPlayFor(deniedToken, "晴天", "", "search")).optBoolean("denied", false))
+            assertTrue(JSONObject(bridge.oemVoice("打开空调")).optBoolean("forgedCaller", false))
+            assertTrue(JSONObject(bridge.oemVoiceFor(deniedToken, "打开空调")).optBoolean("denied", false))
+
+            bridge.toast("iframe-spam")
+            assertEquals("无句柄 toast 必须被拒绝", 0, toastCount.get())
+            assertTrue(bridge.toastFor(deniedToken, "bound-plugin-toast"))
+            assertEquals(1, toastCount.get())
+
+            assertFalse("无 runtimeSecret 的诊断上报必须被拒绝", bridge.reportPluginDiagnosticsFor("forged", "tp-all-denied", "mount", false, "fake"))
+
+            // 4. 跨组件全屏模态与导航事件（ui.allApps / ui.openSettings / ui.climate / ui.driveSummary / nav.home / nav.back / reports.updated / linkage.log）门禁
+            for (modalEv in listOf(
+                "ui.openSettings", "settings.open", "ui.allApps", "ui.climate",
+                "ui.driveSummary", "nav.home", "nav.back", "reports.updated", "linkage.log"
+            )) {
+                assertTrue(JSONObject(bridge.authorizePluginEvent("", modalEv)).optBoolean("forgedCaller", false))
+                val deniedEv = JSONObject(bridge.authorizePluginEvent(deniedToken, modalEv))
+                assertFalse("无 sys.control 插件严禁派发跨组件模态/导航事件: $modalEv", deniedEv.optBoolean("ok", true))
+                assertEquals("sys.control", deniedEv.optString("permission"))
+                assertTrue("内置插件持有 sys.control 应正常派发: $modalEv", JSONObject(bridge.authorizePluginEvent(voiceToken, modalEv)).optBoolean("ok", false))
+            }
+
+            // 5. runtime.js 静态契约增补断言：锁定 createElement/createElementNS 防 iframe 子帧、byd.read 零 JNI 遥测缓存与全量事件鉴权
+            val runtimeJs = context.assets.open("dashboard/runtime.js").bufferedReader(Charsets.UTF_8).use { it.readText() }
+            assertTrue("runtime.js 必须硬拦截 iframe/frame/object/embed 子帧元素创建", runtimeJs.contains("FORBIDDEN_EMBED_TAGS") && runtimeJs.contains("lockSubframeCreation"))
+            assertTrue("runtime.js 必须维护 pluginBydReadCache 短路未获授 byd.read 的遥测事件", runtimeJs.contains("pluginBydReadCache") && runtimeJs.contains("refreshPluginBydReadGrant"))
+            assertTrue("runtime.js scopedEmit 必须先执行 String_trim 并对全部非宿主事件调用 authorizePluginEvent", runtimeJs.contains("const evType = String_trim(String(type || ''));") && !runtimeJs.contains("if (Object_hasOwn(CONTROLLED_PLUGIN_EVENTS, evType))"))
+        } finally {
+            bridge.shutdown()
+        }
+    }
 }

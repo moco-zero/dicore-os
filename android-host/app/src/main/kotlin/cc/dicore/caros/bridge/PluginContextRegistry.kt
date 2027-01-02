@@ -50,6 +50,7 @@ class PluginContextRegistry(
             "kv.changed",
             "theme.changed",
             "plugins.changed",
+            "plugins.perm_changed",
             "plugins.ready",
             "voice.name"
         )
@@ -69,7 +70,16 @@ class PluginContextRegistry(
             "ai.overlay_sync",
             "ai.voice_state",
             "ai.state",
-            "linkage.preview"
+            "linkage.preview",
+            "ui.openSettings",
+            "settings.open",
+            "ui.allApps",
+            "ui.climate",
+            "ui.driveSummary",
+            "nav.home",
+            "nav.back",
+            "reports.updated",
+            "linkage.log"
         )
 
         /** 反查微内核插件列表，校验目标 `pluginId` 真实已安装且未被停用。 */
