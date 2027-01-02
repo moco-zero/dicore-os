@@ -1,0 +1,20 @@
+# dicore-ota：纯手动主动在线升级（OTA）清单解析、Ed25519 验签、防降级选包与驻车 P 挡安全联锁模块
+
+[package]
+name = "dicore-ota"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "DiCore 纯手动主动在线升级（OTA）模块：Ed25519 清单验签、SHA-256 恒定时间校验、双变体选包与 P 挡驻车安全门禁"
+
+[lints]
+workspace = true
+
+[dependencies]
+dicore-protocol.workspace = true
+ed25519-dalek.workspace = true
+sha2.workspace = true
+serde.workspace = true
+serde_json.workspace = true

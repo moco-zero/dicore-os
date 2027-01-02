@@ -588,6 +588,58 @@ object RustCoreBridge {
             "else echo \"ADB_TOGGLE_FAILED:\$rc\" >&2; exit \"\$rc\"; fi"
     }
 
+    // ==================== 纯手动主动在线升级（OTA）验签、选包与驻车安全门禁 ====================
+
+    /** 读取当前微内核固化的 64 位小写 hex Ed25519 升级验签公钥。 */
+    fun otaGetPubkeyHex(): String = if (isNativeLoaded) {
+        nativeOtaGetPubkeyHex()
+    } else {
+        JvmFallbackState.otaGetPubkeyHex()
+    }
+
+    /** 校验 `latest.json` 清单的 Ed25519 数字签名、防降级版本边界并智能选定目标变体安装包。 */
+    fun otaVerifyAndEvaluateManifest(
+        manifestJson: String,
+        currentVersionCode: Int,
+        currentIsBydDirect: Boolean,
+        uid2000Ready: Boolean,
+        preferStandardLauncher: Boolean
+    ): String = if (isNativeLoaded) {
+        nativeOtaVerifyAndEvaluateManifest(
+            manifestJson,
+            currentVersionCode,
+            currentIsBydDirect,
+            uid2000Ready,
+            preferStandardLauncher
+        )
+    } else {
+        JvmFallbackState.otaVerifyAndEvaluateManifest(
+            manifestJson,
+            currentVersionCode,
+            currentIsBydDirect,
+            uid2000Ready,
+            preferStandardLauncher
+        )
+    }
+
+    /** 流式校验已下载 APK 文件的 ZIP 魔数头、精确字节长度与恒定时间 SHA-256 哈希。 */
+    fun otaVerifyApkFile(
+        apkPath: String,
+        expectedSize: Long,
+        expectedSha256Hex: String
+    ): String = if (isNativeLoaded) {
+        nativeOtaVerifyApkFile(apkPath, expectedSize, expectedSha256Hex)
+    } else {
+        JvmFallbackState.otaVerifyApkFile(apkPath, expectedSize, expectedSha256Hex)
+    }
+
+    /** 校验当前车辆挡位与车速是否满足 P 挡驻车覆盖安装门禁。 */
+    fun otaEvaluateParkGate(gear: String, speedKmh: Double): String = if (isNativeLoaded) {
+        nativeOtaEvaluateParkGate(gear, speedKmh)
+    } else {
+        JvmFallbackState.otaEvaluateParkGate(gear, speedKmh)
+    }
+
     // ==================== JNI Native 外部符号声明 ====================
 
     @JvmStatic private external fun nativeInit(configJson: String): String
@@ -669,4 +721,22 @@ object RustCoreBridge {
     ): String
     @JvmStatic private external fun nativeGetOneClickAuthorizeScript(): String
     @JvmStatic private external fun nativeGetToggleWirelessAdbScript(enable: Boolean): String
+
+    @JvmStatic private external fun nativeOtaGetPubkeyHex(): String
+    @JvmStatic private external fun nativeOtaVerifyAndEvaluateManifest(
+        manifestJson: String,
+        currentVersionCode: Int,
+        currentIsBydDirect: Boolean,
+        uid2000Ready: Boolean,
+        preferStandardLauncher: Boolean
+    ): String
+    @JvmStatic private external fun nativeOtaVerifyApkFile(
+        apkPath: String,
+        expectedSize: Long,
+        expectedSha256Hex: String
+    ): String
+    @JvmStatic private external fun nativeOtaEvaluateParkGate(
+        gear: String,
+        speedKmh: Double
+    ): String
 }

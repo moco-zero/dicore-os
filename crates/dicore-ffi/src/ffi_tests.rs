@@ -21,6 +21,7 @@ use crate::jni_bus::{
     execute_byd_action_in_runtime,
 };
 use crate::jni_config::build_studio_credentials_json;
+use crate::jni_ota::{evaluate_park_gate_json, verify_and_evaluate_manifest_json};
 use crate::jni_plugin_manage::{
     plugin_create_for_in_runtime, plugin_delete_for_in_runtime,
     plugin_reset_builtin_for_in_runtime, plugin_rollback_for_in_runtime,
@@ -973,4 +974,89 @@ fn test_l2_real_car_control_access_capabilities_and_env_altitude_heading() {
     assert_eq!(third_parsed.get("tripSource"), Some(&json!("原车里程")));
 
     let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_l2_ffi_ota_manifest_verify_variant_select_and_park_gate_contract() {
+    use ed25519_dalek::{Signer, SigningKey};
+
+    let sk = SigningKey::from_bytes(&[0x55; 32]);
+    let pubkey_hex: String = sk
+        .verifying_key()
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+
+    let mut manifest = dicore_ota::OtaManifest {
+        schema_version: 1,
+        version_code: 209,
+        version_name: "0.2.9-sim".to_string(),
+        min_compatible_code: 200,
+        published_at: "2027-01-02T23:00:00+08:00".to_string(),
+        changelog: vec![
+            "新增设置页左侧栏「关于」页面与纯手动主动在线升级闭环".to_string(),
+            "新增 Rust dicore-ota 独立模块".to_string(),
+        ],
+        packages: dicore_ota::OtaPackageSet {
+            byd_direct: dicore_ota::OtaPackageAsset {
+                file_name: "cc.dicore.caros-v0.2.9-sim-byd-direct.apk".to_string(),
+                size: 6_890_000,
+                sha256: "1".repeat(64),
+                urls: vec![
+                    "https://127.0.0.1:18443/apks/cc.dicore.caros-v0.2.9-sim-byd-direct.apk"
+                        .to_string(),
+                ],
+            },
+            standard_launcher: dicore_ota::OtaPackageAsset {
+                file_name: "cc.dicore.caros-v0.2.9-sim-standard-launcher.apk".to_string(),
+                size: 6_890_100,
+                sha256: "2".repeat(64),
+                urls: vec![
+                    "https://127.0.0.1:18443/apks/cc.dicore.caros-v0.2.9-sim-standard-launcher.apk"
+                        .to_string(),
+                ],
+            },
+        },
+        signature_ed25519: "0".repeat(128),
+    };
+    let sig = sk.sign(manifest.canonical_signing_payload().as_bytes());
+    manifest.signature_ed25519 = sig.to_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    let raw_json = serde_json::to_string(&manifest).expect("序列化 OTA 清单应成功");
+
+    // 1. 普通无特权模式 (!uid2000_ready)：即使 prefer_standard_launcher=true 也强制锁定 bydDirect
+    let eval_app =
+        verify_and_evaluate_manifest_json(&raw_json, 208, true, false, true, Some(&pubkey_hex))
+            .expect("无特权模式验签评估应通过");
+    assert_eq!(eval_app.get("ok"), Some(&json!(true)));
+    assert_eq!(eval_app.get("hasUpdate"), Some(&json!(true)));
+    assert_eq!(eval_app.get("selectedVariant"), Some(&json!("bydDirect")));
+    assert_eq!(
+        eval_app.get("canSwitchToStandardLauncher"),
+        Some(&json!(false))
+    );
+
+    // 2. UID 2000 就绪且勾选切换标准桌面：返回 standardLauncher
+    let eval_priv =
+        verify_and_evaluate_manifest_json(&raw_json, 208, true, true, true, Some(&pubkey_hex))
+            .expect("UID 2000 特权模式验签评估应通过");
+    assert_eq!(
+        eval_priv.get("selectedVariant"),
+        Some(&json!("standardLauncher"))
+    );
+    assert_eq!(
+        eval_priv.get("canSwitchToStandardLauncher"),
+        Some(&json!(true))
+    );
+
+    // 3. 驻车 P 挡门禁 JSON 契约：D 挡阻断 -> P 挡放行
+    let d_gate = evaluate_park_gate_json("D", 18.5);
+    assert_eq!(d_gate.get("allowed"), Some(&json!(false)));
+    assert_eq!(d_gate.get("state"), Some(&json!("WaitingParkGear")));
+    assert_eq!(d_gate.get("phase"), Some(&json!("waiting_park_gear")));
+
+    let p_gate = evaluate_park_gate_json("P", 0.0);
+    assert_eq!(p_gate.get("allowed"), Some(&json!(true)));
+    assert_eq!(p_gate.get("state"), Some(&json!("ReadyToInstall")));
+    assert_eq!(p_gate.get("phase"), Some(&json!("ready_to_install")));
 }

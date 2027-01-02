@@ -24,6 +24,10 @@ dicore-config.workspace = true
 dicore-adb.workspace = true
 dicore-auto.workspace = true
 dicore-plugin.workspace = true
+dicore-ota.workspace = true
 jni.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+ed25519-dalek.workspace = true

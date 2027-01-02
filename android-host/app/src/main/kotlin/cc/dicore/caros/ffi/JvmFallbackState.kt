@@ -168,6 +168,7 @@ internal object JvmFallbackState {
         sessionBaseTotalKm = null
         lastPushedSemanticSig = null
         lastPushedPeripheralSig = ""
+        JvmOtaFallback.resetForTest()
     }
 
     private fun buildDefaultChannelStatus(realCar: Boolean): JSONObject {
@@ -1447,4 +1448,29 @@ internal object JvmFallbackState {
         flushStorage()
         return JSONObject().put("ok", true).put("importedCount", imported).toString()
     }
+
+    fun otaGetPubkeyHex(): String = JvmOtaFallback.activePubkeyHex()
+
+    fun otaVerifyAndEvaluateManifest(
+        manifestJson: String,
+        currentVersionCode: Int,
+        currentIsBydDirect: Boolean,
+        uid2000Ready: Boolean,
+        preferStandardLauncher: Boolean
+    ): String = JvmOtaFallback.verifyAndEvaluateManifest(
+        manifestJson = manifestJson,
+        currentVersionCode = currentVersionCode,
+        currentIsBydDirect = currentIsBydDirect,
+        uid2000Ready = uid2000Ready,
+        preferStandardLauncher = preferStandardLauncher
+    )
+
+    fun otaVerifyApkFile(
+        apkPath: String,
+        expectedSize: Long,
+        expectedSha256Hex: String
+    ): String = JvmOtaFallback.verifyApkFile(apkPath, expectedSize, expectedSha256Hex)
+
+    fun otaEvaluateParkGate(gear: String, speedKmh: Double): String =
+        JvmOtaFallback.evaluateParkGate(gear, speedKmh)
 }

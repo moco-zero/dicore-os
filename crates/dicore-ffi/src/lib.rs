@@ -10,6 +10,7 @@ pub mod jni_adb;
 pub mod jni_api;
 pub mod jni_bus;
 pub mod jni_config;
+pub mod jni_ota;
 pub mod jni_plugin;
 pub mod jni_plugin_manage;
 pub mod runtime;

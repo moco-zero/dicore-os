@@ -12,6 +12,7 @@ members = [
     "crates/dicore-adb",
     "crates/dicore-auto",
     "crates/dicore-plugin",
+    "crates/dicore-ota",
     "crates/dicore-ffi",
 ]
 
@@ -30,12 +31,15 @@ dicore-config = { path = "crates/dicore-config" }
 dicore-adb = { path = "crates/dicore-adb" }
 dicore-auto = { path = "crates/dicore-auto" }
 dicore-plugin = { path = "crates/dicore-plugin" }
+dicore-ota = { path = "crates/dicore-ota" }
 
 # 第三方基础依赖（保持极简零膨胀，严格控制最终 .so 体积）
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "1.0"
 jni = "0.21"
+ed25519-dalek = { version = "2.1", default-features = false, features = ["fast"] }
+sha2 = { version = "0.10", default-features = false }
 
 [workspace.lints.clippy]
 # 严禁在业务代码中使用 unwrap()，从编译期根除运行时野蛮 Panic
