@@ -233,9 +233,26 @@ class LanCompanionServer(
     private var lastActivityAtMs: Long = 0L
     private var watchdogScheduler: ScheduledExecutorService? = null
     private var watchdogFuture: ScheduledFuture<*>? = null
+    private var lastUploadedApkFile: File? = null
+    private var pendingInstallAfterPermApk: File? = null
+    private var deferredPromptApk: File? = null
 
     /** 可注入单调时钟（供 L3 单元测试精确验证 10 分钟空闲超时自动关闭）。 */
     internal var clockMsProvider: () -> Long = { SystemClock.uptimeMillis() }
+
+    /** 可注入宿主前台交互态探针（供 L3 单元测试覆盖后台上传挂起与回前台补弹确认双分支）。 */
+    internal var hostResumedChecker: () -> Boolean = { MainActivity.isCurrentlyResumed() }
+
+    /** 累计在车机端真实弹出 APK 安装确认对话框的次数（仅供 L3 单元测试断言）。 */
+    @Volatile
+    internal var shownInstallDialogCountForTest: Int = 0
+        private set
+
+    internal fun hasPendingInstallAfterPermForTest(): Boolean =
+        synchronized(lock) { pendingInstallAfterPermApk != null }
+
+    internal fun hasDeferredPromptApkForTest(): Boolean =
+        synchronized(lock) { deferredPromptApk != null }
 
     /** 可注入「允许安装未知应用」权限探针（供 L3 单元测试覆盖 Android 8.0+ 未授权引导与已授权 `content://` 安装双分支）。 */
     internal var canRequestPackageInstallsChecker: (Context) -> Boolean = { ctx ->
@@ -348,6 +365,9 @@ class LanCompanionServer(
             sessionToken = ""
             boundHost = ""
             boundPort = 0
+            lastUploadedApkFile = null
+            pendingInstallAfterPermApk = null
+            deferredPromptApk = null
         }
         runCatching { sockToClose?.close() }
         runCatching { schedToStop?.shutdownNow() }
@@ -491,6 +511,10 @@ class LanCompanionServer(
                         }.orEmpty()
                         val apkRes = streamApkUploadToDisk(rawIn, contentLength, rawName)
                         writeJsonResponse(rawOut, if (apkRes.optBoolean("ok")) 200 else 400, "OK", apkRes)
+                    }
+                    method == "POST" && subRoute == "/api/retrigger-apk" -> {
+                        val retriggerRes = retriggerLastUploadedApkPrompt()
+                        writeJsonResponse(rawOut, if (retriggerRes.optBoolean("ok")) 200 else 400, "OK", retriggerRes)
                     }
                     else -> {
                         writeJsonResponse(rawOut, 404, "Not Found", JSONObject().put("ok", false).put("error", "未知端点"))
@@ -690,17 +714,97 @@ class LanCompanionServer(
         }
     }
 
+    private fun retriggerLastUploadedApkPrompt(): JSONObject {
+        val lastApk = synchronized(lock) { lastUploadedApkFile }
+        if (lastApk == null || !lastApk.isFile) {
+            return JSONObject()
+                .put("ok", false)
+                .put("error", "当前快传会话暂无已上传的 APK 安装包，请先选择 .apk 上传")
+        }
+        val resumedNow = hostResumedChecker()
+        promptUserInstallApkOnCarScreen(lastApk)
+        return JSONObject()
+            .put("ok", true)
+            .put("fileName", lastApk.name)
+            .put("deferred", !resumedNow)
+            .put(
+                "message",
+                if (resumedNow) {
+                    "已在车机端重新弹出 ${lastApk.name} 安装确认框"
+                } else {
+                    "迪核当前在后台，已挂起 ${lastApk.name} 安装确认框，切回迪核桌面即自动弹出"
+                }
+            )
+    }
+
+    /**
+     * 当宿主 [MainActivity.onResume] 回到前台时调用：
+     * 1. 若用户刚从系统「允许安装未知应用」设置页授权返回，免重传 200MB 大包自动续调系统安装器；
+     * 2. 若大体积 APK 在后台（如车主切去听汽水音乐期间）完成传输，回桌面立即补弹安装确认对话框。
+     */
+    fun onHostResumed(activityContext: Context? = MainActivity.getActiveActivity()): Boolean {
+        val pendingPermApk = synchronized(lock) { pendingInstallAfterPermApk }
+        if (pendingPermApk != null) {
+            if (!pendingPermApk.isFile) {
+                synchronized(lock) { pendingInstallAfterPermApk = null }
+            } else {
+                val targetCtx = activityContext ?: context
+                if (canRequestPackageInstallsChecker(targetCtx)) {
+                    synchronized(lock) {
+                        pendingInstallAfterPermApk = null
+                        deferredPromptApk = null
+                    }
+                    return launchSystemPackageInstaller(targetCtx, pendingPermApk)
+                }
+            }
+        }
+        val deferredApk = synchronized(lock) {
+            val cur = deferredPromptApk
+            deferredPromptApk = null
+            cur
+        }
+        if (deferredApk != null && deferredApk.isFile) {
+            presentApkInstallConfirmDialogOnMainThread(deferredApk)
+            return true
+        }
+        return false
+    }
+
     private fun promptUserInstallApkOnCarScreen(apkFile: File) {
+        synchronized(lock) {
+            lastUploadedApkFile = apkFile
+        }
         val testHook = apkConfirmHookForTest
         if (testHook != null) {
             testHook.invoke(apkFile)
             return
         }
         val mbStr = String.format(Locale.US, "%.1f", apkFile.length() / 1_048_576.0)
+        if (!hostResumedChecker()) {
+            // 宿主当前退在后台（如车主点了「后台保持」切去汽水音乐），挂起弹窗待回 onResume 补弹，防止 Stopped Activity 丢弹窗
+            synchronized(lock) {
+                deferredPromptApk = apkFile
+            }
+            emitter.showToast("📱 ${apkFile.name} ($mbStr MB) 已在后台传输完成，返回迪核桌面即弹出安装确认")
+            return
+        }
+        synchronized(lock) {
+            deferredPromptApk = null
+        }
         emitter.showToast("📱 已收到手机传来的 ${apkFile.name} ($mbStr MB)")
+        presentApkInstallConfirmDialogOnMainThread(apkFile)
+    }
+
+    private fun presentApkInstallConfirmDialogOnMainThread(apkFile: File) {
+        val mbStr = String.format(Locale.US, "%.1f", apkFile.length() / 1_048_576.0)
         mainHandler.post {
             val act = MainActivity.getActiveActivity()
-            if (act == null || act.isFinishing) return@post
+            if (act == null || act.isFinishing) {
+                synchronized(lock) {
+                    deferredPromptApk = apkFile
+                }
+                return@post
+            }
             runCatching {
                 AlertDialog.Builder(act)
                     .setTitle("收到手机传来的安装包")
@@ -711,19 +815,23 @@ class LanCompanionServer(
                         launchSystemPackageInstaller(act, apkFile)
                     }
                     .show()
+                shownInstallDialogCountForTest++
             }
         }
     }
 
     /**
      * 安全调起车机系统安装器（适配 Android 10 / `targetSdk=30`）：
-     * 1. Android 8.0+ 先校验 `packageManager.canRequestPackageInstalls()`，未授权时 Toast 指引并跳转 `ACTION_MANAGE_UNKNOWN_APP_SOURCES`；
+     * 1. Android 8.0+ 先校验 `packageManager.canRequestPackageInstalls()`，未授权时记录 [pendingInstallAfterPermApk]、Toast 指引并跳转 `ACTION_MANAGE_UNKNOWN_APP_SOURCES`（授权返回 `onHostResumed` 自动续装）；
      * 2. 已授权时通过 [ApkInstallFileProvider.buildUriForApkFile] 构造 `content://<pkg>.fileprovider/apk/<fileName>`
      *    配合 `FLAG_GRANT_READ_URI_PERMISSION | FLAG_ACTIVITY_NEW_TASK`，彻底根治 `FileUriExposedException`。
      */
     internal fun launchSystemPackageInstaller(activityContext: Context, apkFile: File): Boolean {
         if (!canRequestPackageInstallsChecker(activityContext)) {
-            emitter.showToast("请先开启「允许安装未知应用」权限后再点击安装（已保存至：${apkFile.absolutePath}）")
+            synchronized(lock) {
+                pendingInstallAfterPermApk = apkFile
+            }
+            emitter.showToast("请先开启「允许安装未知应用」权限，授权返回迪核后将自动继续安装")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 runCatching {
                     val permIntent = Intent(
@@ -734,6 +842,11 @@ class LanCompanionServer(
                 }
             }
             return false
+        }
+        synchronized(lock) {
+            if (pendingInstallAfterPermApk == apkFile) {
+                pendingInstallAfterPermApk = null
+            }
         }
         return runCatching {
             val contentUri = ApkInstallFileProvider.buildUriForApkFile(context, apkFile)

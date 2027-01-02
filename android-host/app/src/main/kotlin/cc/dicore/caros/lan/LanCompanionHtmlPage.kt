@@ -75,6 +75,9 @@ internal object LanCompanionHtmlPage {
       <button type="button" class="sec" id="btnZip">上传 .zip 插件包</button>
       <button type="button" id="btnApk">上传 .apk 安装包</button>
     </div>
+    <div class="row" id="rowRetriggerApk" style="display:none">
+      <button type="button" class="sec" id="btnRetriggerApk">📲 在车机端重新唤起安装弹窗</button>
+    </div>
     <input id="fileZip" type="file" accept=".zip,application/zip" style="display:none" />
     <input id="fileApk" type="file" accept=".apk,application/vnd.android.package-archive" style="display:none" />
     <div class="status" id="stUpload"></div>
@@ -140,6 +143,9 @@ internal object LanCompanionHtmlPage {
           body: f
         });
         const j = await r.json();
+        if (j.ok && apiPath === '/api/upload-apk') {
+          document.getElementById('rowRetriggerApk').style.display = 'flex';
+        }
         show('stUpload', j.ok ? ('✅ ' + (j.message || '上传成功')) : ('❌ ' + (j.error || '上传失败')), !j.ok);
       } catch (e) { show('stUpload', '❌ 传输中断：' + e.message, true); }
       inp.value = '';
@@ -147,6 +153,14 @@ internal object LanCompanionHtmlPage {
   }
   bindBinaryUpload('btnZip', 'fileZip', '/api/upload-plugin', 4);
   bindBinaryUpload('btnApk', 'fileApk', '/api/upload-apk', 250);
+  document.getElementById('btnRetriggerApk').onclick = async function() {
+    show('stUpload', '正在通知车机重新弹出安装确认…', false);
+    try {
+      const r = await fetch(base + '/api/retrigger-apk', { method: 'POST' });
+      const j = await r.json();
+      show('stUpload', j.ok ? ('✅ ' + (j.message || '已通知车机')) : ('❌ ' + (j.error || '重唤失败')), !j.ok);
+    } catch (e) { show('stUpload', '❌ 网络异常：' + e.message, true); }
+  };
 })();
 </script>
 </body>

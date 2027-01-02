@@ -559,6 +559,9 @@ class MainActivity : Activity(), HostEventEmitter {
         }
         applyImmersiveSystemUi()
         reconcileDeferredBackgroundJsEventsOnResume()
+        if (::carOsBridge.isInitialized) {
+            carOsBridge.lanCompanionServer.onHostResumed(this)
+        }
         if (pendingNavHomeOnResume) {
             pendingNavHomeOnResume = false
             if (studioWindow.isVisibleWindow()) studioWindow.hideStudio()

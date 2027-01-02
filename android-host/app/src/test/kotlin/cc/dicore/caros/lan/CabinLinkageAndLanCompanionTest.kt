@@ -457,6 +457,107 @@ class CabinLinkageAndLanCompanionTest {
         )
     }
 
+    @Test
+    fun testP1Lan2AutoResumeInstallAfterUnknownSourceGrantBackgroundDeferredDialogAndPhoneRetrigger() {
+        val app = RuntimeEnvironment.getApplication()
+        val context: Context = app
+        val shadowApp = Shadows.shadowOf(app)
+        while (shadowApp.nextStartedActivity != null) { /* 清空历史启动队列 */ }
+        val emitter = CapturingEmitter()
+
+        Robolectric.setupContentProvider(ApkInstallFileProvider::class.java, ApkInstallFileProvider.authorityFor(context))
+        val actController = Robolectric.buildActivity(cc.dicore.caros.MainActivity::class.java).create().start().resume()
+        val activity = actController.get()
+        val server = LanCompanionServer(
+            context = context,
+            emitter = emitter,
+            bindHostOverrideForTest = "127.0.0.1"
+        )
+
+        try {
+            val started = server.startSession()
+            assertTrue(started.optBoolean("ok"))
+            val sessionUrl = started.getString("url")
+
+            // 校验 H5 页已包含「在车机端重新唤起安装弹窗」按钮
+            val h5Conn = (URL(sessionUrl).openConnection() as HttpURLConnection)
+            val h5Html = h5Conn.inputStream.bufferedReader(Charsets.UTF_8).readText()
+            h5Conn.disconnect()
+            assertTrue(h5Html.contains("btnRetriggerApk"))
+            assertTrue(h5Html.contains("在车机端重新唤起安装弹窗"))
+
+            // 未上传任何 APK 前调用 /api/retrigger-apk 应返回 400
+            val (emptyRetriggerCode, _) = httpPostBytes("$sessionUrl/api/retrigger-apk", "application/json", ByteArray(0))
+            assertEquals(400, emptyRetriggerCode)
+
+            // 1. 后台收包补弹窗闭环：模拟车主点击「后台保持」切去汽水音乐 (onPause -> onStop) 期间 200MB 高德共存版上传完成
+            actController.pause().stop()
+            assertFalse(cc.dicore.caros.MainActivity.isCurrentlyResumed())
+
+            val fakeApkBytes = ByteArrayOutputStream().apply {
+                ZipOutputStream(this).use { zos ->
+                    zos.putNextEntry(ZipEntry("AndroidManifest.xml"))
+                    zos.write("fake-coexist-amap-apk".toByteArray(Charsets.UTF_8))
+                    zos.closeEntry()
+                }
+            }.toByteArray()
+
+            val (bgUploadCode, bgUploadResp) = httpPostBytes(
+                "$sessionUrl/api/upload-apk",
+                "application/octet-stream",
+                fakeApkBytes,
+                mapOf("X-File-Name" to "amap_coexist_bg.apk")
+            )
+            assertEquals(200, bgUploadCode)
+            assertTrue(JSONObject(bgUploadResp).optBoolean("ok"))
+            Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+
+            assertEquals("后台 Stopped 状态严禁盲弹易丢失的 AlertDialog", 0, server.shownInstallDialogCountForTest)
+            assertTrue("后台收包必须记入 deferredPromptApk 挂起队列", server.hasDeferredPromptApkForTest())
+
+            // 车主切回迪核桌面 (onStart -> onResume) -> onHostResumed 自动补弹安装确认对话框！
+            actController.start().resume()
+            assertTrue(server.onHostResumed(activity))
+            Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            assertEquals("回到前台后必须立即自动补弹安装确认对话框", 1, server.shownInstallDialogCountForTest)
+            assertFalse(server.hasDeferredPromptApkForTest())
+
+            // 2. 手机端点击「在车机端重新唤起安装弹窗」(/api/retrigger-apk) -> 车机立即再次弹出确认对话框
+            val (retriggerCode, retriggerBody) = httpPostBytes("$sessionUrl/api/retrigger-apk", "application/json", ByteArray(0))
+            assertEquals(200, retriggerCode)
+            assertTrue(JSONObject(retriggerBody).optBoolean("ok"))
+            assertFalse(JSONObject(retriggerBody).optBoolean("deferred"))
+            Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            assertEquals(2, server.shownInstallDialogCountForTest)
+
+            // 3. 首次未授予未知来源安装权限跳设置页 -> 授权返回 onHostResumed 免重传一步续调 content:// 系统安装器
+            val uploadedApk = File(ApkInstallFileProvider.resolvePreferredApkDownloadDir(context), "amap_coexist_bg.apk")
+            assertTrue(uploadedApk.isFile)
+            while (shadowApp.nextStartedActivity != null) { /* 清空历史启动队列 */ }
+
+            var allowUnknownInstalls = false
+            server.canRequestPackageInstallsChecker = { allowUnknownInstalls }
+            assertFalse(server.launchSystemPackageInstaller(activity, uploadedApk))
+            assertTrue("跳转未知来源授权页前必须记录 pendingInstallAfterPermApk", server.hasPendingInstallAfterPermForTest())
+            val settingsIntent = shadowApp.nextStartedActivity
+            assertNotNull(settingsIntent)
+            assertEquals(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, settingsIntent.action)
+
+            // 模拟用户在系统设置中开启开关后返回迪核桌面触发 onHostResumed
+            allowUnknownInstalls = true
+            assertTrue("未知来源授权返回迪核后必须自动续调系统安装器", server.onHostResumed(activity))
+            assertFalse("自动续装后必须清空 pendingInstallAfterPermApk", server.hasPendingInstallAfterPermForTest())
+            val autoResumedInstallIntent = shadowApp.nextStartedActivity
+            assertNotNull(autoResumedInstallIntent)
+            assertEquals(Intent.ACTION_VIEW, autoResumedInstallIntent.action)
+            assertEquals(ApkInstallFileProvider.buildUriForApkFile(context, uploadedApk), autoResumedInstallIntent.data)
+            assertTrue((autoResumedInstallIntent.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION) != 0)
+        } finally {
+            server.stopSession()
+            actController.pause().stop().destroy()
+        }
+    }
+
     private fun buildValidPluginZipBytes(pluginId: String): ByteArray {
         val baos = ByteArrayOutputStream()
         ZipOutputStream(baos).use { zos ->
