@@ -7,6 +7,9 @@
   const Object_freeze = Object.freeze;
   const Object_defineProperty = Object.defineProperty;
   const Object_defineProperties = Object.defineProperties;
+  const Object_getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+  const Object_getPrototypeOf = Object.getPrototypeOf;
+  const Number_isFinite = Number.isFinite;
   const Function_Ctor = Function;
   const Function_call = Function.prototype.call;
   const Function_apply = Function_call.bind(Function.prototype.apply);
@@ -25,6 +28,7 @@
   const Set_delete = Function_call.bind(Set.prototype.delete);
   const Set_forEach = Function_call.bind(Set.prototype.forEach);
   const Promise_Ctor = Promise;
+  const Promise_prototype = Promise.prototype;
   const Promise_resolve = Promise.resolve.bind(Promise);
   const Promise_then = Function_call.bind(Promise.prototype.then);
   const Array_from = Array.from;
@@ -89,16 +93,131 @@
     return !!(res && typeof res === 'object' && Object_hasOwn(res, 'ok') && res.ok === true);
   }
 
+  // 纯自有数据属性递归 JSON 序列化器：仅对原始 string 调用 JSON_stringify，100% 零触发 Object.prototype.toJSON / Array.prototype.toJSON。
+  function serializeJsonNode(val, seen, inArray) {
+    if (val === null) return 'null';
+    const t = typeof val;
+    if (t === 'string') return JSON_stringify(val);
+    if (t === 'boolean') return val ? 'true' : 'false';
+    if (t === 'number') return Number_isFinite(val) ? String(val) : 'null';
+    if (t === 'undefined' || t === 'function' || t === 'symbol') {
+      return inArray ? 'null' : undefined;
+    }
+    if (t === 'bigint') {
+      throw new TypeError('Do not know how to serialize a BigInt');
+    }
+    if (t !== 'object') return inArray ? 'null' : undefined;
+    if (Set_has(seen, val)) {
+      throw new TypeError('Converting circular structure to JSON');
+    }
+    Set_add(seen, val);
+    try {
+      if (Array_isArray(val)) {
+        const len = val.length >>> 0;
+        const items = [];
+        for (let i = 0; i < len; i++) {
+          let elem;
+          const desc = Object_getOwnPropertyDescriptor(val, i);
+          if (desc) {
+            if (Object_hasOwn(desc, 'value')) elem = desc.value;
+            else if (Object_hasOwn(desc, 'get') && typeof desc.get === 'function') elem = Function_call.call(desc.get, val);
+          }
+          const encoded = serializeJsonNode(elem, seen, true);
+          Array_push(items, encoded === undefined ? 'null' : encoded);
+        }
+        return '[' + Array_join(items, ',') + ']';
+      }
+      const keys = Object_keys(val);
+      const pairs = [];
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        const desc = Object_getOwnPropertyDescriptor(val, k);
+        if (!desc || !desc.enumerable) continue;
+        let propVal;
+        if (Object_hasOwn(desc, 'value')) propVal = desc.value;
+        else if (Object_hasOwn(desc, 'get') && typeof desc.get === 'function') propVal = Function_call.call(desc.get, val);
+        const encoded = serializeJsonNode(propVal, seen, false);
+        if (encoded !== undefined) {
+          Array_push(pairs, JSON_stringify(String(k)) + ':' + encoded);
+        }
+      }
+      return '{' + Array_join(pairs, ',') + '}';
+    } finally {
+      Set_delete(seen, val);
+    }
+  }
+
+  function safeJsonStringify(val) {
+    const res = serializeJsonNode(val, new Set_Ctor(), false);
+    return res === undefined ? 'null' : res;
+  }
+
+  // 将事件与异步 RPC 返回树递归克隆为无原型可写对象，并在数组实例上遮蔽不可枚举 then=undefined，彻底阻断 Object.prototype.then / Array.prototype.then 异步劫持。
+  function toNullProtoClone(val, seenSet) {
+    if (val === null || val === undefined || typeof val !== 'object') return val;
+    const seen = seenSet || new Set_Ctor();
+    if (Set_has(seen, val)) return createNullRecord();
+    Set_add(seen, val);
+    try {
+      if (Array_isArray(val)) {
+        const len = val.length >>> 0;
+        const arr = [];
+        for (let i = 0; i < len; i++) {
+          let elem;
+          const desc = Object_getOwnPropertyDescriptor(val, i);
+          if (desc) {
+            if (Object_hasOwn(desc, 'value')) elem = desc.value;
+            else if (Object_hasOwn(desc, 'get') && typeof desc.get === 'function') elem = Function_call.call(desc.get, val);
+          }
+          defineOwnDataProp(arr, i, toNullProtoClone(elem, seen), true, true, true);
+        }
+        defineOwnDataProp(arr, 'then', undefined, false, true, true);
+        return arr;
+      }
+      const out = Object_create(null);
+      const keys = Object_keys(val);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        const desc = Object_getOwnPropertyDescriptor(val, k);
+        if (!desc || !desc.enumerable) continue;
+        let propVal;
+        if (Object_hasOwn(desc, 'value')) propVal = desc.value;
+        else if (Object_hasOwn(desc, 'get') && typeof desc.get === 'function') propVal = Function_call.call(desc.get, val);
+        defineOwnDataProp(out, k, toNullProtoClone(propVal, seen), true, true, true);
+      }
+      return out;
+    } finally {
+      Set_delete(seen, val);
+    }
+  }
+
   function deepFreezeNullProto(val) {
     if (val === null || val === undefined || typeof val !== 'object') return val;
     if (Array_isArray(val)) {
-      return Object_freeze(Array_map(val, (item) => deepFreezeNullProto(item)));
+      const len = val.length >>> 0;
+      const arr = [];
+      for (let i = 0; i < len; i++) {
+        let elem;
+        const desc = Object_getOwnPropertyDescriptor(val, i);
+        if (desc) {
+          if (Object_hasOwn(desc, 'value')) elem = desc.value;
+          else if (Object_hasOwn(desc, 'get') && typeof desc.get === 'function') elem = Function_call.call(desc.get, val);
+        }
+        defineOwnDataProp(arr, i, deepFreezeNullProto(elem), true, false, false);
+      }
+      defineOwnDataProp(arr, 'then', undefined, false, false, false);
+      return Object_freeze(arr);
     }
     const out = Object_create(null);
     const keys = Object_keys(val);
     for (let i = 0; i < keys.length; i++) {
       const k = keys[i];
-      defineOwnDataProp(out, k, deepFreezeNullProto(val[k]), true, false, false);
+      const desc = Object_getOwnPropertyDescriptor(val, k);
+      if (!desc || !desc.enumerable) continue;
+      let propVal;
+      if (Object_hasOwn(desc, 'value')) propVal = desc.value;
+      else if (Object_hasOwn(desc, 'get') && typeof desc.get === 'function') propVal = Function_call.call(desc.get, val);
+      defineOwnDataProp(out, k, deepFreezeNullProto(propVal), true, false, false);
     }
     return Object_freeze(out);
   }
@@ -134,13 +253,13 @@
   ]);
 
   function safeJsonParse(str, fallback) {
-    try { return JSON_parse(str); } catch (_) { return fallback; }
+    try { return toNullProtoClone(JSON_parse(str)); } catch (_) { return fallback; }
   }
 
   function cloneFrozenMetadata(raw) {
     if (raw === null || raw === undefined) return defineFrozenRecord();
     try {
-      const cloned = JSON_parse(JSON_stringify(raw));
+      const cloned = JSON_parse(safeJsonStringify(raw));
       return cloned && typeof cloned === 'object' ? deepFreezeNullProto(cloned) : cloned;
     } catch (_) {
       return defineFrozenRecord();
@@ -208,8 +327,12 @@
   }
 
   Object_defineProperty(window, '__carosEvent', defineFrozenRecord({
-    value: function (type, payload) {
-      if (type === 'rpc.result' && payload && Object_hasOwn(payload, 'reqId') && payload.reqId && Map_has(pendingRpc, payload.reqId)) {
+    value: function (type, rawPayload) {
+      const parsed = typeof rawPayload === 'string'
+        ? safeJsonParse(rawPayload, createNullRecord())
+        : toNullProtoClone(rawPayload);
+      const payload = (parsed && typeof parsed === 'object') ? parsed : createNullRecord();
+      if (type === 'rpc.result' && Object_hasOwn(payload, 'reqId') && payload.reqId && Map_has(pendingRpc, payload.reqId)) {
         const fn = Map_get(pendingRpc, payload.reqId);
         Map_delete(pendingRpc, payload.reqId);
         const owner = Map_get(rpcOwners, payload.reqId);
@@ -218,7 +341,7 @@
         fn(payload);
         return;
       }
-      emit(type, payload || createNullRecord());
+      emit(type, payload);
     },
     writable: false,
     configurable: false,
@@ -366,7 +489,7 @@
     });
     emit('theme.changed', themePayload);
     try {
-      if (native && typeof native.setStudioTheme === 'function') native.setStudioTheme(JSON_stringify(themePayload));
+      if (native && typeof native.setStudioTheme === 'function') native.setStudioTheme(safeJsonStringify(themePayload));
     } catch (_) {}
   }
 
@@ -589,7 +712,7 @@
     plugins: defineFrozenRecord({
       list: () => safeJsonParse(native ? native.pluginsList() : '[]', []),
       readFile: (id, file) => native ? native.pluginRead(id, file || 'plugin.js') : '',
-      readFileAsync: (id, file) => new Promise_Ctor((resolve,reject)=> { const reqId='file_'+(++rpcSeq); const timer=setTimeout_fn(()=>{ Map_delete(pendingRpc, reqId); reject(new Error('读取超时')); },65000); Map_set(pendingRpc, reqId, (res)=>{clearTimeout_fn(timer); if(isResultOk(res))resolve(res);else reject(new Error(res&&res.error||'无法读取插件'));}); native.readPluginAsync(reqId,id,file||'plugin.js'); }),
+      readFileAsync: (id, file) => new Promise_Ctor((resolve,reject)=> { const reqId='file_'+(++rpcSeq); const timer=setTimeout_fn(()=>{ Map_delete(pendingRpc, reqId); reject(new Error('读取超时')); },65000); Map_set(pendingRpc, reqId, (res)=>{clearTimeout_fn(timer); if(isResultOk(res))resolve(toNullProtoClone(res));else reject(new Error(res&&Object_hasOwn(res,'error')&&res.error||'无法读取插件'));}); native.readPluginAsync(reqId,id,file||'plugin.js'); }),
       writeFileAsync: unboundDeniedAsync,
       writeFile: unboundDeniedSync,
       create: unboundDeniedSync,
@@ -605,14 +728,16 @@
     }),
     studio: studioFacade,
     settingsUI: settingsUiFacade,
-    getAiTools: () => Object_freeze(
-      Array_map(Array_from(Map_values(aiTools)), (entry) => defineFrozenRecord({
+    getAiTools: () => {
+      const arr = Array_map(Array_from(Map_values(aiTools)), (entry) => defineFrozenRecord({
         name: entry.name,
         description: entry.description,
         parameters: cloneFrozenMetadata(entry.parameters),
         pluginId: entry.pluginId
-      }))
-    ),
+      }));
+      defineOwnDataProp(arr, 'then', undefined, false, false, false);
+      return Object_freeze(arr);
+    },
     invokeAiTool: unboundDeniedAsync
   });
   Object_defineProperty(window, 'CarOS', defineFrozenRecord({ value: CarOS, writable: false, configurable: false }));
@@ -657,10 +782,10 @@
       capabilities: CarOS.byd.capabilities,
       telemetry: CarOS.byd.telemetry,
       searchFids: CarOS.byd.searchFids,
-      action: (act, params) => safeJsonParse(native && native.bydActionFor ? native.bydActionFor(contextToken, act, JSON_stringify(params || createNullRecord())) : '{"ok":false}', defineFrozenRecord({ ok: false })),
+      action: (act, params) => safeJsonParse(native && native.bydActionFor ? native.bydActionFor(contextToken, act, safeJsonStringify(params || createNullRecord())) : '{"ok":false}', defineFrozenRecord({ ok: false })),
       read: (dev, fid, kind) => safeJsonParse(native && native.bydReadFor ? native.bydReadFor(contextToken, dev, String(fid), kind || 'auto') : '{"ok":false}', defineFrozenRecord({ ok: false })),
       write: (dev, fid, val) => safeJsonParse(native && native.bydWriteFor ? native.bydWriteFor(contextToken, dev, String(fid), Number(val)) : '{"ok":false}', defineFrozenRecord({ ok: false })),
-      writeArray: (dev, fids, vals) => safeJsonParse(native && native.bydWriteArrayFor ? native.bydWriteArrayFor(contextToken, dev, JSON_stringify(fids || []), JSON_stringify(vals || [])) : '{"ok":false}', defineFrozenRecord({ ok: false }))
+      writeArray: (dev, fids, vals) => safeJsonParse(native && native.bydWriteArrayFor ? native.bydWriteArrayFor(contextToken, dev, safeJsonStringify(fids || []), safeJsonStringify(vals || [])) : '{"ok":false}', defineFrozenRecord({ ok: false }))
     });
   }
   function createScopedPrivilege(contextToken) {
@@ -669,7 +794,7 @@
       matrix: () => safeJsonParse(native && native.privilegeMatrix ? native.privilegeMatrix(contextToken) : '{"ok":false}', defineFrozenRecord({ ok: false })),
       setPermission: (targetId, perm, mode) => safeJsonParse(native && native.setPluginPermission ? native.setPluginPermission(contextToken, String(targetId || ''), String(perm || ''), String(mode || 'default')) : '{"ok":false}', defineFrozenRecord({ ok: false })),
       getProp: (key) => safeJsonParse(native && native.sysGetProp ? native.sysGetProp(contextToken, String(key || '')) : '{"ok":false}', defineFrozenRecord({ ok: false })),
-      queryProvider: (uri, projection, selection, limit) => makeRpc((reqId) => native.sysQueryProviderAsync(reqId, contextToken, String(uri || ''), JSON_stringify(projection || []), String(selection || ''), Number(limit || 60))),
+      queryProvider: (uri, projection, selection, limit) => makeRpc((reqId) => native.sysQueryProviderAsync(reqId, contextToken, String(uri || ''), safeJsonStringify(projection || []), String(selection || ''), Number(limit || 60))),
       getSetting: (ns, key) => makeRpc((reqId) => native.sysSettingAsync(reqId, contextToken, 'get', String(ns || 'system'), String(key || ''), '')),
       putSetting: (ns, key, val) => makeRpc((reqId) => native.sysSettingAsync(reqId, contextToken, 'put', String(ns || 'system'), String(key || ''), String(val == null ? '' : val))),
       keyEvent: (keycode) => makeRpc((reqId) => native.sysKeyEventAsync(reqId, contextToken, Number(keycode))),
@@ -702,11 +827,11 @@
       },
       saveAiApi: (payload) => makeRpc((reqId) => {
         if (!native || typeof native.saveAiApiSettingsForAsync !== 'function') throw new Error('当前宿主不支持 API 验证保存');
-        native.saveAiApiSettingsForAsync(reqId, contextToken, JSON_stringify(payload || createNullRecord()));
+        native.saveAiApiSettingsForAsync(reqId, contextToken, safeJsonStringify(payload || createNullRecord()));
       }),
       fetchLlmModels: (payload) => makeRpc((reqId) => {
         if (!native || typeof native.fetchLlmModelsForAsync !== 'function') throw new Error('当前宿主不支持线上模型检测');
-        native.fetchLlmModelsForAsync(reqId, contextToken, JSON_stringify(payload || createNullRecord()));
+        native.fetchLlmModelsForAsync(reqId, contextToken, safeJsonStringify(payload || createNullRecord()));
       })
     });
   }
@@ -734,9 +859,9 @@
   }
   function createScopedPlugins(contextToken, pluginId, priv) {
     return defineFrozenRecord(CarOS.plugins, {
-      writeFileAsync: (id, file, content) => Promise_then(makeRpc((reqId) => native.writePluginForAsync(reqId, contextToken, String(id || ''), file || 'plugin.js', content || '')), x => x && x.data || x),
+      writeFileAsync: (id, file, content) => Promise_then(makeRpc((reqId) => native.writePluginForAsync(reqId, contextToken, String(id || ''), file || 'plugin.js', content || '')), x => toNullProtoClone(x && Object_hasOwn(x, 'data') && x.data ? x.data : x)),
       writeFile: (id, file, content) => safeJsonParse(native && native.pluginWriteFor ? native.pluginWriteFor(contextToken, String(id || ''), file || 'plugin.js', content || '') : '{"ok":false}', defineFrozenRecord({ ok: false })),
-      create: (spec) => safeJsonParse(native && native.pluginCreateFor ? native.pluginCreateFor(contextToken, JSON_stringify(spec || createNullRecord())) : '{"ok":false}', defineFrozenRecord({ ok: false })),
+      create: (spec) => safeJsonParse(native && native.pluginCreateFor ? native.pluginCreateFor(contextToken, safeJsonStringify(spec || createNullRecord())) : '{"ok":false}', defineFrozenRecord({ ok: false })),
       setEnabled: (id, en) => safeJsonParse(native && native.pluginSetEnabledFor ? native.pluginSetEnabledFor(contextToken, String(id || ''), !!en) : '{"ok":false}', defineFrozenRecord({ ok: false })),
       rollback: (id) => safeJsonParse(native && native.pluginRollbackFor ? native.pluginRollbackFor(contextToken, String(id || '')) : '{"ok":false}', defineFrozenRecord({ ok: false })),
       resetBuiltin: (id) => safeJsonParse(native && native.pluginResetBuiltinFor ? native.pluginResetBuiltinFor(contextToken, String(id || '')) : '{"ok":false}', defineFrozenRecord({ ok: false })),
@@ -751,10 +876,13 @@
     });
   }
   function createScopedInvokeAiTool(contextToken) {
-    return async (name, args) => {
+    return (name, args) => new Promise_Ctor((resolve, reject) => {
       const toolName = String(name || '');
       const t = Map_get(aiTools, toolName);
-      if (!t) return defineFrozenRecord({ ok: false, error: '未知插件工具: ' + toolName });
+      if (!t) {
+        resolve(defineFrozenRecord({ ok: false, error: '未知插件工具: ' + toolName }));
+        return;
+      }
       const auth = safeJsonParse(
         native && typeof native.authorizeAiToolInvocation === 'function'
           ? native.authorizeAiToolInvocation(contextToken, String(t.pluginId || ''))
@@ -762,10 +890,21 @@
         defineFrozenRecord({ ok: false, denied: true })
       );
       if (!isResultOk(auth)) {
-        return auth || defineFrozenRecord({ ok: false, denied: true, error: '插件无权调用该 AI 工具' });
+        resolve(toNullProtoClone(auth) || defineFrozenRecord({ ok: false, denied: true, error: '插件无权调用该 AI 工具' }));
+        return;
       }
-      return await t.handler(args || createNullRecord());
-    };
+      try {
+        const safeArgs = (args && typeof args === 'object') ? toNullProtoClone(args) : createNullRecord();
+        const rawOut = t.handler(safeArgs);
+        if (rawOut && typeof rawOut === 'object' && Object_getPrototypeOf(rawOut) === Promise_prototype) {
+          Promise_then(rawOut, (val) => resolve(toNullProtoClone(val)), (err) => reject(err));
+        } else {
+          resolve(toNullProtoClone(rawOut));
+        }
+      } catch (err) {
+        reject(err);
+      }
+    });
   }
   function bindApi(extraProps, contextToken, pluginId) {
     const tok = String(contextToken || '');
@@ -776,12 +915,12 @@
     const scopedConfig = createScopedConfig(tok);
     const scopedPlugins = createScopedPlugins(tok, pid, scopedPriv);
     const scopedInvokeAiTool = createScopedInvokeAiTool(tok);
-    const scopedLlmChat = (bodyObj) => makeRpc((reqId) => native.llmChatForAsync(reqId, tok, JSON_stringify(bodyObj || createNullRecord())));
+    const scopedLlmChat = (bodyObj) => makeRpc((reqId) => native.llmChatForAsync(reqId, tok, safeJsonStringify(bodyObj || createNullRecord())));
     const scopedWebSearch = (q) => makeRpc((reqId) => native.webSearchForAsync(reqId, tok, String(q || '')));
     const scopedHttpFetch = (url, method, headers, body) => makeRpc((reqId) => {
       const m = method || 'GET';
-      const h = JSON_stringify(headers || createNullRecord());
-      const b = body || '';
+      const h = safeJsonStringify(headers || createNullRecord());
+      const b = (body && typeof body === 'object') ? safeJsonStringify(body) : String(body == null ? '' : body);
       native.httpFetchForAsync(reqId, tok, String(url || ''), m, h, b);
     });
     const scopedShell = (cmd, useShizuku, timeoutMs) => makeRpc((reqId) => {
@@ -901,25 +1040,31 @@
   }
 
   function mountFor(manifest,allowAutoRollback){
-    const id=manifest.id;
+    const id = (manifest && Object_hasOwn(manifest, 'id')) ? String(manifest.id || '') : '';
+    if (!id) return defineFrozenRecord({ ok: false, id: '', error: '插件清单缺少 id' });
     unmountPlugin(id);
-    if(manifest.enabled===false)return defineFrozenRecord({ok:true,id,skipped:true});
+    if (manifest && Object_hasOwn(manifest, 'enabled') && manifest.enabled === false) {
+      return defineFrozenRecord({ok:true,id,skipped:true});
+    }
     let styleEl=null,rootEl=null;
     try{
-      const code=CarOS.plugins.readFile(id,manifest.entry||'plugin.js');
-      const css=manifest.style ? CarOS.plugins.readFile(id,manifest.style) : '';
+      const entryName = (Object_hasOwn(manifest, 'entry') && manifest.entry) ? String(manifest.entry) : 'plugin.js';
+      const styleName = (Object_hasOwn(manifest, 'style') && manifest.style) ? String(manifest.style) : '';
+      const slotName = (Object_hasOwn(manifest, 'slot') && manifest.slot) ? String(manifest.slot) : '';
+      const code=CarOS.plugins.readFile(id,entryName);
+      const css=styleName ? CarOS.plugins.readFile(id,styleName) : '';
       if(!code.trim()) throw new Error('插件入口为空');
       const bindRes=safeJsonParse(native && typeof native.bindPluginContext==='function' ? native.bindPluginContext(runtimeSecret,id) : '{}', defineFrozenRecord({ok:false}));
       if(!isResultOk(bindRes) || !Object_hasOwn(bindRes, 'contextToken') || !bindRes.contextToken) {
-        throw new Error((bindRes && bindRes.error) || '宿主插件上下文句柄签发失败');
+        throw new Error((bindRes && Object_hasOwn(bindRes, 'error') && bindRes.error) || '宿主插件上下文句柄签发失败');
       }
       const pluginToken=String(bindRes.contextToken);
       const factory=new Function_Ctor('ctx',code);
-      const slotParent=getSlotContainer(manifest.slot);
+      const slotParent=getSlotContainer(slotName);
       if(slotParent){
         rootEl=document.createElement('div');rootEl.setAttribute('data-plugin-root',id);
         rootEl.style.width='100%';rootEl.style.height='100%';
-        if(manifest.slot==='extra-cards'||manifest.slot==='overlay'){rootEl.style.width='auto';rootEl.style.height='auto';}
+        if(slotName==='extra-cards'||slotName==='overlay'){rootEl.style.width='auto';rootEl.style.height='auto';}
         slotParent.appendChild(rootEl);
       }
       if(css&&css.trim()){styleEl=document.createElement('style');styleEl.setAttribute('data-plugin-id',id);styleEl.textContent=css;document.head.appendChild(styleEl);}
@@ -970,7 +1115,7 @@
       if(allowAutoRollback){
         const rb=safeJsonParse(native && typeof native.hostRollbackPluginOnMountError==='function' ? native.hostRollbackPluginOnMountError(runtimeSecret,id) : '{"ok":false}', defineFrozenRecord({ok:false}));
         if(isResultOk(rb)){
-          const refreshed=Array_find(CarOS.plugins.list(), p=>p.id===id);
+          const refreshed=Array_find(CarOS.plugins.list(), p=>p && Object_hasOwn(p, 'id') && p.id===id);
           const restored=refreshed && mountFor(refreshed,false);
           return defineFrozenRecord({ok:false,id,error:String(err),rolledBack:isResultOk(restored)});
         }
@@ -981,15 +1126,16 @@
 
   function hotReloadPlugin(id) {
     const list = CarOS.plugins.list();
-    const manifest = Array_find(list, (p) => p && p.id === id);
+    const manifest = Array_find(list, (p) => p && Object_hasOwn(p, 'id') && p.id === id);
     if (!manifest) {
       unmountPlugin(id);
       emit('plugins.changed', defineFrozenRecord({ id, action: 'removed' }));
       return defineFrozenRecord({ ok: true, id, removed: true });
     }
     const r=inOwner(id,()=>mountFor(manifest,true))();
+    const displayName = (Object_hasOwn(manifest, 'name') && manifest.name) ? String(manifest.name) : id;
     if (!r.ok) showToast((r.rolledBack?'已回滚：':'重载失败：')+r.error);
-    if (r.ok) showToast((r.skipped?'已停用：':'热重载生效：') + (manifest.name || id));
+    if (r.ok) showToast((r.skipped?'已停用：':'热重载生效：') + displayName);
     emit('plugins.changed', defineFrozenRecord({ id, action: 'reloaded', ok: r.ok }));
     return r;
   }
@@ -1011,7 +1157,7 @@
     if (modalDepth > 0) { modalOwner = currentId; setModalOpen(false); }
     Array_forEach(Array_from(Map_keys(mountedPlugins)), (id) => unmountPlugin(id));
     const list = CarOS.plugins.list();
-    Array_forEach(list, m => { if (m && m.id) inOwner(m.id, () => mountFor(m, false))(); });
+    Array_forEach(list, m => { if (m && Object_hasOwn(m, 'id') && m.id) inOwner(m.id, () => mountFor(m, false))(); });
     emit('plugins.ready', defineFrozenRecord({ count: list.length }));
   }
   window.addEventListener('DOMContentLoaded', () => {

@@ -232,8 +232,9 @@ class CarDashboardWebView(
 
     private fun evalEventNow(type: String, payloadJson: String) {
         val quotedType = JSONObject.quote(type)
+        val quotedPayloadJson = JSONObject.quote(payloadJson)
         evaluateJavascript(
-            "window.__carosEvent && window.__carosEvent($quotedType, $payloadJson);",
+            "window.__carosEvent && window.__carosEvent($quotedType, $quotedPayloadJson);",
             null
         )
     }

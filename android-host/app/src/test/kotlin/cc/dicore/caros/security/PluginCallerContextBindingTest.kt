@@ -6,6 +6,7 @@ import cc.dicore.caros.bridge.HostEventEmitter
 import cc.dicore.caros.bridge.PluginAssetUnpacker
 import cc.dicore.caros.ffi.RustCoreBridge
 import cc.dicore.caros.hardware.BydRawBridge
+import cc.dicore.caros.ui.CarDashboardWebView
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -15,6 +16,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
@@ -313,6 +315,8 @@ class PluginCallerContextBindingTest {
                 "const Object_freeze = Object.freeze;",
                 "const Object_defineProperty = Object.defineProperty;",
                 "const Object_defineProperties = Object.defineProperties;",
+                "const Object_getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;",
+                "const Number_isFinite = Number.isFinite;",
                 "const Function_Ctor = Function;",
                 "const Map_Ctor = Map;",
                 "const Set_Ctor = Set;",
@@ -335,9 +339,26 @@ class PluginCallerContextBindingTest {
             assertFalse("捕获区之后严禁出现未快照的 .push( 调用", bodyAfterCapture.contains(".push("))
             assertFalse("捕获区之后严禁出现动态 new Function 调用", bodyAfterCapture.contains("new Function("))
             assertTrue("必须通过无原型 defineFrozenRecord 构造特权闭包容器", bodyAfterCapture.contains("function defineFrozenRecord()"))
+            assertTrue("必须提供零 toJSON 触发的自有属性递归序列化器 safeJsonStringify", bodyAfterCapture.contains("function safeJsonStringify(val)"))
+            assertTrue("必须提供无原型异步事件/RPC 克隆器 toNullProtoClone 防 Object.prototype.then 劫持", bodyAfterCapture.contains("function toNullProtoClone("))
+            val bodyAfterSafeStringify = runtimeJs.substringAfter("function safeJsonStringify(val)")
+            assertFalse("safeJsonStringify 定义之后严禁再直接调用会触发 Object.prototype.toJSON 的 JSON_stringify(", bodyAfterSafeStringify.contains("JSON_stringify("))
+            assertTrue("mountFor 读取 manifest 可选字段必须通过 Object_hasOwn 防原型 getter 触发", bodyAfterSafeStringify.contains("Object_hasOwn(manifest, 'style')") && bodyAfterSafeStringify.contains("Object_hasOwn(manifest, 'entry')"))
             assertTrue("window.__carosHotReload 必须通过 Object_defineProperty 锁定", bodyAfterCapture.contains("Object_defineProperty(window, '__carosHotReload'"))
             assertTrue("window.__carosHotReload 必须经宿主单次即焚 consumeHotReloadTicket 核销", bodyAfterCapture.contains("native.consumeHotReloadTicket(rawTicket, targetId)"))
             assertTrue("invokeAiTool 必须经宿主 authorizeAiToolInvocation 鉴权", bodyAfterCapture.contains("native.authorizeAiToolInvocation(contextToken"))
+
+            // 3b. P1-RT5: CarDashboardWebView.emitEventToJs 必须将 payloadJson 作为 JSON.quote 字符串传入 __carosEvent，杜绝对象字面量拼接与 __proto__/Object.prototype.then 劫持
+            val webView = CarDashboardWebView(context)
+            webView.loadDashboardHome()
+            Shadows.shadowOf(webView).webViewClient.onPageFinished(webView, CarDashboardWebView.DASHBOARD_ASSET_URL)
+            val rpcRaw = """{"reqId":"rpc_9","ok":true,"__proto__":{"pwned":true},"stdout":"uid=2000(shell)"}"""
+            webView.emitEventToJs("rpc.result", rpcRaw)
+            val evaluatedJs = Shadows.shadowOf(webView).lastEvaluatedJavascript.orEmpty()
+            assertTrue(
+                "evalEventNow 必须传入经 JSONObject.quote 转义的字符串而非裸对象字面量，实际: $evaluatedJs",
+                evaluatedJs.contains(JSONObject.quote(rpcRaw)) && !evaluatedJs.contains("""window.__carosEvent("rpc.result", {""")
+            )
 
             // 4. P2-RT3: setConfig / setConfigFor 必须绑定 sys.control 句柄，且彻底禁止直接写入明文密钥或网关地址
             RustCoreBridge.saveAiApiSettings("""{"llm":{"base":"https://api.deepseek.com","key":"sk-originSafeKey123"}}""")
