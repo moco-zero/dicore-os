@@ -3200,7 +3200,7 @@
     // 渲染卡片 1：版本与运行底座
     function populateBaseCard(card1, sysSnap, otaSnap, effPhase) {
       while (card1.firstChild) card1.removeChild(card1.firstChild);
-      const verName = String(otaSnap.currentVersionName || sysSnap.versionName || '0.2.8-sim');
+      const verName = String(otaSnap.currentVersionName || sysSnap.versionName || '0.2.8');
       const verCode = Number(otaSnap.currentVersionCode || sysSnap.versionCode || 208);
       const isDirect = Object_hasOwn(otaSnap, 'bydDirectInstall')
         ? !!otaSnap.bydDirectInstall
@@ -3574,9 +3574,10 @@
       const notesList = document.createElement('ul');
       notesList.className = 'ota-changelog';
       const highlights = [
-        '新增设置页左侧栏「关于」页面与 100% 纯手动主动在线升级（OTA）闭环，零后台自动联网零红点打扰',
-        '新增独立 Rust dicore-ota 微内核模块：Ed25519 数字签名清单核验、防降级保护与行车 P 挡驻车安全联锁',
-        '支持受控 HTTPS Range 断点续传、同源签名证书 SHA-256 指纹核验、免拦截直装 / UID 2000 静默升级双通道与升级后自动唤醒桌面'
+        '实车触控死锁根治：移除离屏音频虚拟屏与画中画焦点劫持，保障实车导航空洞穿透与全屏触控零阻塞',
+        '实车桌面与原车按键纯净共生：废除无障碍原车桌面劫持与静默锁死默认桌面，按需动态挂载物理按键过滤并 100% 放行未绑定原车按键',
+        '新增设置页左侧栏「关于」与纯手动主动在线升级（OTA）：零后台静默联网零红点打扰，内置 Rust dicore-ota Ed25519 验签、防降级与 P 挡驻车安全联锁',
+        '无损双通道覆盖升级：支持受控 HTTPS 断点续传、同源签名证书 SHA-256 核验、免拦截直装 / UID 2000 静默升级双通道与升级后自动唤醒桌面'
       ];
       for (let i = 0; i < highlights.length; i++) {
         const li = document.createElement('li');

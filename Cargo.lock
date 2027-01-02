@@ -86,7 +86,7 @@ dependencies = [
 
 [[package]]
 name = "dicore-adb"
-version = "0.2.8-sim"
+version = "0.2.8"
 dependencies = [
  "dicore-protocol",
  "serde",
@@ -95,7 +95,7 @@ dependencies = [
 
 [[package]]
 name = "dicore-auto"
-version = "0.2.8-sim"
+version = "0.2.8"
 dependencies = [
  "dicore-protocol",
  "serde",
@@ -104,7 +104,7 @@ dependencies = [
 
 [[package]]
 name = "dicore-bus"
-version = "0.2.8-sim"
+version = "0.2.8"
 dependencies = [
  "dicore-protocol",
  "serde",
@@ -113,7 +113,7 @@ dependencies = [
 
 [[package]]
 name = "dicore-config"
-version = "0.2.8-sim"
+version = "0.2.8"
 dependencies = [
  "dicore-protocol",
  "serde",
@@ -122,7 +122,7 @@ dependencies = [
 
 [[package]]
 name = "dicore-ffi"
-version = "0.2.8-sim"
+version = "0.2.8"
 dependencies = [
  "dicore-adb",
  "dicore-auto",
@@ -139,7 +139,7 @@ dependencies = [
 
 [[package]]
 name = "dicore-ota"
-version = "0.2.8-sim"
+version = "0.2.8"
 dependencies = [
  "dicore-protocol",
  "ed25519-dalek",
@@ -150,7 +150,7 @@ dependencies = [
 
 [[package]]
 name = "dicore-plugin"
-version = "0.2.8-sim"
+version = "0.2.8"
 dependencies = [
  "dicore-auto",
  "dicore-protocol",
@@ -160,7 +160,7 @@ dependencies = [
 
 [[package]]
 name = "dicore-protocol"
-version = "0.2.8-sim"
+version = "0.2.8"
 dependencies = [
  "serde",
  "serde_json",
