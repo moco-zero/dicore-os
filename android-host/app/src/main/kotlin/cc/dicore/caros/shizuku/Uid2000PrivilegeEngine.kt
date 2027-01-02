@@ -25,6 +25,16 @@ object Uid2000PrivilegeEngine {
     @Volatile
     internal var testOverride: TestOverride? = null
 
+    /** 可注入本机 ADB 端口探测、零弹窗鉴权与命令执行测试钩子（供 L3 单测覆盖冷启动工作线程握手实链路）。 */
+    @Volatile
+    internal var localAdbProberForTest: (() -> Boolean)? = null
+
+    @Volatile
+    internal var localAdbAuthVerifierForTest: (() -> String)? = null
+
+    @Volatile
+    internal var localAdbExecutorForTest: ((cmd: String, timeoutMs: Int, allowEnroll: Boolean) -> String)? = null
+
     /** 由 [cc.dicore.caros.bridge.SystemMediaDelegate] 同步的最新本机 ADB `CMD_AUTH` 授信状态镜像（主线程零阻塞读取）。 */
     @Volatile
     private var syncedLocalAdbVerified: Boolean = false
@@ -81,12 +91,12 @@ object Uid2000PrivilegeEngine {
                 return szOut
             }
             // Binder 意外断开时若本机无线 ADB 在线，无缝故障转移至 LocalADB
-            if (!RustCoreBridge.probeLocalAdb()) {
+            if (!probeLocalAdbInternal()) {
                 return szOut
             }
         }
 
-        if (!RustCoreBridge.probeLocalAdb()) {
+        if (!probeLocalAdbInternal()) {
             syncedLocalAdbVerified = false
             return JSONObject()
                 .put("ok", false)
@@ -95,7 +105,7 @@ object Uid2000PrivilegeEngine {
                 .put("error", "Shizuku 与本机无线 ADB (127.0.0.1:5555) 均未就绪")
         }
 
-        val rawAdb = RustCoreBridge.execLocalAdb(cmd, timeoutMs = timeoutMs, allowEnroll = allowAdbEnroll)
+        val rawAdb = execLocalAdbInternal(cmd, timeoutMs = timeoutMs, allowEnroll = allowAdbEnroll)
         val parsed = runCatching { JSONObject(rawAdb) }.getOrNull()
             ?: return JSONObject()
                 .put("ok", false)
@@ -106,6 +116,9 @@ object Uid2000PrivilegeEngine {
             (parsed.optString("error_code", "").isEmpty() && parsed.optInt("exitCode", -1) >= 0)
         ) {
             syncedLocalAdbVerified = true
+        }
+        if (!parsed.has("channel")) {
+            parsed.put("channel", "LocalADB")
         }
         return parsed
     }
@@ -156,8 +169,18 @@ object Uid2000PrivilegeEngine {
         return obj.toString()
     }
 
+    private fun probeLocalAdbInternal(): Boolean =
+        localAdbProberForTest?.invoke() ?: RustCoreBridge.probeLocalAdb()
+
+    private fun verifyLocalAdbAuthInternal(): String =
+        localAdbAuthVerifierForTest?.invoke() ?: RustCoreBridge.verifyLocalAdbAuth()
+
+    private fun execLocalAdbInternal(cmd: String, timeoutMs: Int, allowEnroll: Boolean): String =
+        localAdbExecutorForTest?.invoke(cmd, timeoutMs, allowEnroll)
+            ?: RustCoreBridge.execLocalAdb(cmd, timeoutMs = timeoutMs, allowEnroll = allowEnroll)
+
     private fun verifyLocalAdbOnWorkerNow(): Boolean {
-        if (!RustCoreBridge.probeLocalAdb()) {
+        if (!probeLocalAdbInternal()) {
             syncedLocalAdbVerified = false
             return false
         }
@@ -166,7 +189,7 @@ object Uid2000PrivilegeEngine {
             return false
         }
         val verified = runCatching {
-            val obj = JSONObject(RustCoreBridge.verifyLocalAdbAuth())
+            val obj = JSONObject(verifyLocalAdbAuthInternal())
             obj.optBoolean("ok", false) && obj.optBoolean("verified", false)
         }.getOrDefault(false)
         syncedLocalAdbVerified = verified
@@ -175,6 +198,9 @@ object Uid2000PrivilegeEngine {
 
     internal fun resetForTest() {
         testOverride = null
+        localAdbProberForTest = null
+        localAdbAuthVerifierForTest = null
+        localAdbExecutorForTest = null
         syncedLocalAdbVerified = false
         ShizukuPrivilegeClient.resetForTest()
     }

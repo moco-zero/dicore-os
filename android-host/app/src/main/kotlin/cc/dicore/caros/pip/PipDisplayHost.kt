@@ -19,6 +19,7 @@ import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.widget.FrameLayout
+import cc.dicore.caros.adb.AndroidKeyStoreAdbSigner
 import cc.dicore.caros.ffi.RustCoreBridge
 import cc.dicore.caros.shizuku.ShizukuPrivilegeClient
 import cc.dicore.caros.shizuku.Uid2000PrivilegeEngine
@@ -199,6 +200,7 @@ class PipDisplayHost internal constructor(
     internal var pendingLaunchAfterPrivilegePkg: String = ""
         private set
     private var pendingNavigateAfterPrivilege: PendingNavigateRequest? = null
+    private var pendingAllowFullscreenAfterPrivilege: Boolean = false
 
     private val shizukuAuthListener: () -> Unit
 
@@ -230,13 +232,15 @@ class PipDisplayHost internal constructor(
         mainHandler.post {
             val navReq = pendingNavigateAfterPrivilege
             val pkgReq = pendingLaunchAfterPrivilegePkg
+            val allowFull = pendingAllowFullscreenAfterPrivilege
+            pendingAllowFullscreenAfterPrivilege = false
             if (navReq != null) {
                 pendingNavigateAfterPrivilege = null
                 pendingLaunchAfterPrivilegePkg = ""
                 navigateTo(navReq.dest, navReq.lat, navReq.lng, navReq.mapType)
             } else if (pkgReq.isNotBlank()) {
                 pendingLaunchAfterPrivilegePkg = ""
-                openAppInPip(pkgReq)
+                openAppInPip(pkgReq, allowFullscreenFallbackOnDenial = allowFull)
             }
         }
     }
@@ -303,7 +307,11 @@ class PipDisplayHost internal constructor(
                     val clearTask = pendingClearTaskReembed
                     pendingLaunchPackage = ""
                     pendingClearTaskReembed = false
-                    openAppInPip(pkgToLaunch, clearTaskForReembed = clearTask)
+                    openAppInPip(
+                        pkg = pkgToLaunch,
+                        clearTaskForReembed = clearTask,
+                        allowFullscreenFallbackOnDenial = false
+                    )
                 }
             }
         }
@@ -428,20 +436,31 @@ class PipDisplayHost internal constructor(
         }
     }
 
-    /** 按地图类型（`"amap"` | `"baidu"`）在底层画中画虚拟屏启动导航（对应 `CarOSNative.pipOpen`）。 */
+    /** 按地图类型（`"amap"` | `"baidu"`）在底层画中画虚拟屏启动导航（对应 `CarOSNative.pipOpen` 自动投射入口，无特权时绝不踢出桌面跳全屏）。 */
     fun openMapByType(mapType: String): JSONObject {
         val pkg = resolvePreferredPackageForType(mapType)
-        return openAppInPip(pkg)
+        return openAppInPip(
+            pkg = pkg,
+            clearTaskForReembed = false,
+            allowFullscreenFallbackOnDenial = false
+        )
     }
 
     /**
      * 在画中画虚拟屏按需创建并启动指定包名应用（对应 `CarOSNative.pipOpenApp`）。
      *
-     * 优先走 **路径 A（`UID 2000` `am start --display <displayId>`）** 根治 Android 10 跨屏 `Permission Denial`；
-     * 无 `UID 2000` 时走 **路径 B**，遭遇 `SecurityException` 时智能引导 Shizuku 授权或优雅降级为全屏启动。
+     * 1. 优先走 **路径 A（`UID 2000` `am start --display <displayId>`）** 根治 Android 10 跨屏 `Permission Denial`；
+     * 2. 无 `UID 2000` 时走 **路径 B**，遭遇 `SecurityException` 时：
+     *    - 若 `Shizuku` 在线未授权则引导弹窗授权并在点允许后自动续投画中画；
+     *    - 否则当 [allowFullscreenFallbackOnDenial] 为 `true`（用户显式点选地图或发起路线导航）时优雅降级全屏启动，
+     *      为 `false`（开机 `auto_pip` / `openMapByType` / `surfaceCreated` 自动续投）时释放虚拟屏并严格留在迪核桌面不跳全屏。
      */
     @JvmOverloads
-    fun openAppInPip(pkg: String, clearTaskForReembed: Boolean = false): JSONObject {
+    fun openAppInPip(
+        pkg: String,
+        clearTaskForReembed: Boolean = false,
+        allowFullscreenFallbackOnDenial: Boolean = true
+    ): JSONObject {
         val cleanPkg = pkg.trim()
         val out = JSONObject().put("pkg", cleanPkg)
         if (cleanPkg.isBlank() || cleanPkg == context.packageName) {
@@ -513,6 +532,7 @@ class PipDisplayHost internal constructor(
                         cleanPkg = cleanPkg,
                         fallbackIntent = MapPackageCatalog.resolveLaunchIntent(pm, cleanPkg) ?: launchIntent,
                         pendingNav = null,
+                        allowFullscreenFallback = allowFullscreenFallbackOnDenial,
                         out = out
                     )
                 } else {
@@ -548,6 +568,7 @@ class PipDisplayHost internal constructor(
         pendingNavigateRequest = null
         pendingLaunchAfterPrivilegePkg = ""
         pendingNavigateAfterPrivilege = null
+        pendingAllowFullscreenAfterPrivilege = false
         updateMapDisplayingState(true)
     }
 
@@ -571,16 +592,27 @@ class PipDisplayHost internal constructor(
     }
 
     /**
-     * 在受控独立工作线程上限时 `2500ms` 尝试通过 `UID 2000`（`Shizuku` 或已授信 `LocalADB`）执行跨屏 `am start --display`。
+     * 在受控独立工作线程上限时 `2500ms` 尝试通过 `UID 2000`（`Shizuku` 或已授信 `LocalADB`）执行跨屏 `am start --display`：
+     * 1. 主线程仅在「既无 Shizuku 授权、内存未缓存 `syncedLocalAdbVerified`、无 `testOverride` 且 `AndroidKeyStore` 从未配对本机 ADB 密钥」时
+     *    0ms 快速返回 `false to "App"`，保证未配对车机主线程 0 网络等待；
+     * 2. 只要 KeyStore 已存在本机 ADB 密钥或 `testOverride != null`，即进入后台工作线程调用
+     *    `Uid2000PrivilegeEngine.isUid2000Ready(allowBlockingAdbProbe = true)` 完成 `<20ms` 零弹窗握手核验并立即执行 `am start --display`，
+     *    彻底根治冷启动首帧 `telemetryWorker` 尚未跑完时的 `LocalADB` 异步授信竞态漏判。
      */
     private fun tryDirectLaunchViaUid2000(cmd: String): Pair<Boolean, String> {
-        if (!Uid2000PrivilegeEngine.isUid2000Ready(allowBlockingAdbProbe = false) &&
-            !ShizukuPrivilegeClient.isAuthorized()
-        ) {
+        val fastReady = Uid2000PrivilegeEngine.isUid2000Ready(allowBlockingAdbProbe = false) ||
+            ShizukuPrivilegeClient.isAuthorized()
+        val hasTestOverride = Uid2000PrivilegeEngine.testOverride != null
+        if (!fastReady && !hasTestOverride && !AndroidKeyStoreAdbSigner.hasExistingIdentity()) {
             return false to "App"
         }
         return try {
             val future = uid2000LaunchExecutor.submit(Callable {
+                if (!Uid2000PrivilegeEngine.isUid2000Ready(allowBlockingAdbProbe = true) &&
+                    !ShizukuPrivilegeClient.isAuthorized()
+                ) {
+                    return@Callable false to "App"
+                }
                 val channel = Uid2000PrivilegeEngine.activePrivilegeChannel(allowBlockingAdbProbe = false)
                 val res = Uid2000PrivilegeEngine.execPrivilegedCommand(
                     cmd = cmd,
@@ -602,18 +634,23 @@ class PipDisplayHost internal constructor(
     }
 
     /**
-     * 遭遇 `launchDisplayId` `Permission Denial` 时的两级智能自愈兜底：
+     * 遭遇 `launchDisplayId` `Permission Denial` 时的分级智能自愈与静默留桌/全屏降级策略：
      * 1. 若 `Shizuku.pingBinder() == true` 且尚未授权：记录待投射包名并自动弹出 Shizuku 原生授权框，待用户点允许后自动走路径 A 嵌入画中画；
-     * 2. 否则：释放空虚拟屏并自动降级为标准无 `displayId` 全屏启动所选地图，返回 `{"ok":true,"fallbackFullscreen":true}` + 友好提示。
+     * 2. 若 [allowFullscreenFallback] 为 `false`（开机 `auto_pip` / `openMapByType` / `surfaceCreated` 自动续投）：
+     *    释放空虚拟屏并严格留在迪核桌面绝不跳全屏，返回 `{"ok":false,"privilegeRequired":true,"error":"连接 Shizuku 后即可在桌面内嵌高德画中画"}`；
+     * 3. 若 [allowFullscreenFallback] 为 `true`（用户显式点选地图或发起导航）：
+     *    释放空虚拟屏并自动降级为标准无 `displayId` 全屏启动所选地图，返回 `{"ok":true,"fallbackFullscreen":true}` + 友好提示。
      */
     private fun handlePermissionDenialSelfHealOrFullscreenFallback(
         cleanPkg: String,
         fallbackIntent: Intent,
         pendingNav: PendingNavigateRequest?,
+        allowFullscreenFallback: Boolean,
         out: JSONObject
     ): JSONObject {
         if (!displayingMap) {
             pipSessionRequested = false
+            activePackage = ""
             pendingLaunchPackage = ""
             pendingClearTaskReembed = false
             pendingNavigateRequest = null
@@ -623,6 +660,7 @@ class PipDisplayHost internal constructor(
         if (ShizukuPrivilegeClient.isBinderAlive() && !ShizukuPrivilegeClient.isAuthorized()) {
             pendingLaunchAfterPrivilegePkg = cleanPkg
             pendingNavigateAfterPrivilege = pendingNav
+            pendingAllowFullscreenAfterPrivilege = allowFullscreenFallback
             if (ShizukuPrivilegeClient.requestAuthorization()) {
                 val msg = "请在弹出的 Shizuku 授权框点击「允许」，授权后自动将地图嵌入画中画"
                 toastNotifier?.invoke(msg)
@@ -634,6 +672,15 @@ class PipDisplayHost internal constructor(
             }
             pendingLaunchAfterPrivilegePkg = ""
             pendingNavigateAfterPrivilege = null
+            pendingAllowFullscreenAfterPrivilege = false
+        }
+
+        if (!allowFullscreenFallback) {
+            return out
+                .put("ok", false)
+                .put("privilegeRequired", true)
+                .put("pkg", cleanPkg)
+                .put("error", "连接 Shizuku 后即可在桌面内嵌高德画中画")
         }
 
         return try {
@@ -779,6 +826,7 @@ class PipDisplayHost internal constructor(
                             cleanPkg = pkg,
                             fallbackIntent = resolvedSchemeIntent,
                             pendingNav = PendingNavigateRequest(dest, lat, lng, actualFamily),
+                            allowFullscreenFallback = true,
                             out = out
                         )
                     } else {
@@ -902,7 +950,11 @@ class PipDisplayHost internal constructor(
         val pkg = fullscreenPackage.ifBlank { activePackage }
         fullscreenPackage = ""
         if (pkg.isBlank()) return false
-        return openAppInPip(pkg, clearTaskForReembed = true).optBoolean("ok", false)
+        return openAppInPip(
+            pkg = pkg,
+            clearTaskForReembed = true,
+            allowFullscreenFallbackOnDenial = false
+        ).optBoolean("ok", false)
     }
 
     /** 结束画中画导航并立即销毁释放 `DiCoreCarOS_NavPIP` 虚拟屏（对应 `CarOSNative.pipStop`）。 */
@@ -916,6 +968,7 @@ class PipDisplayHost internal constructor(
         pendingNavigateRequest = null
         pendingLaunchAfterPrivilegePkg = ""
         pendingNavigateAfterPrivilege = null
+        pendingAllowFullscreenAfterPrivilege = false
         releaseVirtualDisplay()
         return JSONObject()
             .put("ok", true)

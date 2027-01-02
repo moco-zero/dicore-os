@@ -10,6 +10,7 @@ import android.content.pm.ResolveInfo
 import android.net.Uri
 import android.view.Display
 import android.view.Surface
+import cc.dicore.caros.adb.AndroidKeyStoreAdbSigner
 import cc.dicore.caros.bridge.AppCatalogHelper
 import cc.dicore.caros.bridge.CarOSNativeBridge
 import cc.dicore.caros.bridge.HostEventEmitter
@@ -24,7 +25,9 @@ import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -33,6 +36,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
+import java.security.KeyPairGenerator
 
 /**
  * L3 Android 宿主单元测试（v0.2.5 宋PLUS DM-i 双高德识别直投、全屏回嵌与大灯昼夜广播专项）。
@@ -56,6 +60,8 @@ class DualAmapPipAndDayNightTest {
     @Before
     fun setUp() {
         val ctx = RuntimeEnvironment.getApplication()
+        AndroidKeyStoreAdbSigner.testKeyPairOverride = null
+        AndroidKeyStoreAdbSigner.testKeyPairGeneratorHook = null
         Uid2000PrivilegeEngine.resetForTest()
         RustCoreBridge.initKernel(useMockSource = true, filesDir = ctx.filesDir.absolutePath)
         AppCatalogHelper.clearIconCache()
@@ -64,6 +70,8 @@ class DualAmapPipAndDayNightTest {
 
     @After
     fun tearDown() {
+        AndroidKeyStoreAdbSigner.testKeyPairOverride = null
+        AndroidKeyStoreAdbSigner.testKeyPairGeneratorHook = null
         Uid2000PrivilegeEngine.resetForTest()
         AppCatalogHelper.clearIconCache()
         MapDayNightSyncHelper.resetForTest()
@@ -757,5 +765,130 @@ class DualAmapPipAndDayNightTest {
         assertTrue("地图中心正常穿透", touchCtrl.shouldPassThroughToMap(520f, 400f, isMapDisplaying = true))
 
         surface.release()
+    }
+
+    @Test
+    fun testP0PipColdStartLocalAdbWorkerHandshakeAndUnprivilegedAutoPipNeverKicksUserOutOfDesktop() {
+        val app = RuntimeEnvironment.getApplication()
+        val context: Context = app
+        val shadowPm = Shadows.shadowOf(context.packageManager)
+        val shadowApp = Shadows.shadowOf(app)
+        while (shadowApp.nextStartedActivity != null) { /* 清空启动队列 */ }
+
+        val amapPkg = "com.autonavi.amapauto8"
+        registerMapApp(
+            shadowPm = shadowPm,
+            pkg = amapPkg,
+            actName = "com.autonavi.auto.MainMapActivity",
+            label = "高德地图共存版",
+            isSystemApp = false,
+            hasLauncherCategory = true,
+            versionName = "8.1.0"
+        )
+        RustCoreBridge.setKv("apps.default.nav", amapPkg)
+
+        val pipHost = PipDisplayHost(
+            context = context,
+            sdkInt = 29,
+            virtualDisplayFactory = { _, _, _, _, _ ->
+                object : ManagedVirtualDisplay {
+                    override val displayId: Int = 18
+                    override fun resize(widthPx: Int, heightPx: Int, densityDpi: Int) {}
+                    override fun release() {}
+                }
+            },
+            surfaceValidityChecker = { true }
+        )
+        val surface = Surface(android.graphics.SurfaceTexture(18))
+        pipHost.attachReadySurface(surface, 1200, 720)
+
+        var adbProbeCount = 0
+        var adbVerifyCount = 0
+        val workerThreadsSeen = mutableListOf<String>()
+        val executedAdbCmds = mutableListOf<String>()
+        Uid2000PrivilegeEngine.localAdbProberForTest = {
+            adbProbeCount++
+            workerThreadsSeen.add(Thread.currentThread().name)
+            true
+        }
+        Uid2000PrivilegeEngine.localAdbAuthVerifierForTest = {
+            adbVerifyCount++
+            workerThreadsSeen.add(Thread.currentThread().name)
+            """{"ok":true,"mode":"local_adb","verified":true}"""
+        }
+        Uid2000PrivilegeEngine.localAdbExecutorForTest = { cmd, _, _ ->
+            executedAdbCmds.add(cmd)
+            """{"ok":true,"mode":"local_adb","exitCode":0,"output":"Starting: Intent { ... }"}"""
+        }
+
+        // 模拟 Android 10 普通应用 u0a157 调用 setLaunchDisplayId(18) 必抛 Permission Denial SecurityException
+        val fullscreenLaunched = mutableListOf<Intent>()
+        pipHost.displayActivityStarterForTest = { intent, options ->
+            if (options != null) {
+                throw SecurityException("Permission Denial: launchDisplayId=18 not permitted for u0a157")
+            } else {
+                fullscreenLaunched.add(intent)
+                context.startActivity(intent)
+            }
+        }
+
+        try {
+            // ==================== 场景 1 ([P0-PIP-COLD-2])：首装未授权且从未配对本机 ADB，开机 auto_pip 调用 openMapByType ====================
+            AndroidKeyStoreAdbSigner.testKeyPairOverride = null
+            assertFalse(AndroidKeyStoreAdbSigner.hasExistingIdentity())
+            assertFalse(Uid2000PrivilegeEngine.isUid2000Ready(allowBlockingAdbProbe = false))
+
+            val bootAutoRes = pipHost.openMapByType("amap")
+            assertFalse("首装未授权开机 auto_pip 不得误报成功", bootAutoRes.optBoolean("ok", true))
+            assertTrue("必须标记 privilegeRequired=true 引导连接 Shizuku", bootAutoRes.optBoolean("privilegeRequired", false))
+            assertEquals("连接 Shizuku 后即可在桌面内嵌高德画中画", bootAutoRes.optString("error"))
+            assertEquals("未配对 KeyStore 时主线程必须 0ms 短路，0 次后台 TCP 探测", 0, adbProbeCount)
+            assertFalse("失败后必须立即释放空虚拟屏", pipHost.hasActiveVirtualDisplay())
+            assertFalse(pipHost.isDisplayingMap())
+            assertTrue("开机 auto_pip 严禁全屏拉起高德将车主踢出迪核桌面", fullscreenLaunched.isEmpty())
+            assertNull("ShadowApplication 必须 0 次前台 Activity 跳转", shadowApp.nextStartedActivity)
+
+            // 验证用户显式点击选包面板「画中画启动」(openAppInPip 默认 allowFullscreenFallbackOnDenial=true) 仍优雅降级全屏打开高德
+            val explicitRes = pipHost.openAppInPip(amapPkg)
+            assertTrue(explicitRes.optBoolean("ok", false))
+            assertTrue("用户显式点击启动无特权时应优雅降级全屏打开高德", explicitRes.optBoolean("fallbackFullscreen", false))
+            assertEquals(1, fullscreenLaunched.size)
+            assertNotNull(shadowApp.nextStartedActivity)
+            while (shadowApp.nextStartedActivity != null) { /* 清空启动队列 */ }
+            fullscreenLaunched.clear()
+
+            // ==================== 场景 2 ([P0-PIP-COLD-1])：冷启动已配对 LocalADB 但 syncedLocalAdbVerified 尚未刷新 (false) ====================
+            AndroidKeyStoreAdbSigner.testKeyPairOverride = KeyPairGenerator.getInstance("RSA").apply {
+                initialize(2048)
+            }.generateKeyPair()
+            Uid2000PrivilegeEngine.updateSyncedLocalAdbVerified(false)
+            assertTrue(AndroidKeyStoreAdbSigner.hasExistingIdentity())
+            assertFalse(
+                "模拟冷启动首帧 telemetryWorker 尚未跑完时 syncedLocalAdbVerified 仍为 false",
+                Uid2000PrivilegeEngine.isUid2000Ready(allowBlockingAdbProbe = false)
+            )
+
+            val coldAdbAutoRes = pipHost.openMapByType("amap")
+            assertTrue("冷启动已有 KeyStore 身份时必须在工作线程完成握手并走 LocalADB 直投成功: $coldAdbAutoRes", coldAdbAutoRes.optBoolean("ok", false))
+            assertTrue(coldAdbAutoRes.optBoolean("uid2000Direct", false))
+            assertEquals("LocalADB", coldAdbAutoRes.optString("channel"))
+            assertEquals(18, coldAdbAutoRes.optInt("displayId"))
+            assertTrue(pipHost.isDisplayingMap())
+            assertEquals(amapPkg, pipHost.currentActiveMapPackage())
+            assertTrue("必须在后台工作线程发起握手核验", adbVerifyCount >= 1)
+            assertTrue(
+                "TCP 探测与鉴权握手严禁在 main 主线程执行: $workerThreadsSeen",
+                workerThreadsSeen.isNotEmpty() && workerThreadsSeen.all { it != "main" }
+            )
+            assertNotEquals("", executedAdbCmds.firstOrNull().orEmpty())
+            assertTrue(
+                "必须执行 am start --display 18 跨屏直投高德: $executedAdbCmds",
+                executedAdbCmds.any { it.contains("am start --display 18") && it.contains(amapPkg) }
+            )
+            assertTrue("走 UID 2000 直投成功时主屏必须 0 次全屏降级跳转", fullscreenLaunched.isEmpty())
+            assertNull(shadowApp.nextStartedActivity)
+        } finally {
+            surface.release()
+        }
     }
 }
