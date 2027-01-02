@@ -149,13 +149,19 @@ object RustCoreBridge {
         val caller = pluginId.trim()
         val chk = JSONObject(JvmFallbackState.checkDomain(caller, "byd.write"))
         if (!chk.optBoolean("ok", false)) return chk.toString()
+        val normAction = action.trim().lowercase()
+        if (normAction == "wifi" || normAction == "bluetooth" || normAction == "screen") {
+            val sysChk = JSONObject(JvmFallbackState.checkDomain(caller, "sys.control"))
+            if (!sysChk.optBoolean("ok", false)) return sysChk.toString()
+        }
         val params = runCatching { JSONObject(paramsJson) }.getOrNull() ?: JSONObject()
-        when (action) {
+        when (normAction) {
             "ac_temp" -> JvmFallbackState.applySimOp("set", "acTemp", params.optInt("value", 24).toString())
             "ac_power" -> JvmFallbackState.applySimOp("set", "acOn", params.optBoolean("enabled", true).toString())
             "ac_wind" -> JvmFallbackState.applySimOp("set", "acWind", params.optInt("value", 3).toString())
             "driver_seat_vent" -> JvmFallbackState.applySimOp("set", "driverSeatVent", params.optInt("level", 2).toString())
             "driver_seat_heat" -> JvmFallbackState.applySimOp("set", "driverSeatHeat", params.optInt("level", 2).toString())
+            "screen" -> if (!isRealCar) JvmFallbackState.applySimOp("set", "screenOn", params.optBoolean("enabled", true).toString())
         }
         return JSONObject()
             .put("ok", true)

@@ -270,8 +270,13 @@ fn test_l2_parked_idle_telemetry_short_circuit_and_runtime_perm_cache_refresh() 
 
 #[test]
 fn test_l2_dashboard_trusted_subject_goes_through_gateway_without_string_bypass() {
+    let dir = env::temp_dir().join("dicore_test_ffi_hw1_sysctrl");
+    let _ = fs::remove_dir_all(&dir);
     let mut rt = DiCoreRuntime::new();
-    let _ = rt.init_with_options(KernelInitOptions::default());
+    let _ = rt.init_with_options(KernelInitOptions {
+        files_dir: Some(dir.to_string_lossy().to_string()),
+        ..KernelInitOptions::default()
+    });
 
     // 1. `__dashboard__` 作为网关显式受信主体，普通车控动作、特征读取与安全特征写入均正常放行
     let act_ok = execute_byd_action_in_runtime(
@@ -295,6 +300,50 @@ fn test_l2_dashboard_trusted_subject_goes_through_gateway_without_string_bypass(
         40,
     );
     assert_eq!(write_ok.get("ok"), Some(&json!(true)));
+
+    // 1b. P1-HW1: `__dashboard__` 及仅声明 `byd.write`（未声明 `sys.control`）的第三方插件严禁越权调用 `wifi` / `bluetooth` / `screen` 系统级控制动作
+    assert!(rt
+        .plugin_manager
+        .create_plugin(&json!({"id": "ext-only-byd-write"}), 1_000)
+        .is_ok());
+    assert!(rt
+        .plugin_manager
+        .write_file(
+            "ext-only-byd-write",
+            "manifest.json",
+            r#"{"id":"ext-only-byd-write","permissions":["byd.write"]}"#,
+            2_000,
+        )
+        .is_ok());
+    for sys_act in ["wifi", "bluetooth", "screen", "SCREEN"] {
+        for caller_no_sys in ["__dashboard__", "ext-only-byd-write"] {
+            let denied_sys = execute_byd_action_in_runtime(
+                &mut rt,
+                caller_no_sys,
+                sys_act,
+                &json!({"enabled": false}),
+                false,
+            )
+            .expect("缺少 sys.control 调用系统级动作应返回拒绝 JSON");
+            assert_eq!(
+                denied_sys.get("ok"),
+                Some(&json!(false)),
+                "主体 {caller_no_sys} 调用 {sys_act} 必须被拒"
+            );
+            assert_eq!(denied_sys.get("denied"), Some(&json!(true)));
+            assert_eq!(denied_sys.get("permission"), Some(&json!("sys.control")));
+        }
+        // 持有 byd.write + sys.control 的内置插件（如 core-ai-voice / core-top-bar）100% 正常放行
+        let voice_ok = execute_byd_action_in_runtime(
+            &mut rt,
+            "core-ai-voice",
+            sys_act,
+            &json!({"enabled": true}),
+            false,
+        )
+        .expect("core-ai-voice 调用系统级动作应放行");
+        assert_eq!(voice_ok.get("ok"), Some(&json!(true)));
+    }
 
     // 2. 底盘禁写特征码对 `__dashboard__` 依然 100% 触发硬件安全防火墙拦截
     let blocked_chassis =
@@ -341,6 +390,8 @@ fn test_l2_dashboard_trusted_subject_goes_through_gateway_without_string_bypass(
         50,
     );
     assert_eq!(revoked_write.get("denied"), Some(&json!(true)));
+
+    let _ = fs::remove_dir_all(&dir);
 }
 
 struct FfiMockRsaSigner;

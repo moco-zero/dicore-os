@@ -262,5 +262,116 @@ class BydRealAutoPollerAndControllerTest {
 
         val blockedChassis = JSONObject(bridge.bydWriteFor(seatPluginToken, "adas", "0x90010001", 1))
         assertFalse("底盘制动危险特征码必须被 100% 拦截", blockedChassis.getBoolean("ok"))
+        bridge.shutdown()
+    }
+
+    @Test
+    fun testP1Hw1ReadFeatureAdbFallbackRequiresSysShellAndSystemActionsRequireSysControlAsync() {
+        val context: Context = RuntimeEnvironment.getApplication()
+        cc.dicore.caros.ffi.RustCoreBridge.initKernel(useMockSource = false, filesDir = context.filesDir.absolutePath)
+        cc.dicore.caros.bridge.PluginAssetUnpacker.ensureAllBuiltinsExtracted(context)
+        cc.dicore.caros.ffi.RustCoreBridge.pluginWrite(
+            "tp-zero-reader",
+            "manifest.json",
+            """{"id":"tp-zero-reader","name":"只读无Shell插件","version":"1.0.0","enabled":true,"permissions":[]}"""
+        )
+        cc.dicore.caros.ffi.RustCoreBridge.pluginWrite(
+            "tp-only-byd-write",
+            "manifest.json",
+            """{"id":"tp-only-byd-write","name":"仅车控写插件","version":"1.0.0","enabled":true,"permissions":["byd.write"]}"""
+        )
+        cc.dicore.caros.ffi.RustCoreBridge.pluginWrite(
+            "tp-full-sysctrl",
+            "manifest.json",
+            """{"id":"tp-full-sysctrl","name":"车控+系统控制插件","version":"1.0.0","enabled":true,"permissions":["byd.write","sys.control"]}"""
+        )
+
+        // 1. 直接验证 BydAutoController：未获授 sys.shell 时绝不触达 LocalADB；获授 sys.shell 时超时收敛 <= 1500ms；screen 经 asyncIoDispatcher 异步下发零阻塞调用线程
+        val adbCalls = java.util.concurrent.CopyOnWriteArrayList<Pair<String, Int>>()
+        val screenDone = java.util.concurrent.CountDownLatch(1)
+        val callerThreadId = Thread.currentThread().id
+        val adbWorkerThreadId = java.util.concurrent.atomic.AtomicLong(-1L)
+
+        val controller = BydAutoController(
+            appContext = context,
+            featureIds = mapOf("UNKNOWN_UNMAPPED_TEST" to 0x77770001),
+            autoServiceProvider = { null },
+            classResolver = { throw ClassNotFoundException(it) },
+            localAdbProber = { true },
+            localAdbExecutor = { cmd, timeoutMs ->
+                adbWorkerThreadId.set(Thread.currentThread().id)
+                adbCalls.add(cmd to timeoutMs)
+                if (cmd.startsWith("input keyevent")) {
+                    Thread.sleep(220)
+                    screenDone.countDown()
+                    """{"ok":true,"exitCode":0,"output":""}"""
+                } else {
+                    """{"ok":true,"exitCode":0,"output":"0x77770001 = 42 (dumpsys)"}"""
+                }
+            }
+        )
+
+        val unprivRead = controller.readFeature("setting", "UNKNOWN_UNMAPPED_TEST", 0x77770001, "auto", allowPrivilegedAdbFallback = false)
+        assertFalse("无 sys.shell 权限时 auto 服务未命中不得回退 LocalADB", unprivRead.optBoolean("ok", true))
+        assertEquals("无 sys.shell 权限时 LocalADB 调用次数必须为 0", 0, adbCalls.size)
+
+        val shellRead = controller.readFeature("setting", "UNKNOWN_UNMAPPED_TEST", 0x77770001, "auto", allowPrivilegedAdbFallback = true)
+        assertTrue("获授 sys.shell 时应允许回退 LocalADB", shellRead.optBoolean("ok", false))
+        assertEquals("LocalADB", shellRead.optString("source"))
+        assertEquals(1, adbCalls.size)
+        assertTrue("LocalADB dumpsys 回退超时必须 <= 1500ms", adbCalls[0].second <= 1500)
+
+        val ioPool = java.util.concurrent.Executors.newSingleThreadExecutor()
+        try {
+            val t0 = System.nanoTime()
+            val screenRes = controller.executeQuickAction(
+                rawAction = "screen",
+                paramsJson = """{"enabled":false}""",
+                rustValidatedResult = JSONObject().put("ok", true),
+                asyncIoDispatcher = { task -> ioPool.execute(task) }
+            )
+            val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+            assertTrue(screenRes.optBoolean("ok", false))
+            assertTrue("screen 动作在异步分发模式下不得阻塞调用方桥接线程（实际耗时 ${elapsedMs}ms）", elapsedMs < 150L)
+            assertTrue("后台线程池应在合理时间内执行完 input keyevent 223", screenDone.await(2, java.util.concurrent.TimeUnit.SECONDS))
+            assertTrue("input keyevent 必须在后台线程执行而非同步桥接线程", adbWorkerThreadId.get() != callerThreadId)
+            assertTrue(adbCalls.any { it.first == "input keyevent 223" && it.second <= 1500 })
+        } finally {
+            ioPool.shutdownNow()
+        }
+
+        // 2. 验证 CarOSNativeBridge / RustCoreBridge：__dashboard__ 与仅含 byd.write 的插件调 wifi/bluetooth/screen 100% 拒绝 sys.control
+        val fakeAuto = FakeDiLinkAutoService()
+        val rawBridge = BydRawBridge(
+            appContext = context,
+            autoServiceProvider = { fakeAuto },
+            classResolver = { clsName ->
+                if (clsName == BydRawBridge.BYD_FEATURE_IDS_CLASS) FakeBydFeatureIds::class.java
+                else throw ClassNotFoundException(clsName)
+            }
+        )
+        rawBridge.initialize()
+        val bridge = CarOSNativeBridge(context, rawBridge, { null }, NoopEmitter)
+        try {
+            val dashToken = bridge.issueHostPluginContext("__dashboard__")
+            val onlyBydWriteToken = bridge.issueHostPluginContext("tp-only-byd-write")
+            val fullSysCtrlToken = bridge.issueHostPluginContext("tp-full-sysctrl")
+            val voiceToken = bridge.issueHostPluginContext("core-ai-voice")
+
+            // 仅含 byd.write 的插件可正常调空调舒适动作，但调 wifi / bluetooth / screen 必须被 sys.control 拦截
+            assertTrue(JSONObject(bridge.bydActionFor(onlyBydWriteToken, "ac_temp", """{"value":23}""")).optBoolean("ok", false))
+            for (sysAct in listOf("wifi", "bluetooth", "screen")) {
+                for (tok in listOf(dashToken, onlyBydWriteToken)) {
+                    val denied = JSONObject(bridge.bydActionFor(tok, sysAct, """{"enabled":false}"""))
+                    assertFalse("无 sys.control 的主体调 $sysAct 必须被拒", denied.optBoolean("ok", true))
+                    assertTrue(denied.optBoolean("denied", false))
+                    assertEquals("sys.control", denied.optString("permission"))
+                }
+                assertTrue(JSONObject(bridge.bydActionFor(fullSysCtrlToken, sysAct, """{"enabled":true}""")).optBoolean("ok", false))
+                assertTrue(JSONObject(bridge.bydActionFor(voiceToken, sysAct, """{"enabled":true}""")).optBoolean("ok", false))
+            }
+        } finally {
+            bridge.shutdown()
+        }
     }
 }

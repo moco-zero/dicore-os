@@ -20,10 +20,15 @@ class BydAutoController(
     private val appContext: Context,
     private val featureIds: Map<String, Int>,
     private val autoServiceProvider: () -> Any?,
-    classResolver: (String) -> Class<*> = { name -> Class.forName(name) }
+    classResolver: (String) -> Class<*> = { name -> Class.forName(name) },
+    private val localAdbProber: () -> Boolean = { RustCoreBridge.probeLocalAdb() },
+    private val localAdbExecutor: (String, Int) -> String = { cmd, timeoutMs ->
+        RustCoreBridge.execLocalAdb(cmd, timeoutMs)
+    }
 ) {
 
     companion object {
+        private const val LOCAL_ADB_FALLBACK_TIMEOUT_MS = 1500
         private val FORBIDDEN_CONTROL_FIDS = setOf(
             0x90010001L.toInt(),
             0x90020001L.toInt(),
@@ -47,13 +52,14 @@ class BydAutoController(
     fun executeQuickAction(
         rawAction: String,
         paramsJson: String,
-        rustValidatedResult: JSONObject
+        rustValidatedResult: JSONObject,
+        asyncIoDispatcher: ((() -> Unit) -> Unit)? = null
     ): JSONObject {
         val act = rawAction.trim().lowercase(Locale.ROOT)
         val params = runCatching { JSONObject(paramsJson) }.getOrNull() ?: JSONObject()
 
         if (act == "wifi" || act == "bluetooth" || act == "screen") {
-            return executeHostSystemEffect(act, params)
+            return executeHostSystemEffect(act, params, asyncIoDispatcher)
         }
 
         val ops = extractOrBuildHardwareOps(act, params, rustValidatedResult)
@@ -98,12 +104,16 @@ class BydAutoController(
             .put("message", "")
     }
 
-    /** 真车通用特征读取：优先探测 `auto` 服务数组/标量接口，回退 `BYDAuto*Device` 与 `LocalADB`。 */
+    /**
+     * 真车通用特征读取：优先探测 `auto` 服务数组/标量接口与 `BYDAuto*Device`；
+     * 仅在调用方明确获授 `sys.shell`（`allowPrivilegedAdbFallback == true`）时才允许回退特权 `LocalADB` `dumpsys auto`。
+     */
     fun readFeature(
         deviceAlias: String,
         featureKeyOrHex: String,
         preResolvedFid: Int,
-        kind: String
+        kind: String,
+        allowPrivilegedAdbFallback: Boolean = false
     ): JSONObject {
         val fid = if (preResolvedFid != 0) preResolvedFid else (resolveFeatureId(featureKeyOrHex) ?: 0)
         val out = JSONObject().put("device", deviceAlias).put("feature", featureKeyOrHex)
@@ -127,9 +137,14 @@ class BydAutoController(
             }
         }
 
-        if (RustCoreBridge.probeLocalAdb()) {
+        if (allowPrivilegedAdbFallback && localAdbProber()) {
             val adbRes = runCatching {
-                JSONObject(RustCoreBridge.execLocalAdb("dumpsys auto 2>/dev/null | grep -i -m 1 '$fidHex'", 3000))
+                JSONObject(
+                    localAdbExecutor(
+                        "dumpsys auto 2>/dev/null | grep -i -m 1 '$fidHex'",
+                        LOCAL_ADB_FALLBACK_TIMEOUT_MS
+                    )
+                )
             }.getOrNull()
             val line = adbRes?.optString("output", "")?.trim().orEmpty()
             if (line.isNotEmpty()) {
@@ -358,7 +373,11 @@ class BydAutoController(
         }
     }
 
-    private fun executeHostSystemEffect(act: String, params: JSONObject): JSONObject {
+    private fun executeHostSystemEffect(
+        act: String,
+        params: JSONObject,
+        asyncIoDispatcher: ((() -> Unit) -> Unit)?
+    ): JSONObject {
         val on = params.optBoolean("enabled", true)
         when (act) {
             "wifi" -> runCatching {
@@ -372,8 +391,20 @@ class BydAutoController(
                 @Suppress("MissingPermission")
                 if (on) bt?.enable() else bt?.disable()
             }
-            "screen" -> if (RustCoreBridge.probeLocalAdb()) {
-                RustCoreBridge.execLocalAdb("input keyevent ${if (on) 224 else 223}", 3000)
+            "screen" -> {
+                // 移交后台有界 IO 线程池异步下发 LocalADB 息屏/亮屏按键，彻底消除 WebView @JavascriptInterface 同步 TCP 阻塞。
+                val dispatchScreenKey = {
+                    if (localAdbProber()) {
+                        runCatching {
+                            localAdbExecutor("input keyevent ${if (on) 224 else 223}", LOCAL_ADB_FALLBACK_TIMEOUT_MS)
+                        }
+                    }
+                }
+                if (asyncIoDispatcher != null) {
+                    asyncIoDispatcher(dispatchScreenKey)
+                } else {
+                    dispatchScreenKey()
+                }
             }
         }
         return JSONObject().put("ok", true).put("action", act)

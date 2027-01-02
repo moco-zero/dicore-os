@@ -350,6 +350,13 @@ pub extern "system" fn Java_cc_dicore_caros_ffi_RustCoreBridge_nativeResolveStee
     into_jstring(&env, &out)
 }
 
+pub(crate) fn is_host_system_control_action(action: &str) -> bool {
+    let act = action.trim();
+    act.eq_ignore_ascii_case("wifi")
+        || act.eq_ignore_ascii_case("bluetooth")
+        || act.eq_ignore_ascii_case("screen")
+}
+
 pub(crate) fn execute_byd_action_in_runtime(
     rt: &mut DiCoreRuntime,
     caller: &str,
@@ -357,7 +364,8 @@ pub(crate) fn execute_byd_action_in_runtime(
     params: &Value,
     is_real_car: bool,
 ) -> Result<Value, DiCoreError> {
-    // 彻底消除字符串旁路：桌面受信主体（`__dashboard__`）、空主体与所有插件一律统一经 CapabilityGateway 鉴权
+    // 彻底消除字符串旁路：桌面受信主体（`__dashboard__`）、空主体与所有插件一律统一经 CapabilityGateway 鉴权；
+    // 其中 `wifi` / `bluetooth` / `screen` 系统级控制动作除 `byd.write` 外还必须同时持有 `sys.control` 权限域。
     let trimmed = caller.trim();
     let declared = declared_perms_of(rt, trimmed);
     let builtin = is_bundled_core_plugin(trimmed);
@@ -366,6 +374,15 @@ pub(crate) fn execute_byd_action_in_runtime(
         .is_domain_granted(trimmed, builtin, &declared, CapabilityDomain::BydWrite)
     {
         return Ok(rt.gateway.denied_json(trimmed, CapabilityDomain::BydWrite));
+    }
+    if is_host_system_control_action(action)
+        && !rt
+            .gateway
+            .is_domain_granted(trimmed, builtin, &declared, CapabilityDomain::SysControl)
+    {
+        return Ok(rt
+            .gateway
+            .denied_json(trimmed, CapabilityDomain::SysControl));
     }
     let result = execute_quick_action(&mut rt.sim_car, action, params, is_real_car);
     serde_json::to_value(result).map_err(|e| DiCoreError::InvalidPayload {

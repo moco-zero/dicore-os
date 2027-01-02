@@ -38,7 +38,7 @@ class BydBridgeDelegate(
             return outStr
         }
         if (isRealCar) {
-            val hwOut = bydRawBridge.controller.executeQuickAction(action, paramsJson, rustObj)
+            val hwOut = bydRawBridge.controller.executeQuickAction(action, paramsJson, rustObj, submitIo)
             if (hwOut.optBoolean("ok", false)) {
                 submitIo {
                     val delta = bydRawBridge.sampleRealTelemetryDeltaOnWorker(force = true)
@@ -63,7 +63,7 @@ class BydBridgeDelegate(
         return outStr
     }
 
-    /** 执行经 `byd.read` 预检的底层特征单点读取。 */
+    /** 执行经 `byd.read` 预检的底层特征单点读取（仅获授 `sys.shell` 主体允许回退特权 `LocalADB` `dumpsys auto`）。 */
     fun readFor(pluginId: String, device: String, fid: String, kind: String): String {
         val preStr = RustCoreBridge.bydReadFor(pluginId, device, fid)
         if (bydRawBridge.operatingMode != BridgeOperatingMode.BYD_HARDWARE_REFLECTION) {
@@ -73,11 +73,15 @@ class BydBridgeDelegate(
         if (!preObj.optBoolean("ok", false)) {
             return preStr
         }
+        val canUseSysShell = runCatching {
+            JSONObject(RustCoreBridge.checkPluginDomain(pluginId, "sys.shell")).optBoolean("ok", false)
+        }.getOrDefault(false)
         return bydRawBridge.controller.readFeature(
             deviceAlias = device,
             featureKeyOrHex = fid,
             preResolvedFid = preObj.optInt("fid", 0),
-            kind = kind
+            kind = kind,
+            allowPrivilegedAdbFallback = canUseSysShell
         ).toString()
     }
 

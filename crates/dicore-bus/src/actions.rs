@@ -16,7 +16,8 @@ pub fn execute_quick_action(
     params: &Value,
     is_real_car: bool,
 ) -> BydActionResult {
-    let act = action.trim();
+    let norm = action.trim().to_ascii_lowercase();
+    let act = norm.as_str();
     if let Some(res) = handle_climate_or_seat(sim, act, params, is_real_car) {
         return res;
     }
