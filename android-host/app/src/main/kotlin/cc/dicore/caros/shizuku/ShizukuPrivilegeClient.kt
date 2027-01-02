@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.DeadObjectException
+import android.os.Looper
 import android.os.ParcelFileDescriptor
 import cc.dicore.caros.MainActivity
 import cc.dicore.caros.ffi.RustCoreBridge
@@ -347,6 +348,17 @@ object ShizukuPrivilegeClient {
                     "error",
                     if (isBinderAlive()) "Shizuku 服务运行中但尚未授予迪核特权" else "Shizuku 服务未启动或未连接"
                 )
+        }
+        if (!syncWorkerForTest &&
+            backendOverride == null &&
+            runCatching { Looper.getMainLooper() != null && Looper.myLooper() == Looper.getMainLooper() }.getOrDefault(false)
+        ) {
+            return JSONObject()
+                .put("ok", false)
+                .put("mode", "shizuku")
+                .put("channel", "Shizuku")
+                .put("exitCode", -1)
+                .put("error", "严禁在 UI 主线程同步阻塞执行 Shizuku 远端子进程")
         }
         return activeBackend().execRemoteShell(cmd, timeoutMs)
     }

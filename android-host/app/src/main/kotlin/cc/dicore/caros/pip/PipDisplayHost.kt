@@ -27,9 +27,7 @@ import cc.dicore.caros.ui.HoleRect
 import org.json.JSONObject
 import java.lang.ref.WeakReference
 import java.util.Locale
-import java.util.concurrent.Callable
 import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
 
 /**
  * 抽象底层 `VirtualDisplay` 受管句柄，支持按需创建、尺寸调整与确定性释放核验。
@@ -371,8 +369,8 @@ class PipDisplayHost internal constructor(
                     safeH,
                     density,
                     surface,
-                    DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
-                        DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC
+                    // 严禁附加 VIRTUAL_DISPLAY_FLAG_PUBLIC，彻底避免触发比亚迪多屏/高德仪表盘广播死锁
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
                 )?.let { SystemManagedVirtualDisplay(it) }
             } ?: return switchToFallback()
 
@@ -481,7 +479,7 @@ class PipDisplayHost internal constructor(
                 }
             }.getOrNull()
 
-            // ==================== 路径 A：UID 2000 特权直投（首选，彻底消灭 launchDisplayId Permission Denial） ====================
+            // ==================== 路径 A：UID 2000 纯异步非阻塞特权直投（零 future.get 同步等待） ====================
             val uid2000Cmd = buildSafeUid2000MainLaunchCommand(
                 displayId = displayId,
                 pkg = cleanPkg,
@@ -489,62 +487,43 @@ class PipDisplayHost internal constructor(
                 clearTaskForReembed = clearTaskForReembed
             )
             if (uid2000Cmd != null) {
-                val (launchedViaUid2000, channelUsed) = tryDirectLaunchViaUid2000(uid2000Cmd)
-                if (launchedViaUid2000) {
+                val fastChannel = dispatchDirectLaunchViaUid2000Async(
+                    cmd = uid2000Cmd,
+                    cleanPkg = cleanPkg,
+                    onAsyncFallback = {
+                        launchAppViaStandardDisplayOrFallback(
+                            cleanPkg = cleanPkg,
+                            displayId = displayId,
+                            launchIntent = MapPackageCatalog.resolveLaunchIntent(pm, cleanPkg) ?: launchIntent,
+                            resolvedComp = resolvedComp,
+                            clearTaskForReembed = clearTaskForReembed,
+                            allowFullscreenFallbackOnDenial = allowFullscreenFallbackOnDenial
+                        )
+                    }
+                )
+                if (fastChannel != null) {
                     if (clearTaskForReembed && resolvedComp != null) {
                         uid2000DisplayStarterForTest?.invoke(resolvedComp, displayId)
                     }
-                    markPipProjectionActive(cleanPkg)
                     return out
                         .put("ok", true)
                         .put("displayId", displayId)
                         .put("uid2000Direct", true)
-                        .put("channel", channelUsed)
+                        .put("channel", fastChannel)
                         .put("clearTaskReembed", clearTaskForReembed)
                 }
             }
 
             // ==================== 路径 B：普通 startActivity 尝试 + SecurityException 智能自愈与优雅全屏降级 ====================
-            return try {
-                if (clearTaskForReembed) {
-                    launchIntent.addFlags(
-                        Intent.FLAG_ACTIVITY_NEW_TASK or
-                            Intent.FLAG_ACTIVITY_CLEAR_TOP or
-                            Intent.FLAG_ACTIVITY_CLEAR_TASK
-                    )
-                } else {
-                    launchIntent.addFlags(
-                        Intent.FLAG_ACTIVITY_NEW_TASK or
-                            Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                            Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
-                    )
-                }
-                val opts = ActivityOptions.makeBasic().setLaunchDisplayId(displayId)
-                startActivityWithOptions(launchIntent, opts.toBundle())
-                if (clearTaskForReembed && resolvedComp != null) {
-                    triggerUid2000DisplayMoveAssistAsync(resolvedComp, displayId)
-                }
-                markPipProjectionActive(cleanPkg)
-                out.put("ok", true).put("displayId", displayId).put("clearTaskReembed", clearTaskForReembed)
-            } catch (t: Throwable) {
-                if (isCrossDisplayPermissionDenial(t)) {
-                    handlePermissionDenialSelfHealOrFullscreenFallback(
-                        cleanPkg = cleanPkg,
-                        fallbackIntent = MapPackageCatalog.resolveLaunchIntent(pm, cleanPkg) ?: launchIntent,
-                        pendingNav = null,
-                        allowFullscreenFallback = allowFullscreenFallbackOnDenial,
-                        out = out
-                    )
-                } else {
-                    if (!displayingMap) {
-                        pipSessionRequested = false
-                        pendingLaunchPackage = ""
-                        pendingClearTaskReembed = false
-                        releaseVirtualDisplay()
-                    }
-                    out.put("ok", false).put("error", "跨屏启动受限: ${t.message}")
-                }
-            }
+            return launchAppViaStandardDisplayOrFallback(
+                cleanPkg = cleanPkg,
+                displayId = displayId,
+                launchIntent = launchIntent,
+                resolvedComp = resolvedComp,
+                clearTaskForReembed = clearTaskForReembed,
+                allowFullscreenFallbackOnDenial = allowFullscreenFallbackOnDenial,
+                out = out
+            )
         }
         if (activeMode == PipRenderMode.VIRTUAL_DISPLAY_EMBEDDED && sdkInt >= Build.VERSION_CODES.O) {
             activePackage = cleanPkg
@@ -591,29 +570,91 @@ class PipDisplayHost internal constructor(
             msg.contains("launchDisplayId", ignoreCase = true)
     }
 
-    /**
-     * 在受控独立工作线程上限时 `2500ms` 尝试通过 `UID 2000`（`Shizuku` 或已授信 `LocalADB`）执行跨屏 `am start --display`：
-     * 1. 主线程仅在「既无 Shizuku 授权、内存未缓存 `syncedLocalAdbVerified`、无 `testOverride` 且 `AndroidKeyStore` 从未配对本机 ADB 密钥」时
-     *    0ms 快速返回 `false to "App"`，保证未配对车机主线程 0 网络等待；
-     * 2. 只要 KeyStore 已存在本机 ADB 密钥或 `testOverride != null`，即进入后台工作线程调用
-     *    `Uid2000PrivilegeEngine.isUid2000Ready(allowBlockingAdbProbe = true)` 完成 `<20ms` 零弹窗握手核验并立即执行 `am start --display`，
-     *    彻底根治冷启动首帧 `telemetryWorker` 尚未跑完时的 `LocalADB` 异步授信竞态漏判。
-     */
-    private fun tryDirectLaunchViaUid2000(cmd: String): Pair<Boolean, String> {
-        val fastReady = Uid2000PrivilegeEngine.isUid2000Ready(allowBlockingAdbProbe = false) ||
-            ShizukuPrivilegeClient.isAuthorized()
-        val hasTestOverride = Uid2000PrivilegeEngine.testOverride != null
-        if (!fastReady && !hasTestOverride && !AndroidKeyStoreAdbSigner.hasExistingIdentity()) {
-            return false to "App"
-        }
+    private fun launchAppViaStandardDisplayOrFallback(
+        cleanPkg: String,
+        displayId: Int,
+        launchIntent: Intent,
+        resolvedComp: ComponentName?,
+        clearTaskForReembed: Boolean,
+        allowFullscreenFallbackOnDenial: Boolean,
+        out: JSONObject = JSONObject().put("pkg", cleanPkg)
+    ): JSONObject {
+        val pm = context.packageManager
         return try {
-            val future = uid2000LaunchExecutor.submit(Callable {
-                if (!Uid2000PrivilegeEngine.isUid2000Ready(allowBlockingAdbProbe = true) &&
-                    !ShizukuPrivilegeClient.isAuthorized()
-                ) {
-                    return@Callable false to "App"
+            if (clearTaskForReembed) {
+                launchIntent.addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                        Intent.FLAG_ACTIVITY_CLEAR_TASK
+                )
+            } else {
+                launchIntent.addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                )
+            }
+            val opts = ActivityOptions.makeBasic().setLaunchDisplayId(displayId)
+            startActivityWithOptions(launchIntent, opts.toBundle())
+            if (clearTaskForReembed && resolvedComp != null) {
+                triggerUid2000DisplayMoveAssistAsync(resolvedComp, displayId)
+            }
+            markPipProjectionActive(cleanPkg)
+            out.put("ok", true).put("displayId", displayId).put("clearTaskReembed", clearTaskForReembed)
+        } catch (t: Throwable) {
+            if (isCrossDisplayPermissionDenial(t)) {
+                handlePermissionDenialSelfHealOrFullscreenFallback(
+                    cleanPkg = cleanPkg,
+                    fallbackIntent = MapPackageCatalog.resolveLaunchIntent(pm, cleanPkg) ?: launchIntent,
+                    pendingNav = null,
+                    allowFullscreenFallback = allowFullscreenFallbackOnDenial,
+                    out = out
+                )
+            } else {
+                if (!displayingMap) {
+                    pipSessionRequested = false
+                    pendingLaunchPackage = ""
+                    pendingClearTaskReembed = false
+                    releaseVirtualDisplay()
                 }
-                val channel = Uid2000PrivilegeEngine.activePrivilegeChannel(allowBlockingAdbProbe = false)
+                out.put("ok", false).put("error", "跨屏启动受限: ${t.message}")
+            }
+        }
+    }
+
+    /**
+     * 纯异步非阻塞投递 `UID 2000`（`Shizuku` 或已配对 `LocalADB`）跨屏 `am start --display` 命令：
+     * - 彻底废除 `future.get(...)` 同步阻塞，UI 主线程与桥接线程 0ms 立即返回；
+     * - 若后台工作线程握手发现 `LocalADB` 实际未授信或 `am start` 报错，自动在主线程回退路径 B 降级处理。
+     */
+    private fun dispatchDirectLaunchViaUid2000Async(
+        cmd: String,
+        cleanPkg: String,
+        onAsyncFallback: () -> Unit
+    ): String? {
+        val shizukuReady = ShizukuPrivilegeClient.isAuthorized()
+        val syncedAdbReady = Uid2000PrivilegeEngine.isUid2000Ready(allowBlockingAdbProbe = false)
+        val hasTestOverride = Uid2000PrivilegeEngine.testOverride != null
+        val mayHaveLocalAdb = !shizukuReady && !syncedAdbReady && AndroidKeyStoreAdbSigner.hasExistingIdentity()
+        if (!shizukuReady && !syncedAdbReady && !hasTestOverride && !mayHaveLocalAdb) {
+            return null
+        }
+
+        val predictedChannel = if (shizukuReady || syncedAdbReady || hasTestOverride) {
+            Uid2000PrivilegeEngine.activePrivilegeChannel(allowBlockingAdbProbe = false)
+        } else {
+            "LocalADB"
+        }
+
+        // 先行标记投射态（确保 UI/桥接线程零等待返回），若后台异步校验失败则自动回滚并切换路径 B
+        markPipProjectionActive(cleanPkg)
+
+        var syncFailed = false
+        val runSyncForTest = ShizukuPrivilegeClient.syncWorkerForTest || hasTestOverride
+        val task = Runnable {
+            val workerReady = Uid2000PrivilegeEngine.isUid2000Ready(allowBlockingAdbProbe = true) ||
+                ShizukuPrivilegeClient.isAuthorized()
+            val ok = if (workerReady) {
                 val res = Uid2000PrivilegeEngine.execPrivilegedCommand(
                     cmd = cmd,
                     timeoutMs = UID2000_DIRECT_LAUNCH_TIMEOUT_MS,
@@ -624,13 +665,33 @@ class PipDisplayHost internal constructor(
                     output.contains("SecurityException", ignoreCase = true) ||
                     output.contains("Permission Denial", ignoreCase = true) ||
                     output.contains("Activity not started", ignoreCase = true)
-                val ok = res.optBoolean("ok", false) && !hasAmError
-                ok to res.optString("channel", channel).ifBlank { channel }
-            })
-            future.get((UID2000_DIRECT_LAUNCH_TIMEOUT_MS + 350).toLong(), TimeUnit.MILLISECONDS)
-        } catch (_: Throwable) {
-            false to "App"
+                res.optBoolean("ok", false) && !hasAmError
+            } else {
+                false
+            }
+            if (!ok) {
+                if (runSyncForTest) {
+                    syncFailed = true
+                } else {
+                    mainHandler.post {
+                        if (activePackage == cleanPkg) {
+                            displayingMap = false
+                            onAsyncFallback()
+                        }
+                    }
+                }
+            }
         }
+        if (runSyncForTest) {
+            task.run()
+            if (syncFailed) {
+                displayingMap = false
+                return null
+            }
+        } else {
+            uid2000LaunchExecutor.execute(task)
+        }
+        return predictedChannel
     }
 
     /**
@@ -800,43 +861,50 @@ class PipDisplayHost internal constructor(
             out.put("displayId", displayId)
 
             if (resolvedSchemeIntent != null) {
-                // 路径 A：UID 2000 特权直投导航 URI
+                val launchUriStandardOrFallback: () -> JSONObject = {
+                    try {
+                        val opts = ActivityOptions.makeBasic().setLaunchDisplayId(displayId)
+                        startActivityWithOptions(resolvedSchemeIntent, opts.toBundle())
+                        markPipProjectionActive(pkg)
+                        out.put("ok", true).put("method", "uri")
+                    } catch (t: Throwable) {
+                        if (isCrossDisplayPermissionDenial(t)) {
+                            handlePermissionDenialSelfHealOrFullscreenFallback(
+                                cleanPkg = pkg,
+                                fallbackIntent = resolvedSchemeIntent,
+                                pendingNav = PendingNavigateRequest(dest, lat, lng, actualFamily),
+                                allowFullscreenFallback = true,
+                                out = out
+                            )
+                        } else {
+                            if (!displayingMap) {
+                                pipSessionRequested = false
+                                releaseVirtualDisplay()
+                            }
+                            out.put("ok", false).put("error", t.message ?: "发起导航失败")
+                        }
+                    }
+                }
+
+                // 路径 A：UID 2000 纯异步非阻塞特权直投导航 URI
                 val uid2000UriCmd = buildSafeUid2000UriNavigateCommand(displayId, pkg, matchedUriStr)
                 if (uid2000UriCmd != null) {
-                    val (launchedViaUid2000, channelUsed) = tryDirectLaunchViaUid2000(uid2000UriCmd)
-                    if (launchedViaUid2000) {
-                        markPipProjectionActive(pkg)
+                    val fastChannel = dispatchDirectLaunchViaUid2000Async(
+                        cmd = uid2000UriCmd,
+                        cleanPkg = pkg,
+                        onAsyncFallback = { launchUriStandardOrFallback() }
+                    )
+                    if (fastChannel != null) {
                         return out
                             .put("ok", true)
                             .put("method", "uri")
                             .put("uid2000Direct", true)
-                            .put("channel", channelUsed)
+                            .put("channel", fastChannel)
                     }
                 }
 
                 // 路径 B：普通 startActivity + SecurityException 智能自愈或全屏降级
-                return try {
-                    val opts = ActivityOptions.makeBasic().setLaunchDisplayId(displayId)
-                    startActivityWithOptions(resolvedSchemeIntent, opts.toBundle())
-                    markPipProjectionActive(pkg)
-                    out.put("ok", true).put("method", "uri")
-                } catch (t: Throwable) {
-                    if (isCrossDisplayPermissionDenial(t)) {
-                        handlePermissionDenialSelfHealOrFullscreenFallback(
-                            cleanPkg = pkg,
-                            fallbackIntent = resolvedSchemeIntent,
-                            pendingNav = PendingNavigateRequest(dest, lat, lng, actualFamily),
-                            allowFullscreenFallback = true,
-                            out = out
-                        )
-                    } else {
-                        if (!displayingMap) {
-                            pipSessionRequested = false
-                            releaseVirtualDisplay()
-                        }
-                        out.put("ok", false).put("error", t.message ?: "发起导航失败")
-                    }
-                }
+                return launchUriStandardOrFallback()
             }
 
             // 高德共存版未注册 URI Scheme 过滤器时：先拉起画中画，延迟 600ms 发送高德车机标准路线规划广播 KEY_TYPE=10038

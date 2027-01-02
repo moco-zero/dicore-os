@@ -1055,6 +1055,9 @@ class CarOSNativeBridge(
         return true
     }
 
+    private fun isAutoPipEnabled(): Boolean =
+        RustCoreBridge.getKv("nav.auto_pip", "false").trim().equals("true", ignoreCase = true)
+
     @JavascriptInterface
     fun pipOpen(mapType: String?): String = pipOpenFor("", mapType)
 
@@ -1062,7 +1065,28 @@ class CarOSNativeBridge(
     fun pipOpenFor(callerToken: String?, mapType: String?): String {
         BridgeAccessGuard.checkSysControlOrDeniedJson(contextRegistry, callerToken, allowDashboard = true)
             ?.let { return it }
-        return (pipHostProvider()?.openMapByType(mapType.orEmpty()) ?: JSONObject().put("ok", false)).toString()
+        val boundPluginId = contextRegistry.resolveBoundPluginId(callerToken).orEmpty()
+        val pipHost = pipHostProvider()
+        // 当 nav.auto_pip != "true"（出厂默认关闭）时：
+        // 1. 针对冻结前端 runtime.js 开机 3s 自动调用 (dashboardToken)：直接安全返回不创建任何 VirtualDisplay；
+        // 2. 针对桌面快捷卡片点击地图图标（如 core-quick-seats #qs-pip）：若当前未处于画中画激活态，直接干净全屏启动所选地图。
+        if (!isAutoPipEnabled() && pipHost?.isDisplayingMap() != true) {
+            if (boundPluginId == PluginContextRegistry.DASHBOARD_SUBJECT_ID) {
+                return JSONObject()
+                    .put("ok", false)
+                    .put("autoPipDisabled", true)
+                    .put("message", "已关闭开机自动画中画虚拟屏投射")
+                    .toString()
+            }
+            val targetPkg = pipHost?.resolvePreferredPackageForType(mapType.orEmpty()).orEmpty()
+            val launched = targetPkg.isNotEmpty() && systemDelegate.launchApp(targetPkg)
+            return JSONObject()
+                .put("ok", launched)
+                .put("pkg", targetPkg)
+                .put("fallbackFullscreen", launched)
+                .toString()
+        }
+        return (pipHost?.openMapByType(mapType.orEmpty()) ?: JSONObject().put("ok", false)).toString()
     }
 
     @JavascriptInterface
@@ -1072,7 +1096,25 @@ class CarOSNativeBridge(
     fun pipOpenAppFor(callerToken: String?, pkg: String?): String {
         BridgeAccessGuard.checkSysControlOrDeniedJson(contextRegistry, callerToken, allowDashboard = true)
             ?.let { return it }
-        return (pipHostProvider()?.openAppInPip(pkg.orEmpty()) ?: JSONObject().put("ok", false)).toString()
+        val boundPluginId = contextRegistry.resolveBoundPluginId(callerToken).orEmpty()
+        val cleanPkg = pkg.orEmpty().trim()
+        val pipHost = pipHostProvider()
+        // 当 nav.auto_pip != "true" 且当前无活跃画中画时：
+        // 仅允许用户显式手动点击桌面选包浮层 (__dashboard__) 或设置页地图选包面板 (core-settings-studio) 按需启动画中画；
+        // 其余常规分类打开（如 openCategory('nav')）统一走干净标准全屏启动，绝不后台偷建 VirtualDisplay。
+        if (!isAutoPipEnabled() &&
+            pipHost?.isDisplayingMap() != true &&
+            boundPluginId != PluginContextRegistry.DASHBOARD_SUBJECT_ID &&
+            boundPluginId != "core-settings-studio"
+        ) {
+            val launched = cleanPkg.isNotEmpty() && systemDelegate.launchApp(cleanPkg)
+            return JSONObject()
+                .put("ok", launched)
+                .put("pkg", cleanPkg)
+                .put("fallbackFullscreen", launched)
+                .toString()
+        }
+        return (pipHost?.openAppInPip(cleanPkg) ?: JSONObject().put("ok", false)).toString()
     }
 
     @JavascriptInterface

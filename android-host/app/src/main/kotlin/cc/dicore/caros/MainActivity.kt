@@ -74,6 +74,19 @@ class MainActivity : Activity(), HostEventEmitter {
         internal const val BOOT_MUSIC_AUTO_RESUME_DELAY_MS = 3500L
         private const val STUDIO_ESCAPE_HOLD_MS = 850L
 
+        private val storageFlushExecutor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "dicore-storage-flusher").apply { isDaemon = true }
+        }
+
+        /** 将 KV 持久化落盘异步投递至独立后台单线程执行器，严禁在 UI 主线程同步抢占 Rust 全局锁执行 `sync_all()`。 */
+        internal fun flushStorageAsync() {
+            runCatching {
+                storageFlushExecutor.execute {
+                    runCatching { RustCoreBridge.flushStorage() }
+                }
+            }
+        }
+
         @Volatile
         private var activeRef: WeakReference<MainActivity>? = null
 
@@ -466,7 +479,7 @@ class MainActivity : Activity(), HostEventEmitter {
             if (::cabinLinkageCoordinator.isInitialized) {
                 runCatching { cabinLinkageCoordinator.onBeforeHostStandby() }
             }
-            runCatching { RustCoreBridge.flushStorage() }
+            flushStorageAsync()
             stopTelemetryLoopCompletely()
             return
         }
@@ -627,8 +640,8 @@ class MainActivity : Activity(), HostEventEmitter {
         hostInForegroundWindow = false
         wasStoppedToBackground = true
         mainHandler.removeCallbacks(triggerStudioEscapeRunnable)
-        // 切入后台前立即同步刷盘所有待防抖落盘的 KV 键值，确保零丢数据
-        runCatching { RustCoreBridge.flushStorage() }
+        // 切入后台时投递至独立后台单线程异步刷盘，严禁在切出外部应用的 UI 主线程同步抢占 Rust 全局锁执行 sync_all()
+        flushStorageAsync()
         GlobalBarService.syncWithHostVisibility(applicationContext, hostInForeground = false)
         if (!isFinishing && hostScreenInteractive && hasBackgroundTelemetryConsumers()) {
             startLowFreqBackgroundKeepAliveTelemetry()
@@ -649,7 +662,7 @@ class MainActivity : Activity(), HostEventEmitter {
             telemetrySchedule = null
         }
         runCatching { telemetryWorker.shutdownNow() }
-        runCatching { RustCoreBridge.flushStorage() }
+        flushStorageAsync()
         mainHandler.removeCallbacksAndMessages(null)
         if (::cabinLinkageCoordinator.isInitialized) {
             runCatching { cabinLinkageCoordinator.release() }

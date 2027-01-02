@@ -22,7 +22,7 @@ const BUILTIN_KV_DEFAULTS: &[(&str, &str)] = &[
     ("overlay.global_capsule", "true"),
     ("launcher.boot", "false"),
     ("nav.intercept_oem_home", "true"),
-    ("nav.auto_pip", "true"),
+    ("nav.auto_pip", "false"),
     ("music.auto_resume_boot", "false"),
     ("car.energy_type", "hev"),
     ("car.ev_capacity", "18.3"),

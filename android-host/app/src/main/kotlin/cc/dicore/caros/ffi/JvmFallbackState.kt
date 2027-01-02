@@ -119,7 +119,7 @@ internal object JvmFallbackState {
         kvMap["ui.anim_on"] = "true"
         kvMap["overlay.global_capsule"] = "true"
         kvMap["nav.intercept_oem_home"] = "true"
-        kvMap["nav.auto_pip"] = "true"
+        kvMap["nav.auto_pip"] = "false"
         kvMap["music.auto_resume_boot"] = "false"
         kvMap["car.energy_type"] = "hev"
         kvMap["car.ev_capacity"] = "18.3"

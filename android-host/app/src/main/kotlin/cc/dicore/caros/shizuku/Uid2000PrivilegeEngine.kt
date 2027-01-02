@@ -1,8 +1,10 @@
 package cc.dicore.caros.shizuku
 
+import android.os.Looper
 import cc.dicore.caros.adb.AndroidKeyStoreAdbSigner
 import cc.dicore.caros.ffi.RustCoreBridge
 import org.json.JSONObject
+import java.util.concurrent.Executors
 
 /**
  * `Shizuku` 优先、`LocalADB (127.0.0.1:5555)` 自动热备的双擎 `UID 2000` 统一调度器与遥测状态注入器。
@@ -39,21 +41,30 @@ object Uid2000PrivilegeEngine {
     @Volatile
     private var syncedLocalAdbVerified: Boolean = false
 
+    private val asyncPrivilegeExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "dicore-uid2000-async").apply { isDaemon = true }
+    }
+
     /** 同步更新本机无线 ADB 握手授信状态镜像。 */
     internal fun updateSyncedLocalAdbVerified(verified: Boolean) {
         syncedLocalAdbVerified = verified
     }
 
+    private fun isOnUiMainThread(): Boolean =
+        runCatching { Looper.getMainLooper() != null && Looper.myLooper() == Looper.getMainLooper() }
+            .getOrDefault(false)
+
     /**
      * 查询当前是否具备立即可用的 `UID 2000` 特权通道（`Shizuku` 已授权或 `LocalADB` 已授信）。
      *
-     * @param allowBlockingAdbProbe 允许在后台工作线程上按需发起一次 `127.0.0.1:5555` 零弹窗握手核验；主线程传 `false` 保持 0 阻塞。
+     * @param allowBlockingAdbProbe 允许在非 UI 主线程的工作线程上按需发起一次 `127.0.0.1:5555` 零弹窗握手核验；UI 主线程强制 0 阻塞。
      */
     fun isUid2000Ready(allowBlockingAdbProbe: Boolean = false): Boolean {
         testOverride?.let { return it.isReady }
         if (ShizukuPrivilegeClient.isAuthorized()) return true
         if (syncedLocalAdbVerified) return true
         if (!allowBlockingAdbProbe) return false
+        if (isOnUiMainThread() && localAdbAuthVerifierForTest == null) return false
         return verifyLocalAdbOnWorkerNow()
     }
 
@@ -61,10 +72,35 @@ object Uid2000PrivilegeEngine {
     fun activePrivilegeChannel(allowBlockingAdbProbe: Boolean = false): String {
         testOverride?.let { return if (it.isReady) it.channel else "App" }
         if (ShizukuPrivilegeClient.isAuthorized()) return "Shizuku"
-        if (syncedLocalAdbVerified || (allowBlockingAdbProbe && verifyLocalAdbOnWorkerNow())) {
+        val canProbe = allowBlockingAdbProbe && (!isOnUiMainThread() || localAdbAuthVerifierForTest != null)
+        if (syncedLocalAdbVerified || (canProbe && verifyLocalAdbOnWorkerNow())) {
             return "LocalADB"
         }
         return "App"
+    }
+
+    /**
+     * 纯异步非阻塞执行 `UID 2000` 特权命令（零 `future.get` 同步等待，供 UI 主线程或桥接线程安全投递）。
+     */
+    fun execPrivilegedCommandAsync(
+        cmd: String,
+        timeoutMs: Int = 8_000,
+        allowAdbEnroll: Boolean = false,
+        onComplete: ((JSONObject) -> Unit)? = null
+    ) {
+        val task = Runnable {
+            val res = runCatching {
+                execPrivilegedCommand(cmd, timeoutMs, allowAdbEnroll)
+            }.getOrElse { t ->
+                JSONObject().put("ok", false).put("exitCode", -1).put("error", t.message ?: "异步特权执行异常")
+            }
+            onComplete?.invoke(res)
+        }
+        if (ShizukuPrivilegeClient.syncWorkerForTest || testOverride != null) {
+            task.run()
+        } else {
+            asyncPrivilegeExecutor.execute(task)
+        }
     }
 
     /**

@@ -25,16 +25,13 @@ import android.widget.Toast
 import cc.dicore.caros.MainActivity
 import cc.dicore.caros.ffi.RustCoreBridge
 import cc.dicore.caros.pip.MapPackageCatalog
-import cc.dicore.caros.shizuku.ShizukuPrivilegeClient
-import cc.dicore.caros.shizuku.Uid2000PrivilegeEngine
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.util.Locale
-import java.util.concurrent.Executors
 
 /**
  * 汽水音乐（`com.luna.music*` / `com.ss.android.soda.music`）及车载音乐全系 `MediaSession` 原生直连、
- * 高清专辑封面有界编码、滚动单行/LRC 歌词三行上下文窗口、定向播控与 AI 语音搜索点歌协调器。
+ * 高清专辑封面有界编码、滚动单行/LRC 歌词三行上下文窗口、零窗口标准媒体服务唤醒与 AI 语音点歌协调器。
  */
 object SodaMusicController {
 
@@ -120,44 +117,33 @@ object SodaMusicController {
     /** 冷启动过渡态默认主标题（未保留历史曲目时展示，50ms 内即时响应点击且不虚转黑胶）。 */
     const val TRANSITION_LOADING_TITLE: String = "正在后台启动播放…"
 
-    /** 冷启动汽水音乐后等待 `MediaSession` 上线自动触发 `play()` / `playFromSearch()` 的有界有效窗口（毫秒）。 */
+    /** 当第三方手机版音乐进程彻底未启动且不支持后台服务唤醒时的温和引导文案（严禁后台偷拉 Activity 抢夺焦点）。 */
+    const val COLD_START_MANUAL_OPEN_TIP: String = "请先点击音乐封面打开一次音乐应用"
+
+    /** 冷启动车载音乐后等待 `MediaSession` 上线自动触发 `play()` / `playFromSearch()` 的有界有效窗口（毫秒）。 */
     const val DEFAULT_COLD_START_TTL_MS: Long = 8_000L
 
-    /** 当目标音乐包声明了 `MediaBrowserService` 时，等待第一层绑定生效后再按需升级第三层离屏虚拟屏的窗口（毫秒）。 */
-    internal const val BROWSER_TO_OFFSCREEN_ESCALATE_DELAY_MS: Long = 350L
+    /** 无 `MediaBrowserService`（或服务连接失败）且显式媒体按键广播仍未能后台唤醒会话时的零窗口兜底检查点（毫秒）。 */
+    internal const val NO_WINDOW_WAKE_FALLBACK_MS: Long = 2_200L
 
-    /** 无 `UID 2000` 特权且第一、二层仍未能后台唤醒目标应用时的硬性零跳转兜底检查点（毫秒）。 */
-    internal const val NO_UID2000_NON_JUMP_FALLBACK_MS: Long = 2_200L
-
-    /** 冷启动音乐应用建连期的六阶梯轮询兜底时间点（毫秒，覆盖 DiLink 4.0 实车后台冷启动建会话全周期）。 */
+    /** 冷启动音乐服务建连期的阶梯轮询时间点（毫秒）。 */
     internal val COLD_START_RETRY_STEP_DELAYS_MS: LongArray =
         longArrayOf(600L, 1_300L, 2_200L, 3_500L, 5_000L, 6_500L)
 
-    private data class PendingShizukuResumeRequest(
-        val appContext: Context,
-        val targetPkg: String,
-        val searchPhrase: String?,
-        val searchExtras: Bundle?
-    )
-
-    private val coldStartWorker = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "dicore-music-coldstart").apply { isDaemon = true }
-    }
-
-    /** 可注入单调时钟（供 L3 单元测试推进冷启动有效期与六阶梯重试）。 */
+    /** 可注入单调时钟（供 L3 单元测试推进冷启动有效期与阶梯重试）。 */
     internal var clockMsProvider: () -> Long = { SystemClock.uptimeMillis() }
 
-    /** 可选测试钩子：记录冷启动唤醒所采用的实际纯后台通道（`"media_browser"` | `"media_button_broadcast"` | `"uid2000_bg_display"` | `"awaiting_shizuku_auth"` | `"blocked_no_uid2000"`）。 */
+    /** 可选测试钩子：记录冷启动唤醒所采用的实际纯后台标准服务通道（`"media_browser"` | `"media_button_broadcast"` | `"service_wake_unavailable"`）。 */
     @Volatile
     internal var lastWakeChannelForTest: String = ""
         private set
 
-    /** 记录最近一次无特权不跳转兜底向用户发出的温和提示文案（供 L3 单测断言）。 */
+    /** 记录最近一次向用户发出的温和提示文案（供 L3 单测断言）。 */
     @Volatile
     internal var lastToastMessageForTest: String = ""
         private set
 
-    /** 累计在冷启动会话上线或阶梯轮询中触发 `play()` / `playFromSearch()` 的次数（供 L3 单元测试验证上线即播与进入播放态立即停试）。 */
+    /** 累计在冷启动会话上线或阶梯轮询中触发 `play()` / `playFromSearch()` 的次数。 */
     @Volatile
     internal var coldStartAutoPlayTriggerCountForTest: Int = 0
         private set
@@ -167,14 +153,7 @@ object SodaMusicController {
     private var pendingColdStartExpireAtMs: Long = 0L
     private var pendingColdStartSearchPhrase: String? = null
     private var pendingColdStartSearchExtras: Bundle? = null
-    private var pendingAllowPrivilegePrompt: Boolean = true
-    @Volatile
-    private var layer3DispatchedForCurrentColdStart: Boolean = false
-    private var pendingAfterShizukuAuth: PendingShizukuResumeRequest? = null
-    private var shizukuResumeListenerRegistered: Boolean = false
-    private val shizukuAuthResumeListener: () -> Unit = {
-        handleShizukuAuthorizedForPendingMusic()
-    }
+    private var pendingAllowManualOpenPrompt: Boolean = true
     private val scheduledColdStartRunnables = ArrayList<Runnable>()
 
     /** 可选测试桩：注入模拟的活跃控制器操作钩子（供 Robolectric L3 无头测试验证定向播控与 `playFromSearch`）。 */
@@ -191,19 +170,13 @@ object SodaMusicController {
     @Volatile
     internal var transportHookForTest: TransportTestHook? = null
 
-    /** 重置全部内存缓存、离屏虚拟屏与会话监听（供服务断开或 L3 单元测试隔离使用）。 */
+    /** 重置全部内存缓存与会话监听（供服务断开或 L3 单元测试隔离使用）。 */
     fun resetStateForTest() {
         unregisterSessionListeners()
         clearPendingColdStartPlay()
         MusicBrowserWakeHelper.resetForTest()
-        SodaBgAudioHost.resetForTest()
-        if (shizukuResumeListenerRegistered) {
-            shizukuResumeListenerRegistered = false
-            ShizukuPrivilegeClient.removeAuthorizationGrantedListener(shizukuAuthResumeListener)
-        }
         synchronized(stateLock) {
             preColdStartSnapshot = null
-            pendingAfterShizukuAuth = null
             cachedCoverKey = ""
             cachedCoverDataUrl = ""
             rollingSongKey = ""
@@ -217,19 +190,9 @@ object SodaMusicController {
         transportHookForTest = null
     }
 
-    /** 宿主 `MainActivity` 最终销毁时释放 `MediaBrowser` 临时连接与 `64x64` 离屏音频虚拟屏。 */
+    /** 宿主 `MainActivity` 最终销毁时释放 `MediaBrowser` 临时连接。 */
     fun releaseHostResourcesOnDestroy() {
         MusicBrowserWakeHelper.disconnectActiveBrowser()
-        SodaBgAudioHost.releaseAll()
-    }
-
-    /** 查询指定音乐包此前是否已在 `DiCoreBgAudioHost` 离屏虚拟屏中静默冷启动驻留。 */
-    fun isHostedOnBackgroundDisplay(rawPkg: String): Boolean =
-        SodaBgAudioHost.isHostedOnBackgroundDisplay(rawPkg)
-
-    /** 在用户主动将音乐包迁回主屏 `Display 0` 全屏展示后清除离屏驻留标记。 */
-    fun clearHostedOnBackgroundDisplay(rawPkg: String) {
-        SodaBgAudioHost.clearHostedOnBackgroundDisplay(rawPkg)
     }
 
     /** 判断指定包名（或应用展示标题）是否属于汽水音乐全变体家族。 */
@@ -475,8 +438,7 @@ object SodaMusicController {
             pendingColdStartExpireAtMs = clockMsProvider() + safeTtl
             pendingColdStartSearchPhrase = searchPhrase?.trim()?.takeIf { it.isNotEmpty() }
             pendingColdStartSearchExtras = searchExtras?.let { Bundle(it) }
-            pendingAllowPrivilegePrompt = allowPrivilegePrompt
-            layer3DispatchedForCurrentColdStart = false
+            pendingAllowManualOpenPrompt = allowPrivilegePrompt
             for (delayMs in COLD_START_RETRY_STEP_DELAYS_MS) {
                 val stepTask = Runnable {
                     executeColdStartLadderStep(appCtx, delayMs)
@@ -486,7 +448,8 @@ object SodaMusicController {
             }
             val expireTask = Runnable {
                 if (hasPendingColdStartPlayForTest() && !isCurrentlyPlaying()) {
-                    cancelPendingColdStartAndRestoreSnapshot(appCtx)
+                    val promptNow = synchronized(stateLock) { pendingAllowManualOpenPrompt }
+                    handleUnsupportedBackgroundWakeFallback(appCtx, promptNow)
                 }
             }
             scheduledColdStartRunnables.add(expireTask)
@@ -502,7 +465,6 @@ object SodaMusicController {
             pendingColdStartExpireAtMs = 0L
             pendingColdStartSearchPhrase = null
             pendingColdStartSearchExtras = null
-            layer3DispatchedForCurrentColdStart = false
             toCancel = scheduledColdStartRunnables.toList()
             scheduledColdStartRunnables.clear()
         }
@@ -696,19 +658,15 @@ object SodaMusicController {
     private fun executeColdStartLadderStep(appCtx: Context, stepDelayMs: Long) {
         val pendingPkg: String
         val expireAt: Long
-        val savedPhrase: String?
-        val savedExtras: Bundle?
         val allowPrompt: Boolean
         synchronized(stateLock) {
             pendingPkg = pendingColdStartPlayPkg
             expireAt = pendingColdStartExpireAtMs
-            savedPhrase = pendingColdStartSearchPhrase
-            savedExtras = pendingColdStartSearchExtras
-            allowPrompt = pendingAllowPrivilegePrompt
+            allowPrompt = pendingAllowManualOpenPrompt
         }
         if (pendingPkg.isEmpty()) return
         if (clockMsProvider() >= expireAt) {
-            cancelPendingColdStartAndRestoreSnapshot(appCtx)
+            handleUnsupportedBackgroundWakeFallback(appCtx, allowPrompt)
             return
         }
 
@@ -744,28 +702,16 @@ object SodaMusicController {
             return
         }
 
-        // 若第三层尚未派发且此刻 UID 2000 已就绪，立即补派离屏虚拟屏静默启动
-        if (!layer3DispatchedForCurrentColdStart && Uid2000PrivilegeEngine.isUid2000Ready(allowBlockingAdbProbe = false)) {
-            triggerLayer3OffscreenWake(appCtx, pendingPkg, savedPhrase, savedExtras)
-            return
-        }
-
-        // 无 UID 2000 且第一、二层在 2200ms 后仍未能后台唤醒目标音乐应用：硬性不跳转桌面兜底
-        if (!layer3DispatchedForCurrentColdStart &&
-            stepDelayMs >= NO_UID2000_NON_JUMP_FALLBACK_MS &&
-            !Uid2000PrivilegeEngine.isUid2000Ready(allowBlockingAdbProbe = false)
+        // 若无活跃 MediaBrowserService 连接且超过 2200ms 仍未唤醒任何 MediaSession，
+        // 严禁创建离屏虚拟屏或后台偷拉 Activity，仅恢复静默快照并温和提示车主点击音乐封面打开一次音乐应用
+        if (stepDelayMs >= NO_WINDOW_WAKE_FALLBACK_MS &&
+            MusicBrowserWakeHelper.activeBrowserBindCountForTest == 0
         ) {
-            handleNoUid2000NonJumpingFallback(
-                appCtx = appCtx,
-                failedPkg = pendingPkg,
-                searchPhrase = savedPhrase,
-                searchExtras = savedExtras,
-                allowPrompt = allowPrompt
-            )
+            handleUnsupportedBackgroundWakeFallback(appCtx, allowPrompt)
             return
         }
 
-        // 会话仍在离屏初始化建连期：补发显式 ComponentName ACTION_MEDIA_BUTTON 唤醒广播（0 界面切换）
+        // 标准服务仍在建连期：补发显式 ComponentName ACTION_MEDIA_BUTTON 唤醒广播（100% 零窗口、零焦点）
         coldStartAutoPlayTriggerCountForTest++
         MusicBrowserWakeHelper.sendExplicitMediaButtonBroadcast(appCtx, pendingPkg, KeyEvent.KEYCODE_MEDIA_PLAY)
     }
@@ -1388,13 +1334,11 @@ object SodaMusicController {
     }
 
     /**
-     * 三层零跳转纯后台冷启动唤醒主引擎（绝对禁止在主屏 `Display 0` 启动任何第三方 Activity）：
-     * - 0ms：发布过渡快照（`"正在后台启动播放…"` / `"正在后台静默唤醒 <应用名>…"`, `playing = false`）；
-     * - 第一层：若目标包声明 `MediaBrowserService`，主线程绑定 `MediaBrowser` 并在 `onConnected` 即刻触发 `play()` / `playFromSearch()`；
-     * - 第二层：枚举静态 `ACTION_MEDIA_BUTTON` 接收器发送带 `ComponentName` 与 `FLAG_INCLUDE_STOPPED_PACKAGES` 的显式播放广播；
-     * - 第三层：当 `UID 2000` 就绪且目标包无 `MediaBrowserService`（或 `350ms` 内仍未上线会话）时，
-     *   投射至常驻 `64x64` 离屏虚拟屏 `DiCoreBgAudioHost` 静默初始化播放器；
-     * - 无 `UID 2000` 2200ms 兜底：清除过渡态，按需请求一次 Shizuku 授权并在获批后自动走第三层续播，否则温和 Toast 引导授权。
+     * 100% 零窗口、零焦点的标准媒体服务冷启动唤醒链（严禁任何离屏虚拟屏或后台偷拉 Activity）：
+     * - ① 已有活跃 `MediaSession`：上层已直接调用 `transportControls.play()`；
+     * - ② 标准 `MediaBrowserService`：通过 [MusicBrowserWakeHelper] 后台 `bindService` 连接并在 `onConnected` 触发 `play()`；
+     * - ③ 显式媒体按键广播：向目标音乐包发送显式 `Intent.ACTION_MEDIA_BUTTON` (`KEYCODE_MEDIA_PLAY`) 广播；
+     * - 若第三方手机版音乐进程彻底未启动且不支持后台服务唤醒，仅温和 Toast 提示“请先点击音乐封面打开一次音乐应用”。
      */
     private fun startPureBackgroundColdStartWake(
         context: Context,
@@ -1410,7 +1354,7 @@ object SodaMusicController {
         // 1. 立即推送卡片过渡快照（点击 50ms 内即时反馈，未真正出声前不虚转黑胶）
         publishColdStartTransitionSnapshot(appCtx, cleanPkg)
 
-        // 2. 登记冷启动状态与 600..6500ms 六阶梯轮询
+        // 2. 登记冷启动状态与阶梯轮询
         armPendingColdStartPlay(
             context = appCtx,
             targetPkg = cleanPkg,
@@ -1420,7 +1364,7 @@ object SodaMusicController {
             allowPrivilegePrompt = allowPrivilegePrompt
         )
 
-        // 3. 第一层：MediaBrowser 标准后台服务绑定（免特权、0 界面跳转）
+        // 3. 标准通道一：绑定目标音乐包声明的 MediaBrowserService 触发后台 onPlay()
         val browserServiceComp = MusicBrowserWakeHelper.findMediaBrowserServiceComponent(appCtx.packageManager, cleanPkg)
         var browserBindStarted = false
         if (browserServiceComp != null) {
@@ -1435,7 +1379,7 @@ object SodaMusicController {
             }
         }
 
-        // 4. 第二层：显式 ComponentName 定向 ACTION_MEDIA_BUTTON DOWN/UP 唤醒广播
+        // 4. 标准通道二：发送显式 Intent.ACTION_MEDIA_BUTTON (KEYCODE_MEDIA_PLAY) DOWN/UP 广播
         val sentReceivers = MusicBrowserWakeHelper.sendExplicitMediaButtonBroadcast(
             context = appCtx,
             targetPkg = cleanPkg,
@@ -1444,120 +1388,17 @@ object SodaMusicController {
         if (!browserBindStarted && sentReceivers > 0) {
             lastWakeChannelForTest = "media_button_broadcast"
         }
-
-        // 5. 第三层：UID 2000 64x64 离屏虚拟屏 DiCoreBgAudioHost 静默冷启动
-        if (browserServiceComp == null) {
-            triggerLayer3OffscreenWake(appCtx, cleanPkg, searchPhrase, searchExtras)
-        } else {
-            val delayedEscalate = Runnable {
-                if (isPendingColdStartMatch(appCtx, cleanPkg) &&
-                    findBestControllerForControl(cleanPkg) == null &&
-                    transportHookForTest == null
-                ) {
-                    triggerLayer3OffscreenWake(appCtx, cleanPkg, searchPhrase, searchExtras)
-                }
-            }
-            synchronized(stateLock) {
-                scheduledColdStartRunnables.add(delayedEscalate)
-            }
-            mainHandler.postDelayed(delayedEscalate, BROWSER_TO_OFFSCREEN_ESCALATE_DELAY_MS)
-        }
         return true
     }
 
-    private fun triggerLayer3OffscreenWake(
+    private fun handleUnsupportedBackgroundWakeFallback(
         appCtx: Context,
-        targetPkg: String,
-        searchPhrase: String?,
-        searchExtras: Bundle?
-    ) {
-        if (layer3DispatchedForCurrentColdStart) return
-        val runSyncForTest = ShizukuPrivilegeClient.syncWorkerForTest || Uid2000PrivilegeEngine.testOverride != null
-        val task = {
-            if (!layer3DispatchedForCurrentColdStart && isPendingColdStartMatch(appCtx, targetPkg)) {
-                val launched = SodaBgAudioHost.launchPackageOnOffscreenDisplay(
-                    context = appCtx,
-                    targetPkg = targetPkg,
-                    searchPhrase = searchPhrase,
-                    searchExtras = searchExtras
-                )
-                if (launched) {
-                    layer3DispatchedForCurrentColdStart = true
-                    lastWakeChannelForTest = "uid2000_bg_display"
-                }
-            }
-        }
-        if (runSyncForTest) {
-            task()
-        } else {
-            coldStartWorker.execute { runCatching { task() } }
-        }
-    }
-
-    private fun handleNoUid2000NonJumpingFallback(
-        appCtx: Context,
-        failedPkg: String,
-        searchPhrase: String?,
-        searchExtras: Bundle?,
         allowPrompt: Boolean
     ) {
         cancelPendingColdStartAndRestoreSnapshot(appCtx)
-        if (!allowPrompt) return
-
-        val appName = resolveMusicAppDisplayName(appCtx, failedPkg)
-        if (ShizukuPrivilegeClient.isBinderAlive() && !ShizukuPrivilegeClient.isAuthorized()) {
-            ensureShizukuAuthResumeListenerRegistered()
-            synchronized(stateLock) {
-                pendingAfterShizukuAuth = PendingShizukuResumeRequest(
-                    appContext = appCtx,
-                    targetPkg = failedPkg,
-                    searchPhrase = searchPhrase,
-                    searchExtras = searchExtras?.let { Bundle(it) }
-                )
-            }
-            val prompted = ShizukuPrivilegeClient.requestAuthorization()
-            if (prompted) {
-                lastWakeChannelForTest = "awaiting_shizuku_auth"
-                notifyGentleToast(appCtx, "请允许 Shizuku 授权，授权后将自动在后台静默启动$appName")
-                return
-            }
-            synchronized(stateLock) {
-                pendingAfterShizukuAuth = null
-            }
-        }
-
-        lastWakeChannelForTest = "blocked_no_uid2000"
-        notifyGentleToast(appCtx, "请先在系统设置点击“连接读取”授权 Shizuku，即可后台免跳转冷启动$appName")
-    }
-
-    @Synchronized
-    private fun ensureShizukuAuthResumeListenerRegistered() {
-        if (shizukuResumeListenerRegistered) return
-        shizukuResumeListenerRegistered = true
-        ShizukuPrivilegeClient.addAuthorizationGrantedListener(shizukuAuthResumeListener)
-    }
-
-    private fun handleShizukuAuthorizedForPendingMusic() {
-        val resumeReq = synchronized(stateLock) {
-            val req = pendingAfterShizukuAuth
-            pendingAfterShizukuAuth = null
-            req
-        } ?: return
-        val resumeTask = Runnable {
-            if (!isCurrentlyPlaying()) {
-                startPureBackgroundColdStartWake(
-                    context = resumeReq.appContext,
-                    targetPkg = resumeReq.targetPkg,
-                    searchPhrase = resumeReq.searchPhrase,
-                    searchExtras = resumeReq.searchExtras,
-                    allowPrivilegePrompt = false
-                )
-            }
-        }
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            resumeTask.run()
-        } else {
-            mainHandler.post(resumeTask)
+        lastWakeChannelForTest = "service_wake_unavailable"
+        if (allowPrompt) {
+            notifyGentleToast(appCtx, COLD_START_MANUAL_OPEN_TIP)
         }
     }
 

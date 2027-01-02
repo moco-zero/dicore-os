@@ -804,8 +804,10 @@ class DualAmapPipAndDayNightTest {
 
         var adbProbeCount = 0
         var adbVerifyCount = 0
-        val workerThreadsSeen = mutableListOf<String>()
-        val executedAdbCmds = mutableListOf<String>()
+        val workerThreadsSeen = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val executedAdbCmds = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val blockWorkerLatch = java.util.concurrent.CountDownLatch(1)
+        val workerDoneLatch = java.util.concurrent.CountDownLatch(1)
         Uid2000PrivilegeEngine.localAdbProberForTest = {
             adbProbeCount++
             workerThreadsSeen.add(Thread.currentThread().name)
@@ -817,7 +819,9 @@ class DualAmapPipAndDayNightTest {
             """{"ok":true,"mode":"local_adb","verified":true}"""
         }
         Uid2000PrivilegeEngine.localAdbExecutorForTest = { cmd, _, _ ->
+            blockWorkerLatch.await(2, java.util.concurrent.TimeUnit.SECONDS)
             executedAdbCmds.add(cmd)
+            workerDoneLatch.countDown()
             """{"ok":true,"mode":"local_adb","exitCode":0,"output":"Starting: Intent { ... }"}"""
         }
 
@@ -833,19 +837,41 @@ class DualAmapPipAndDayNightTest {
         }
 
         try {
-            // ==================== 场景 1 ([P0-PIP-COLD-2])：首装未授权且从未配对本机 ADB，开机 auto_pip 调用 openMapByType ====================
+            // ==================== 场景 0：出厂默认关闭 nav.auto_pip，且点击高德一律走干净标准全屏 startActivity 解耦画中画 ====================
+            assertEquals("false", RustCoreBridge.getKv("nav.auto_pip", "true"))
+            val rawBridge = BydRawBridge(context).apply { initialize() }
+            val bridge = CarOSNativeBridge(context, rawBridge, { pipHost }, NoopEmitter())
+            try {
+                val dashTok = bridge.issueHostPluginContext("__dashboard__")
+                val bootBridgeRes = JSONObject(bridge.pipOpenFor(dashTok, "amap"))
+                assertFalse("nav.auto_pip 默认为 false 时开机 3s 自动调用必须安全返回 false", bootBridgeRes.optBoolean("ok", true))
+                assertTrue(bootBridgeRes.optBoolean("autoPipDisabled", false))
+                assertEquals("nav.auto_pip 关闭时开机绝不得创建任何 VirtualDisplay", 0, pipHost.virtualDisplayCreateCount)
+
+                // 用户在应用抽屉或桌面点击高德地图 -> launchApp 一律走干净标准全屏 startActivity，绝不劫持进 pipHost
+                assertTrue(AppCatalogHelper.launchApp(context, pipHost, amapPkg))
+                assertEquals("应用抽屉点击高德严禁创建画中画 VirtualDisplay", 0, pipHost.virtualDisplayCreateCount)
+                val fullStarted = shadowApp.nextStartedActivity
+                assertNotNull("点击高德必须直接走标准全屏 startActivity", fullStarted)
+                assertEquals(amapPkg, fullStarted.component?.packageName)
+            } finally {
+                bridge.shutdown()
+            }
+            while (shadowApp.nextStartedActivity != null) { /* 清空启动队列 */ }
+
+            // ==================== 场景 1 ([P0-PIP-COLD-2])：首装未授权且从未配对本机 ADB，调用 openMapByType ====================
             AndroidKeyStoreAdbSigner.testKeyPairOverride = null
             assertFalse(AndroidKeyStoreAdbSigner.hasExistingIdentity())
             assertFalse(Uid2000PrivilegeEngine.isUid2000Ready(allowBlockingAdbProbe = false))
 
             val bootAutoRes = pipHost.openMapByType("amap")
-            assertFalse("首装未授权开机 auto_pip 不得误报成功", bootAutoRes.optBoolean("ok", true))
+            assertFalse("首装未授权 openMapByType 不得误报成功", bootAutoRes.optBoolean("ok", true))
             assertTrue("必须标记 privilegeRequired=true 引导连接 Shizuku", bootAutoRes.optBoolean("privilegeRequired", false))
             assertEquals("连接 Shizuku 后即可在桌面内嵌高德画中画", bootAutoRes.optString("error"))
             assertEquals("未配对 KeyStore 时主线程必须 0ms 短路，0 次后台 TCP 探测", 0, adbProbeCount)
             assertFalse("失败后必须立即释放空虚拟屏", pipHost.hasActiveVirtualDisplay())
             assertFalse(pipHost.isDisplayingMap())
-            assertTrue("开机 auto_pip 严禁全屏拉起高德将车主踢出迪核桌面", fullscreenLaunched.isEmpty())
+            assertTrue("openMapByType 严禁全屏拉起高德将车主踢出迪核桌面", fullscreenLaunched.isEmpty())
             assertNull("ShadowApplication 必须 0 次前台 Activity 跳转", shadowApp.nextStartedActivity)
 
             // 验证用户显式点击选包面板「画中画启动」(openAppInPip 默认 allowFullscreenFallbackOnDenial=true) 仍优雅降级全屏打开高德
@@ -857,22 +883,25 @@ class DualAmapPipAndDayNightTest {
             while (shadowApp.nextStartedActivity != null) { /* 清空启动队列 */ }
             fullscreenLaunched.clear()
 
-            // ==================== 场景 2 ([P0-PIP-COLD-1])：冷启动已配对 LocalADB 但 syncedLocalAdbVerified 尚未刷新 (false) ====================
+            // ==================== 场景 2：纯异步非阻塞 UID 2000 投射（严禁 future.get 阻塞调用线程） ====================
             AndroidKeyStoreAdbSigner.testKeyPairOverride = KeyPairGenerator.getInstance("RSA").apply {
                 initialize(2048)
             }.generateKeyPair()
             Uid2000PrivilegeEngine.updateSyncedLocalAdbVerified(false)
             assertTrue(AndroidKeyStoreAdbSigner.hasExistingIdentity())
-            assertFalse(
-                "模拟冷启动首帧 telemetryWorker 尚未跑完时 syncedLocalAdbVerified 仍为 false",
-                Uid2000PrivilegeEngine.isUid2000Ready(allowBlockingAdbProbe = false)
-            )
 
+            // 此时 blockWorkerLatch 尚未释放：若 openMapByType 内部仍存在 future.get 同步阻塞，此处将卡满 2s！
             val coldAdbAutoRes = pipHost.openMapByType("amap")
-            assertTrue("冷启动已有 KeyStore 身份时必须在工作线程完成握手并走 LocalADB 直投成功: $coldAdbAutoRes", coldAdbAutoRes.optBoolean("ok", false))
+            assertTrue("openMapByType 必须零等待立即返回而不被后台 UID 2000 命令阻塞: $coldAdbAutoRes", coldAdbAutoRes.optBoolean("ok", false))
             assertTrue(coldAdbAutoRes.optBoolean("uid2000Direct", false))
             assertEquals("LocalADB", coldAdbAutoRes.optString("channel"))
             assertEquals(18, coldAdbAutoRes.optInt("displayId"))
+            assertTrue("返回瞬间后台命令仍在锁上挂起，证明调用线程 0 future.get 阻塞", executedAdbCmds.isEmpty())
+
+            // 放行后台工作线程完成握手与 am start --display 18
+            blockWorkerLatch.countDown()
+            assertTrue("后台工作线程应在异步执行器上完成命令下发", workerDoneLatch.await(3, java.util.concurrent.TimeUnit.SECONDS))
+
             assertTrue(pipHost.isDisplayingMap())
             assertEquals(amapPkg, pipHost.currentActiveMapPackage())
             assertTrue("必须在后台工作线程发起握手核验", adbVerifyCount >= 1)
@@ -880,7 +909,6 @@ class DualAmapPipAndDayNightTest {
                 "TCP 探测与鉴权握手严禁在 main 主线程执行: $workerThreadsSeen",
                 workerThreadsSeen.isNotEmpty() && workerThreadsSeen.all { it != "main" }
             )
-            assertNotEquals("", executedAdbCmds.firstOrNull().orEmpty())
             assertTrue(
                 "必须执行 am start --display 18 跨屏直投高德: $executedAdbCmds",
                 executedAdbCmds.any { it.contains("am start --display 18") && it.contains(amapPkg) }
@@ -888,6 +916,7 @@ class DualAmapPipAndDayNightTest {
             assertTrue("走 UID 2000 直投成功时主屏必须 0 次全屏降级跳转", fullscreenLaunched.isEmpty())
             assertNull(shadowApp.nextStartedActivity)
         } finally {
+            blockWorkerLatch.countDown()
             surface.release()
         }
     }

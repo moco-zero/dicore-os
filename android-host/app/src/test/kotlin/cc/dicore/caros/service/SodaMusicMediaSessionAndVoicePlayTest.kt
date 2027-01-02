@@ -313,22 +313,23 @@ class SodaMusicMediaSessionAndVoicePlayTest {
     }
 
     @Test
-    fun testPureBackgroundLayer3OffscreenDisplayPlayVoiceSearchAndExplicitMainDisplayMigrate() {
+    fun testZeroWindowStandardServiceWakeNeverUsesOffscreenDisplayOrAmStartAndPromptsManualOpen() {
         val context = RuntimeEnvironment.getApplication()
         val shadowApp = Shadows.shadowOf(context)
         val mobileSodaPkg = "com.luna.music"
-        // 模拟手机版汽水音乐：无 MediaBrowserService，含主入口与 MEDIA_PLAY_FROM_SEARCH 搜索点歌 Activity
+        // 模拟手机版汽水音乐：无 MediaBrowserService，含静态 MEDIA_BUTTON 广播接收器与标准主入口
         installMockLaunchableMusicPackage(
             context = context,
             pkg = mobileSodaPkg,
             label = "汽水音乐",
             activityCls = "com.luna.music.MainActivity",
             browserServiceCls = null,
-            mediaButtonReceiverCls = null,
+            mediaButtonReceiverCls = "com.luna.music.MediaButtonReceiver",
             searchPlayActivityCls = "com.luna.music.SearchPlayActivity"
         )
         assertEquals(mobileSodaPkg, SodaMusicController.resolvePreferredMusicPackage(context))
 
+        // 即便 Shizuku UID 2000 已授权在线，桌面音乐卡片点播放也严禁调用任何 am start --display 后台偷跑 Activity
         val executedShellCmds = mutableListOf<String>()
         ShizukuPrivilegeClient.syncWorkerForTest = true
         ShizukuPrivilegeClient.overrideBackendForTest(object : ShizukuPrivilegeClient.Backend {
@@ -341,136 +342,51 @@ class SodaMusicMediaSessionAndVoicePlayTest {
                 return JSONObject()
                     .put("ok", true)
                     .put("exitCode", 0)
-                    .put("output", "Starting: Intent")
+                    .put("output", "OK")
                     .put("channel", "Shizuku")
             }
         })
-
-        // 注入可验证 ID 的 64x64 离屏虚拟屏工厂（同时验证常驻复用不提前销毁）
-        var offscreenReleaseCount = 0
-        SodaBgAudioHost.displayFactoryForTest = { _, _ ->
-            object : SodaBgAudioHost.ManagedBgDisplay {
-                override val displayId: Int = 27
-                override fun release() {
-                    offscreenReleaseCount++
-                }
-            }
-        }
 
         val actCtrl = Robolectric.buildActivity(MainActivity::class.java).create().start().resume()
         val activity = actCtrl.get()
         while (shadowApp.nextStartedActivity != null) { /* 清空宿主自身启动队列 */ }
         Shadows.shadowOf(activity).clearNextStartedActivities()
+        shadowApp.clearBroadcastIntents()
 
         var virtualNowMs = 50_000L
         SodaMusicController.clockMsProvider = { virtualNowMs }
 
-        val session = MediaSession(context, "SodaOffscreenColdStartSession")
         try {
-            // 1. 冷态点击桌面音乐卡片播放：必须投射至 64x64 DiCoreBgAudioHost (--display 27)，主屏 0 次前台跳转、0 次拉回桌面闪屏
+            // 1. 冷态点击桌面音乐卡片播放：仅允许发显式 ACTION_MEDIA_BUTTON 广播，严禁任何 UID 2000 am start 或主屏跳转
             assertTrue(SodaMusicController.sendTargetedMediaControl(context, "play_pause"))
-            assertNull("离屏虚拟屏冷启动严禁在主屏启动任何 Activity", shadowApp.nextStartedActivity)
+            assertNull("桌面音乐卡片点播放严禁启动任何 Activity", shadowApp.nextStartedActivity)
             assertNull("前台 MainActivity 严禁发生跳转", Shadows.shadowOf(activity).nextStartedActivity)
-            assertEquals("uid2000_bg_display", SodaMusicController.lastWakeChannelForTest)
-            assertEquals(27, SodaBgAudioHost.activeBackgroundDisplayId())
-            assertEquals(1, SodaBgAudioHost.displayCreateCountForTest)
-            assertTrue(SodaMusicController.isHostedOnBackgroundDisplay(mobileSodaPkg))
+            assertTrue("严禁通过 UID 2000 执行任何 am start 离屏偷拉命令", executedShellCmds.isEmpty())
+            assertEquals("media_button_broadcast", SodaMusicController.lastWakeChannelForTest)
 
-            val expectedBgPlayCmd =
-                "appops set $mobileSodaPkg RUN_IN_BACKGROUND allow >/dev/null 2>&1 || true; " +
-                    "appops set $mobileSodaPkg RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1 || true; " +
-                    "am start --display 27 --activity-no-animation -n $mobileSodaPkg/$mobileSodaPkg.MainActivity"
-            assertTrue(
-                "必须通过 UID 2000 赋权后台运行并投射至离屏 --display 27",
-                executedShellCmds.contains(expectedBgPlayCmd)
-            )
-            assertFalse(
-                "严禁在主屏启动后再延迟 450ms 执行 am start 拉回迪核桌面",
-                executedShellCmds.any { it.contains("cc.dicore.caros/.MainActivity") }
-            )
+            val mediaBroadcasts = shadowApp.broadcastIntents.filter { it.action == Intent.ACTION_MEDIA_BUTTON }
+            assertEquals("必须向静态媒体按键接收器发送 DOWN/UP 显式广播", 2, mediaBroadcasts.size)
 
-            // 前 800ms 播放器尚在离屏 Activity.onCreate 初始化（跨过 600ms 首阶梯点，会话尚未上线）
-            virtualNowMs += 800L
-            Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(800))
+            // 2. 若手机版音乐进程彻底未启动且不支持后台服务唤醒：2200ms 后仅温和 Toast 提示点击音乐封面打开一次音乐应用，绝不偷拉 Activity
+            virtualNowMs += 2_300L
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(2_300))
 
-            // 800ms 时会话注册上线，但内部解码器首次 play() 尚未就绪；随后 1300ms 阶梯重试自动进入 STATE_PLAYING
-            var playAttempts = 0
-            var hookPlaying = false
-            SodaMusicController.transportHookForTest = object : SodaMusicController.TransportTestHook {
-                override val packageName: String = mobileSodaPkg
-                override val isPlaying: Boolean get() = hookPlaying
-                override fun play() {
-                    playAttempts++
-                    if (playAttempts >= 2) {
-                        hookPlaying = true
-                        val snap = SodaMusicController.buildSnapshotFromSources(
-                            context = context,
-                            pkg = mobileSodaPkg,
-                            metadata = MediaMetadata.Builder()
-                                .putString(MediaMetadata.METADATA_KEY_TITLE, "夜曲")
-                                .putString(MediaMetadata.METADATA_KEY_ARTIST, "周杰伦")
-                                .build(),
-                            playbackState = PlaybackState.Builder()
-                                .setState(PlaybackState.STATE_PLAYING, 100L, 1.0f)
-                                .build(),
-                            notifTitle = "",
-                            notifText = "",
-                            notifSubText = "",
-                            notifLargeIcon = null
-                        )!!
-                        MediaNotificationService.publishResolvedSnapshot(snap)
-                    }
-                }
-                override fun pause() { hookPlaying = false }
-                override fun skipToNext() {}
-                override fun skipToPrevious() {}
-                override fun playFromSearch(query: String, extras: Bundle) {}
-            }
-            session.isActive = true
-
-            SodaMusicController.bindControllerFromTokenIfNeeded(context, mobileSodaPkg, session.sessionToken)
-            Shadows.shadowOf(Looper.getMainLooper()).idle()
-            assertEquals(1, playAttempts)
-            assertTrue(SodaMusicController.hasPendingColdStartPlayForTest())
-
-            virtualNowMs += 600L // 推进跨过 1300ms 阶梯点
-            Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(600))
-            assertEquals(2, playAttempts)
+            assertNull("兜底提示后依然严禁后台偷拉任何 Activity", shadowApp.nextStartedActivity)
+            assertNull(Shadows.shadowOf(activity).nextStartedActivity)
+            assertTrue("全程 0 次 UID 2000 Shell 调用", executedShellCmds.isEmpty())
+            assertEquals("service_wake_unavailable", SodaMusicController.lastWakeChannelForTest)
             assertFalse(SodaMusicController.hasPendingColdStartPlayForTest())
-            assertTrue(JSONObject(MediaNotificationService.latestMusicStateJson()).getBoolean("playing"))
-            assertEquals("播放期间离屏虚拟屏必须保持常驻复用，严禁提前释放触发 onDisplayRemoved 回迁主屏", 0, offscreenReleaseCount)
-
-            // 3. 验证冷态 AI 语音搜索点歌 playMusicFromVoiceOrSearch：同样投射至离屏 --display 27，主屏 0 次 startActivity，会话上线自动触发 playFromSearch
-            SodaMusicController.unregisterSessionListeners()
-            SodaMusicController.transportHookForTest = null
-            MediaNotificationService.publishResolvedSnapshot(
-                SodaMusicController.ResolvedMediaSnapshot(
-                    pkg = "",
-                    title = "等待播放音乐",
-                    artist = "汽水音乐",
-                    lyricPrev = "",
-                    lyricCurr = "",
-                    lyricNext = "",
-                    coverDataUrl = "",
-                    playing = false,
-                    positionMs = 0L
-                )
+            assertEquals("等待播放音乐", JSONObject(MediaNotificationService.latestMusicStateJson()).getString("title"))
+            assertEquals(
+                SodaMusicController.COLD_START_MANUAL_OPEN_TIP,
+                SodaMusicController.lastToastMessageForTest
             )
-            executedShellCmds.clear()
 
+            // 3. 若广播唤醒了音乐后台服务并注册上线 MediaSession：自动触发 playFromSearch / play，全程 0 窗口焦点抢占
             val voiceRes = SodaMusicController.playMusicFromVoiceOrSearch(context, "晴天", "周杰伦", "search")
             assertTrue(voiceRes.optBoolean("ok"))
-            assertEquals("background_cold_start_search", voiceRes.optString("channel"))
-            assertNull("AI 语音点歌严禁在主屏直接 startActivity(MEDIA_PLAY_FROM_SEARCH)", shadowApp.nextStartedActivity)
-            assertNull(Shadows.shadowOf(activity).nextStartedActivity)
-            assertEquals("离屏虚拟屏必须全局唯一常驻复用，不重复创建", 1, SodaBgAudioHost.displayCreateCountForTest)
-            assertTrue(
-                "AI 语音点歌必须将 MEDIA_PLAY_FROM_SEARCH 投射至离屏 --display 27",
-                executedShellCmds.any {
-                    it.contains("am start --display 27 --activity-no-animation -a android.media.action.MEDIA_PLAY_FROM_SEARCH -n $mobileSodaPkg/$mobileSodaPkg.SearchPlayActivity") &&
-                        it.contains("--es query '周杰伦 晴天'")
-                }
-            )
+            assertNull(shadowApp.nextStartedActivity)
+            assertTrue(executedShellCmds.isEmpty())
 
             var capturedSearchPhrase = ""
             var searchPlaying = false
@@ -486,7 +402,7 @@ class SodaMusicMediaSessionAndVoicePlayTest {
                     searchPlaying = true
                 }
             }
-            val searchSession = MediaSession(context, "SodaVoiceColdSearchSession")
+            val searchSession = MediaSession(context, "SodaVoiceBroadcastWakeSession")
             try {
                 searchSession.isActive = true
                 virtualNowMs += 300L
@@ -498,120 +414,17 @@ class SodaMusicMediaSessionAndVoicePlayTest {
                 searchSession.release()
             }
 
-            // 4. 用户主动点击黑胶唱片（调用 AppCatalogHelper.launchApp）：
-            // 4a. UID 2000 就绪时：执行 am start --display 0 平滑迁回主屏 Display 0 并移出 bgHostedMusicPackages
+            // 4. 点击黑胶唱片封面或应用抽屉里的音乐图标：统一走标准全屏 getLaunchIntentForPackage + FLAG_ACTIVITY_NEW_TASK 启动，0 次 am start --display 0
             executedShellCmds.clear()
-            assertTrue(SodaMusicController.isHostedOnBackgroundDisplay(mobileSodaPkg))
-            assertTrue(AppCatalogHelper.launchApp(context, null, mobileSodaPkg))
-            assertEquals(
-                "am start --display 0 --activity-clear-top --activity-new-task -n $mobileSodaPkg/$mobileSodaPkg.MainActivity",
-                executedShellCmds.last()
-            )
-            assertFalse("迁回主屏后必须移出 bgHostedMusicPackages", SodaMusicController.isHostedOnBackgroundDisplay(mobileSodaPkg))
-
-            // 4b. 模拟离屏唤醒后 Shizuku 断开（无 UID 2000）再点击黑胶唱片：通过前台 MainActivity + launchDisplayId=0 + CLEAR_TOP 拉回主屏
-            assertTrue(SodaBgAudioHost.launchPackageOnOffscreenDisplay(context, mobileSodaPkg))
-            assertTrue(SodaMusicController.isHostedOnBackgroundDisplay(mobileSodaPkg))
-            ShizukuPrivilegeClient.resetForTest()
             Shadows.shadowOf(activity).clearNextStartedActivities()
-
             assertTrue(AppCatalogHelper.launchApp(context, null, mobileSodaPkg))
-            assertFalse(SodaMusicController.isHostedOnBackgroundDisplay(mobileSodaPkg))
-            val startedForResult = Shadows.shadowOf(activity).nextStartedActivityForResult
-            assertNotNull("无 UID 2000 时点击黑胶唱片必须优先由前台 MainActivity 拉起", startedForResult)
-            assertEquals(mobileSodaPkg, startedForResult.intent.component?.packageName)
-            val expectedClearFlags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            assertEquals(expectedClearFlags, startedForResult.intent.flags and expectedClearFlags)
+            assertTrue("点击音乐封面启动必须走干净标准 startActivity，严禁调 UID 2000 am start", executedShellCmds.isEmpty())
+            val launchedIntent = Shadows.shadowOf(activity).nextStartedActivity
+            assertNotNull("必须通过标准全屏 startActivity 在主屏启动音乐应用", launchedIntent)
+            assertEquals(mobileSodaPkg, launchedIntent.component?.packageName)
             assertEquals(
-                Display.DEFAULT_DISPLAY,
-                startedForResult.options?.getInt("android.activity.launchDisplayId", -1)
-            )
-        } finally {
-            session.release()
-            actCtrl.pause().stop().destroy()
-            assertEquals("宿主 MainActivity 最终销毁时必须释放 64x64 离屏虚拟屏", 1, offscreenReleaseCount)
-        }
-    }
-
-    @Test
-    fun testNoUid2000FallbackNeverJumpsDesktopAndAutoResumesOnShizukuGrant() {
-        val context = RuntimeEnvironment.getApplication()
-        val shadowApp = Shadows.shadowOf(context)
-        val mobileSodaPkg = "com.luna.music"
-        installMockLaunchableMusicPackage(
-            context = context,
-            pkg = mobileSodaPkg,
-            label = "汽水音乐"
-        )
-
-        val actCtrl = Robolectric.buildActivity(MainActivity::class.java).create().start().resume()
-        val activity = actCtrl.get()
-        while (shadowApp.nextStartedActivity != null) { /* 清空启动记录 */ }
-        Shadows.shadowOf(activity).clearNextStartedActivities()
-
-        var virtualNowMs = 90_000L
-        SodaMusicController.clockMsProvider = { virtualNowMs }
-
-        try {
-            // 1. Shizuku 未启动且无 LocalADB：2200ms 后严禁回退 startActivity 跳走桌面，必须清除过渡态并温和提示授权 Shizuku
-            assertTrue(SodaMusicController.sendTargetedMediaControl(context, "play_pause"))
-            virtualNowMs += 2_300L
-            Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(2_300))
-
-            assertNull("无 UID 2000 兜底严禁调用 startActivity 跳走桌面", shadowApp.nextStartedActivity)
-            assertNull(Shadows.shadowOf(activity).nextStartedActivity)
-            assertEquals("blocked_no_uid2000", SodaMusicController.lastWakeChannelForTest)
-            assertFalse(SodaMusicController.hasPendingColdStartPlayForTest())
-            assertEquals("等待播放音乐", JSONObject(MediaNotificationService.latestMusicStateJson()).getString("title"))
-            assertEquals(
-                "请先在系统设置点击“连接读取”授权 Shizuku，即可后台免跳转冷启动汽水音乐",
-                SodaMusicController.lastToastMessageForTest
-            )
-
-            // 2. Shizuku 服务在线但尚未授权：2200ms 自动请求一次授权，用户点击允许后自动走第三层离屏虚拟屏后台续播
-            var permissionRequestedCount = 0
-            var shizukuGranted = false
-            val executedCmds = mutableListOf<String>()
-            ShizukuPrivilegeClient.syncWorkerForTest = true
-            ShizukuPrivilegeClient.overrideBackendForTest(object : ShizukuPrivilegeClient.Backend {
-                override fun isManagerInstalled(context: Context): Boolean = true
-                override fun pingBinder(): Boolean = true
-                override fun checkSelfPermission(): Int =
-                    if (shizukuGranted) PackageManager.PERMISSION_GRANTED else PackageManager.PERMISSION_DENIED
-                override fun requestPermission(requestCode: Int) {
-                    permissionRequestedCount++
-                }
-                override fun execRemoteShell(cmd: String, timeoutMs: Int): JSONObject {
-                    executedCmds.add(cmd)
-                    return JSONObject().put("ok", true).put("exitCode", 0)
-                }
-            })
-            SodaBgAudioHost.displayFactoryForTest = { _, _ ->
-                object : SodaBgAudioHost.ManagedBgDisplay {
-                    override val displayId: Int = 31
-                    override fun release() {}
-                }
-            }
-
-            assertTrue(SodaMusicController.sendTargetedMediaControl(context, "play_pause"))
-            virtualNowMs += 2_300L
-            Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(2_300))
-
-            assertEquals("awaiting_shizuku_auth", SodaMusicController.lastWakeChannelForTest)
-            assertEquals(1, permissionRequestedCount)
-            assertNull(shadowApp.nextStartedActivity)
-
-            // 模拟用户在 Shizuku 弹窗点击「允许」：自动进入第三层离屏虚拟屏 --display 31 后台唤醒
-            shizukuGranted = true
-            ShizukuPrivilegeClient.simulatePermissionResultForTest(grantResult = PackageManager.PERMISSION_GRANTED)
-            Shadows.shadowOf(Looper.getMainLooper()).idle()
-
-            assertNull("授权回调自动后台续播同样必须保持主屏 0 跳转", shadowApp.nextStartedActivity)
-            assertEquals("uid2000_bg_display", SodaMusicController.lastWakeChannelForTest)
-            assertTrue(
-                executedCmds.any {
-                    it.contains("am start --display 31 --activity-no-animation -n $mobileSodaPkg/$mobileSodaPkg.MainActivity")
-                }
+                Intent.FLAG_ACTIVITY_NEW_TASK,
+                launchedIntent.flags and Intent.FLAG_ACTIVITY_NEW_TASK
             )
         } finally {
             actCtrl.pause().stop().destroy()

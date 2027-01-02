@@ -105,6 +105,11 @@ fn test_l1_kv_store_defaults_persistence_and_sensitive_filter() {
     );
     assert_eq!(kv.get_kv("theme.slot", "0"), "5");
     assert_eq!(kv.get_kv("ui.force_land", "false"), "true");
+    assert_eq!(
+        kv.get_kv("nav.auto_pip", "true"),
+        "false",
+        "出厂默认必须关闭 nav.auto_pip 自动虚拟屏投射，防止干扰 DiLink 多屏焦点"
+    );
     assert!(kv.set_kv("theme.slot", "8").is_ok());
     assert!(kv.set_kv("user_api_token", "sk-shouldNotLeak").is_ok());
     assert!(kv.flush_now().is_ok());
